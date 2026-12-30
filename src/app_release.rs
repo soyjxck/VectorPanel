@@ -1,4 +1,5 @@
-//! Blocking VectorPanel release checks. Only the fixed GitHub repository is trusted.
+//! Blocking VectorPanel release checks. Require a detached project signature
+//! over the complete ZIP in addition to the digest supplied by GitHub.
 //! Private releases use GitHub CLI's own sign-in. The app never handles credentials.
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{StatusCode, Url, blocking::Client, header::ACCEPT, redirect::Policy};
@@ -15,21 +16,45 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT, System::Threading::CREATE_NO_WINDOW,
+    Security::Cryptography::{
+        BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALG_HANDLE, BCryptDestroyKey, BCryptImportKeyPair,
+        BCryptVerifySignature,
+    },
+    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+    System::Threading::CREATE_NO_WINDOW,
 };
 
 const REPO: &str = "soyjxck/VectorPanel";
 const MAX_METADATA: u64 = 1024 * 1024;
 const MAX_ZIP: u64 = 64 * 1024 * 1024;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const PUBLIC_KEY: &[u8; 72] = include_bytes!("../assets/update-key.blob");
+const SIGNATURE_LEN: u64 = 64;
 
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
     pub size: u64,
     asset_id: u64,
+    signature_id: u64,
     digest: String,
     source: Source,
+}
+
+/// Created only after authenticating the archive. Keep its version and bytes
+/// together until the installer checks the executable's version resource.
+pub struct VerifiedUpdate {
+    bytes: Vec<u8>,
+    version: String,
+}
+
+impl VerifiedUpdate {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn version(&self) -> &str {
+        &self.version
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,12 +92,12 @@ fn stable(v: &str) -> Result<Version> {
     Ok(parsed)
 }
 
-fn parse(bytes: &[u8], source: Source) -> Result<Release> {
+fn parse(bytes: &[u8], source: Source) -> Result<Option<Release>> {
     let data: Metadata =
         serde_json::from_slice(bytes).context("Invalid GitHub release metadata")?;
     let tag = data.tag_name;
     let version = tag.strip_prefix('v').unwrap_or(&tag);
-    stable(version)?;
+    let parsed = stable(version)?;
     ensure!(
         !data.draft
             && !data.prerelease
@@ -80,23 +105,41 @@ fn parse(bytes: &[u8], source: Source) -> Result<Release> {
         "Expected an official stable VectorPanel release"
     );
     let name = format!("VectorPanel-{version}-windows-x64.zip");
-    let mut matches = data.assets.into_iter().filter(|a| a.name == name);
-    let asset = matches
-        .next()
-        .context("This release has no VectorPanel Windows x64 ZIP")?;
+    let signature_name = format!("{name}.sig");
+    // A private repo can still have an older, pre-signing release as latest.
+    // Don't show an update error for it or allow it through to the downloader.
+    if parsed <= Version::parse(CURRENT)? && !data.assets.iter().any(|a| a.name == signature_name) {
+        return Ok(None);
+    }
+    let checked_asset = |name: &str| -> Result<&Asset> {
+        let mut matches = data.assets.iter().filter(|a| a.name == name);
+        let asset = matches
+            .next()
+            .with_context(|| format!("Missing signed update asset {name}"))?;
+        ensure!(
+            matches.next().is_none()
+                && asset.state == "uploaded"
+                && asset.id != 0
+                && asset.url
+                    == format!(
+                        "https://api.github.com/repos/{REPO}/releases/assets/{}",
+                        asset.id
+                    )
+                && asset.browser_download_url
+                    == format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+            "Invalid or ambiguous VectorPanel asset {name}"
+        );
+        Ok(asset)
+    };
+    let asset = checked_asset(&name)?;
+    let signature = checked_asset(&signature_name)?;
     ensure!(
-        matches.next().is_none()
-            && asset.state == "uploaded"
-            && asset.id != 0
-            && (1..=MAX_ZIP).contains(&asset.size)
-            && asset.url
-                == format!(
-                    "https://api.github.com/repos/{REPO}/releases/assets/{}",
-                    asset.id
-                )
-            && asset.browser_download_url
-                == format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
-        "Invalid or ambiguous VectorPanel package"
+        (1..=MAX_ZIP).contains(&asset.size),
+        "Invalid VectorPanel package size"
+    );
+    ensure!(
+        signature.id != asset.id && signature.size == SIGNATURE_LEN,
+        "Invalid update signature metadata"
     );
     let digest = asset
         .digest
@@ -104,13 +147,14 @@ fn parse(bytes: &[u8], source: Source) -> Result<Release> {
         .and_then(|s| s.strip_prefix("sha256:"))
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .context("GitHub did not provide a valid SHA-256 for this update")?;
-    Ok(Release {
+    Ok(Some(Release {
         version: version.to_owned(),
         size: asset.size,
         asset_id: asset.id,
+        signature_id: signature.id,
         digest: digest.to_ascii_lowercase(),
         source,
-    })
+    }))
 }
 
 fn newer(release: &Release) -> Result<bool> {
@@ -309,13 +353,13 @@ fn authenticated(
 
 fn latest() -> Result<Option<Release>> {
     if let Some(body) = public(Request::Latest, MAX_METADATA, |_| {})? {
-        return parse(&body, Source::Public).map(Some);
+        return parse(&body, Source::Public);
     }
     // GitHub also returns 404 when a repository is accessible but has no releases yet.
     let gh = gh_path();
     let error = if let Some(path) = &gh {
         match authenticated(path, Request::Latest, MAX_METADATA, |_| {}) {
-            Ok(body) => return parse(&body, Source::GitHubCli).map(Some),
+            Ok(body) => return parse(&body, Source::GitHubCli),
             Err(error) => error,
         }
     } else {
@@ -344,41 +388,100 @@ pub fn check() -> Result<Option<Release>> {
     }
 }
 
-fn verify(release: &Release, bytes: &[u8]) -> Result<()> {
+fn verify_signature(public_key: &[u8; 72], digest: &[u8; 32], signature: &[u8]) -> Result<()> {
+    use std::ptr::{null, null_mut};
     ensure!(
-        bytes.len() as u64 == release.size,
-        "Incomplete VectorPanel update"
+        signature.len() as u64 == SIGNATURE_LEN,
+        "Wrong update signature length"
     );
+    let mut key = null_mut();
+    // SAFETY: CNG reads the fixed-size public blob, SHA-256 digest and 64-byte
+    // P1363 signature within these calls. Only the imported key is owned here.
+    let status = unsafe {
+        BCryptImportKeyPair(
+            BCRYPT_ECDSA_P256_ALG_HANDLE,
+            null_mut(),
+            BCRYPT_ECCPUBLIC_BLOB,
+            &mut key,
+            public_key.as_ptr(),
+            public_key.len() as u32,
+            0,
+        )
+    };
     ensure!(
-        format!("{:x}", Sha256::digest(bytes)) == release.digest,
-        "VectorPanel update failed SHA-256 verification"
+        status == 0 && !key.is_null(),
+        "Could not load the VectorPanel update key"
+    );
+    // SAFETY: key is a live imported P-256 key, and no padding is used for ECDSA.
+    let status = unsafe {
+        let result = BCryptVerifySignature(
+            key,
+            null(),
+            digest.as_ptr(),
+            digest.len() as u32,
+            signature.as_ptr(),
+            signature.len() as u32,
+            0,
+        );
+        BCryptDestroyKey(key);
+        result
+    };
+    ensure!(
+        status == 0,
+        "Invalid VectorPanel project signature. Update blocked."
     );
     Ok(())
 }
 
-fn fetch(release: &Release, progress: impl Fn(u64, u64)) -> Result<Vec<u8>> {
+fn verify(release: &Release, bytes: Vec<u8>, signature: &[u8]) -> Result<VerifiedUpdate> {
+    ensure!(
+        bytes.len() as u64 == release.size,
+        "Incomplete VectorPanel update"
+    );
+    let hash = Sha256::digest(&bytes);
+    ensure!(
+        format!("{hash:x}") == release.digest,
+        "VectorPanel update failed SHA-256 verification"
+    );
+    verify_signature(PUBLIC_KEY, hash.as_ref(), signature)?;
+    Ok(VerifiedUpdate {
+        bytes,
+        version: release.version.clone(),
+    })
+}
+
+fn fetch_asset(source: Source, id: u64, size: u64, progress: impl Fn(u64)) -> Result<Vec<u8>> {
+    let request = Request::Package(id);
+    match source {
+        Source::Public => public(request, size, progress)?
+            .context("GitHub asset unavailable. Check for updates again."),
+        Source::GitHubCli => authenticated(
+            &gh_path().context("GitHub CLI is no longer installed")?,
+            request,
+            size,
+            progress,
+        ),
+    }
+}
+
+fn fetch(release: &Release, progress: impl Fn(u64, u64)) -> Result<VerifiedUpdate> {
     ensure!(
         (1..=MAX_ZIP).contains(&release.size),
         "Invalid release size"
     );
-    let request = Request::Package(release.asset_id);
+    let signature = fetch_asset(release.source, release.signature_id, SIGNATURE_LEN, |_| {})?;
+    ensure!(
+        signature.len() as u64 == SIGNATURE_LEN,
+        "Incomplete update signature"
+    );
     let emit = |done| progress(done, release.size);
-    let bytes = match release.source {
-        Source::Public => public(request, release.size, emit)?
-            .context("GitHub package unavailable. Check for updates again.")?,
-        Source::GitHubCli => authenticated(
-            &gh_path().context("GitHub CLI is no longer installed")?,
-            request,
-            release.size,
-            emit,
-        )?,
-    };
-    verify(release, &bytes)?;
+    let bytes = fetch_asset(release.source, release.asset_id, release.size, emit)?;
+    let update = verify(release, bytes, &signature)?;
     progress(release.size, release.size);
-    Ok(bytes)
+    Ok(update)
 }
 
-pub fn download(release: &Release, progress: impl Fn(u64, u64)) -> Result<Vec<u8>> {
+pub fn download(release: &Release, progress: impl Fn(u64, u64)) -> Result<VerifiedUpdate> {
     ensure!(
         newer(release)?,
         "Only newer VectorPanel releases can be installed"
@@ -403,11 +506,15 @@ mod tests {
                 "url":format!("https://api.github.com/repos/{REPO}/releases/assets/345"),
                 "browser_download_url":format!("https://github.com/{REPO}/releases/download/v{v}/{name}"),
                 "digest":format!("sha256:{:x}",Sha256::digest(PACKAGE))
+            },{
+                "id":346,"name":format!("{name}.sig"),"state":"uploaded","size":64,
+                "url":format!("https://api.github.com/repos/{REPO}/releases/assets/346"),
+                "browser_download_url":format!("https://github.com/{REPO}/releases/download/v{v}/{name}.sig")
             }]
         })
     }
     fn release(value: Value) -> Result<Release> {
-        parse(&serde_json::to_vec(&value)?, Source::Public)
+        parse(&serde_json::to_vec(&value)?, Source::Public)?.context("Expected signed release")
     }
 
     #[test]
@@ -428,6 +535,76 @@ mod tests {
         ] {
             assert!(release(fixture(v)).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn requires_matching_signature_on_all_new_updates() -> Result<()> {
+        for source in [Source::Public, Source::GitHubCli] {
+            for (v, required) in [("0.0.1", false), (CURRENT, false), ("999.0.0", true)] {
+                let mut data = fixture(v);
+                data["assets"].as_array_mut().unwrap().pop();
+                let result = parse(&serde_json::to_vec(&data)?, source);
+                if required {
+                    assert!(result.is_err());
+                } else {
+                    assert!(result?.is_none());
+                }
+            }
+            let mut valid = fixture("999.0.0");
+            valid["assets"].as_array_mut().unwrap().reverse();
+            let signed = parse(&serde_json::to_vec(&valid)?, source)?.unwrap();
+            assert_eq!((signed.asset_id, signed.signature_id), (345, 346));
+            let mut duplicate = valid.clone();
+            duplicate["assets"]
+                .as_array_mut()
+                .unwrap()
+                .push(valid["assets"][0].clone());
+            assert!(parse(&serde_json::to_vec(&duplicate)?, source).is_err());
+            for (field, bad) in [
+                ("name", json!("other.zip.sig")),
+                ("url", json!("https://example.com/346")),
+                (
+                    "browser_download_url",
+                    fixture("2.3.4")["assets"][1]["browser_download_url"].clone(),
+                ),
+                ("size", json!(63)),
+                ("size", json!(65)),
+                ("state", json!("new")),
+            ] {
+                let mut data = valid.clone();
+                data["assets"][0][field] = bad;
+                assert!(
+                    parse(&serde_json::to_vec(&data)?, source).is_err(),
+                    "{field}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn project_key_and_signed_bytes_must_both_match() -> Result<()> {
+        // Disposable Windows ECDsaCng test fixture. Only the public key is retained.
+        let key = [
+            69, 67, 83, 49, 32, 0, 0, 0, 27, 175, 129, 186, 55, 140, 133, 107, 48, 50, 29, 170,
+            170, 78, 47, 169, 186, 201, 161, 41, 109, 145, 149, 211, 164, 89, 21, 184, 61, 224, 65,
+            101, 138, 6, 224, 49, 36, 129, 71, 178, 67, 10, 116, 103, 112, 119, 148, 35, 103, 163,
+            96, 246, 211, 185, 101, 87, 135, 205, 1, 178, 106, 54, 142, 111,
+        ];
+        let mut signature = [
+            235, 180, 217, 38, 111, 37, 7, 36, 123, 2, 178, 140, 83, 17, 131, 204, 224, 142, 220,
+            2, 150, 212, 149, 112, 31, 115, 241, 180, 67, 194, 224, 168, 112, 138, 102, 72, 133,
+            78, 184, 159, 72, 141, 220, 255, 140, 116, 68, 121, 87, 199, 115, 87, 105, 148, 104,
+            75, 181, 3, 11, 161, 224, 220, 246, 127,
+        ];
+        let hash = Sha256::digest(PACKAGE);
+        verify_signature(&key, hash.as_ref(), &signature)?;
+        assert!(verify_signature(PUBLIC_KEY, hash.as_ref(), &signature).is_err());
+        assert!(verify_signature(&key, Sha256::digest(b"changed").as_ref(), &signature).is_err());
+        assert!(verify_signature(&key, hash.as_ref(), &signature[..63]).is_err());
+        signature[15] ^= 1;
+        assert!(verify_signature(&key, hash.as_ref(), &signature).is_err());
         Ok(())
     }
 
@@ -487,13 +664,48 @@ mod tests {
             assert!(!trusted_cdn(&Url::parse(u)?));
         }
         let release = release(fixture("1.2.3"))?;
-        verify(&release, PACKAGE)?;
+        let signature = [0u8; 64];
+        let error = verify(&release, PACKAGE.to_vec(), &signature)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("project signature"));
         let mut corrupt = PACKAGE.to_vec();
         corrupt[0] ^= 1;
-        assert!(verify(&release, &corrupt).is_err());
-        assert!(verify(&release, &PACKAGE[..PACKAGE.len() - 1]).is_err());
+        assert!(verify(&release, corrupt, &signature).is_err());
+        assert!(verify(&release, PACKAGE[1..].to_vec(), &signature).is_err());
         assert!(read_bounded(PACKAGE, release.size - 1, |_| {}).is_err());
         assert_eq!(read_bounded(PACKAGE, release.size, |_| {})?, PACKAGE);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires the locally signed portable ZIP in dist. Never runs or installs it."]
+    fn verify_local_package() -> Result<()> {
+        let name = format!("VectorPanel-{CURRENT}-windows-x64.zip");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist");
+        let bytes = std::fs::read(dir.join(&name))?;
+        let signature = std::fs::read(dir.join(format!("{name}.sig")))?;
+        let mut release = release(fixture(CURRENT))?;
+        release.size = bytes.len() as u64;
+        release.digest = format!("{:x}", Sha256::digest(&bytes));
+        let update = verify(&release, bytes, &signature)?;
+        crate::app_install::validate_local_package(&update)?;
+        // Even matching updated metadata cannot authenticate different bytes.
+        let mut changed = update.bytes;
+        changed[10] ^= 1;
+        release.digest = format!("{:x}", Sha256::digest(&changed));
+        assert!(verify(&release, changed, &signature).is_err());
+        println!("Verified the signed {name} and rejected a modified copy");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Reads the latest GitHub release metadata without downloading or installing anything"]
+    fn live_update_check() -> Result<()> {
+        match check()? {
+            Some(release) => println!("New release with signature available: {}", release.version),
+            None => println!("No newer release available for VectorPanel {CURRENT}"),
+        }
         Ok(())
     }
 
@@ -501,7 +713,8 @@ mod tests {
     #[ignore = "Fetches and verifies the current GitHub release in memory, without installing it"]
     fn verify_published_package() -> Result<()> {
         let release = latest()?.context("No published release yet")?;
-        let bytes = fetch(&release, |_, _| {})?;
+        let update = fetch(&release, |_, _| {})?;
+        let bytes = update.bytes();
         ensure!(bytes.starts_with(b"PK\x03\x04"), "Expected a Windows ZIP");
         println!(
             "Verified VectorPanel {} ({} bytes, SHA-256 {})",

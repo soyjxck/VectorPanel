@@ -1,0 +1,864 @@
+//! Independent of the NVAPI profile editor. These are game-owned settings.
+use super::{programs::search, theme::*};
+use crate::{
+    catalog::{self, Game, Setting},
+    display,
+    game_settings::{Config, Review},
+    updater::Updater,
+};
+use eframe::egui::*;
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum Choice {
+    #[default]
+    Empty,
+    Nvidia(usize, String),
+    Community(usize),
+    History(usize),
+    Guide,
+}
+
+impl Choice {
+    fn name(&self, game: &Game) -> String {
+        match self {
+            Self::Empty => "Current settings".into(),
+            Self::Nvidia(gpu, mode) => format!(
+                "{} · {}",
+                game.nvidia.as_ref().unwrap().results[*gpu].gpu,
+                mode.replace('x', " × ")
+            ),
+            Self::Community(i) => game.profiles[*i].name.clone(),
+            Self::History(i) => game.historical.as_ref().unwrap().profiles[*i].name.clone(),
+            Self::Guide => "NVIDIA guide".into(),
+        }
+    }
+    fn rows(&self, game: &Game) -> Vec<Setting> {
+        match self {
+            Self::Empty => vec![],
+            Self::Nvidia(i, mode) => {
+                let n = game.nvidia.as_ref().unwrap();
+                n.rows(&n.results[*i], mode)
+            }
+            Self::Community(i) => game.profiles[*i].settings.clone(),
+            Self::History(i) => game.historical.as_ref().unwrap().profiles[*i]
+                .settings
+                .clone(),
+            Self::Guide => game.vendor_tips.clone(),
+        }
+    }
+}
+
+fn reference(game: &Game, gpu: &str, mode: &str) -> Choice {
+    if let Some(n) = &game.nvidia {
+        let i = n
+            .results
+            .iter()
+            .position(|r| catalog::gpu_key(&r.gpu) == gpu)
+            .unwrap_or(0);
+        let r = &n.results[i];
+        let mode = [mode, "2560x1440", "1920x1080"]
+            .into_iter()
+            .find(|m| r.modes.contains_key(*m))
+            .unwrap_or_else(|| r.modes.first_key_value().unwrap().0);
+        Choice::Nvidia(i, mode.into())
+    } else {
+        Choice::Community(0)
+    }
+}
+
+#[derive(Default)]
+pub struct Panel {
+    game: Option<&'static Game>,
+    search: String,
+    installed_only: bool,
+    gpu: String,
+    mode: String,
+    choice: Choice,
+    rows: Vec<Setting>,
+    config: Option<Config>,
+    unavailable: Option<String>,
+    checked: Vec<bool>,
+    review: Option<Review>,
+    message: Option<(String, Tone)>,
+    compare: Choice,
+    other: Vec<Setting>,
+    differences: bool,
+    reset_scroll: bool,
+}
+
+impl Panel {
+    pub fn open(&mut self, selected: Option<&'static Game>, driver: &Updater) {
+        let gpu = driver
+            .gpus
+            .get(driver.selected)
+            .map(|g| catalog::gpu_key(&g.name))
+            .unwrap_or_default();
+        let mode = display::screens()
+            .into_iter()
+            .find(|s| s.primary)
+            .map(|s| format!("{}x{}", s.current.width, s.current.height))
+            .unwrap_or_default();
+        let changed = self.gpu != gpu || self.mode != mode;
+        self.gpu = gpu;
+        self.mode = mode;
+        if let Some(game) = selected {
+            self.search.clear();
+            self.installed_only = false;
+            self.select(game);
+        } else if changed {
+            if let Some(game) = self.game {
+                self.select(game);
+            }
+        } else {
+            self.reload();
+        }
+    }
+    fn select(&mut self, game: &'static Game) {
+        self.game = Some(game);
+        self.choice = reference(game, &self.gpu, &self.mode);
+        self.reload();
+    }
+    fn reload(&mut self) {
+        let Some(game) = self.game else { return };
+        self.rows = self.choice.rows(game);
+        self.message = None;
+        self.review = None;
+        self.compare = Choice::Empty;
+        self.other.clear();
+        self.differences = false;
+        self.reset_scroll = true;
+        self.unavailable = None;
+        self.config = match Config::open(&game.id, &self.rows) {
+            Ok(Some(config)) => Some(config),
+            Ok(None) => {
+                self.unavailable = Some("View only. This game needs manual setup.".to_owned());
+                None
+            }
+            Err(e) => {
+                self.unavailable = Some(format!("{e:#}"));
+                None
+            }
+        };
+        self.checked = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, _)| self.editable(i))
+            .collect();
+    }
+    fn editable(&self, i: usize) -> bool {
+        self.config
+            .as_ref()
+            .and_then(|c| c.mappings[i].as_ref())
+            .is_some_and(|m| m.changed())
+    }
+    pub fn reviewing(&self) -> bool {
+        self.review.is_some()
+    }
+
+    fn request(&mut self, restore: bool) {
+        let Some(config) = &self.config else { return };
+        let result = if restore {
+            config.restore_review()
+        } else {
+            config.review(&self.rows, &self.checked)
+        };
+        match result {
+            Ok(review) => self.review = Some(review),
+            Err(e) => self.message = Some((format!("{e:#}"), Tone::Error)),
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, installed: Option<&HashSet<&'static str>>) {
+        let Some(installed) = installed else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(note("Finding installed games…"));
+            });
+            return;
+        };
+        if self.game.is_none()
+            && let Some(game) = catalog::games()
+                .iter()
+                .find(|g| installed.contains(g.id.as_str()))
+                .or_else(|| catalog::games().first())
+        {
+            self.select(game);
+        }
+        let count = self.checked.iter().filter(|x| **x).count();
+        let can_restore = self.config.as_ref().is_some_and(Config::can_restore);
+        title(ui, "Game presets", "", |ui| {
+            if ui
+                .add_enabled_ui(count > 0, |ui| {
+                    primary(ui, &format!("Review changes ({count})"))
+                })
+                .inner
+                .clicked()
+            {
+                self.request(false);
+            }
+            if ui
+                .add_enabled_ui(can_restore, |ui| regular(ui, "Restore"))
+                .inner
+                .on_disabled_hover_text("A backup must match the current file.")
+                .clicked()
+            {
+                self.request(true);
+            }
+            if regular(ui, "Reload")
+                .on_hover_text("Read the current game settings again")
+                .clicked()
+            {
+                self.reload();
+            }
+        });
+        let Some(_) = self.game else {
+            status(
+                ui,
+                "The bundled game catalog could not be read.",
+                Tone::Error,
+            );
+            return;
+        };
+        if let Some((text, tone)) = &self.message {
+            status(ui, text, *tone);
+        }
+        let width = (ui.available_width() * 0.246).clamp(192., 305.);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.;
+            ui.allocate_ui_with_layout(
+                vec2(width, ui.available_height()),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    self.library(ui, installed);
+                },
+            );
+            ui.allocate_ui_with_layout(ui.available_size(), Layout::top_down(Align::Min), |ui| {
+                let game = self.game.unwrap();
+                card(ui).inner_margin(15).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.source(ui, game);
+                    self.options(ui, game);
+                    self.table(ui);
+                });
+            });
+        });
+    }
+
+    fn library(&mut self, ui: &mut Ui, installed: &HashSet<&'static str>) {
+        card(ui).inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(heading("Open Game Settings", 15.));
+            ui.label(note(format!(
+                "{} games   ·   {} installed",
+                catalog::games().len(),
+                installed.len()
+            )));
+            ui.add_space(3.);
+            search(ui, &mut self.search, "Find a game", ui.available_width());
+            ui.checkbox(&mut self.installed_only, "Installed only");
+            let q = self.search.to_lowercase();
+            let mut found = false;
+            scroll(ui, "catalog-games", |ui| {
+                let mut games: Vec<_> = catalog::games().iter().collect();
+                games.sort_by_key(|g| !installed.contains(g.id.as_str()));
+                for g in games {
+                    let local = installed.contains(g.id.as_str());
+                    if (self.installed_only && !local)
+                        || (!q.is_empty()
+                            && !g.title.to_lowercase().contains(&q)
+                            && !g.executables.iter().any(|e| e.to_lowercase().contains(&q))
+                            && !g.steam.is_some_and(|id| id.to_string() == q))
+                    {
+                        continue;
+                    }
+                    found = true;
+                    let active = self.game.is_some_and(|game| game.id == g.id);
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::click());
+                    let c = palette(ui);
+                    if active || response.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            11,
+                            if active { c.selected } else { c.hover },
+                        );
+                    }
+                    if local {
+                        ui.painter()
+                            .circle_filled(rect.left_center() + vec2(10., 0.), 3., c.green);
+                    }
+                    let text = heading(&g.title, 13.5).color(if active { c.green } else { c.text });
+                    let label =
+                        Rect::from_min_max(rect.min + vec2(19., 0.), rect.max - vec2(6., 0.));
+                    ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(label)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    )
+                    .add(
+                        Label::new(text)
+                            .halign(Align::Min)
+                            .truncate()
+                            .selectable(false)
+                            .sense(Sense::hover()),
+                    );
+                    response.widget_info(|| {
+                        WidgetInfo::selected(WidgetType::SelectableLabel, true, active, &g.title)
+                    });
+                    let response = response
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(&g.title);
+                    if response.clicked() && !active {
+                        self.select(g);
+                    }
+                    if active && self.reset_scroll {
+                        response.scroll_to_me(Some(Align::Center));
+                    }
+                }
+                if !found {
+                    ui.label(note("No matching games."));
+                }
+            });
+        });
+    }
+
+    fn source(&mut self, ui: &mut Ui, g: &Game) {
+        ui.add(Label::new(heading(&g.title, 20.)).truncate())
+            .on_hover_text(g.edition.as_ref().unwrap_or(&g.title));
+        let old = self.choice.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            if g.nvidia.is_some()
+                && segment(ui, "NVIDIA", matches!(old, Choice::Nvidia(..)))
+                    .on_hover_text("NVIDIA Recommended")
+                    .clicked()
+                && !matches!(old, Choice::Nvidia(..))
+            {
+                self.choice = reference(g, &self.gpu, &self.mode);
+            }
+            if !g.profiles.is_empty()
+                && segment(ui, "Community", matches!(old, Choice::Community(_))).clicked()
+                && !matches!(old, Choice::Community(_))
+            {
+                self.choice = Choice::Community(0);
+            }
+            if g.historical.is_some()
+                && segment(ui, "Historical", matches!(old, Choice::History(_))).clicked()
+                && !matches!(old, Choice::History(_))
+            {
+                self.choice = Choice::History(0);
+            }
+            if !g.vendor_tips.is_empty() && segment(ui, "Guide", old == Choice::Guide).clicked() {
+                self.choice = Choice::Guide;
+            }
+        });
+        let history = matches!(self.choice, Choice::History(_));
+        match &mut self.choice {
+            Choice::Nvidia(i, mode) => {
+                let n = g.nvidia.as_ref().unwrap();
+                ui.horizontal_wrapped(|ui| {
+                    ComboBox::from_id_salt("gpu-reference")
+                        .width(122.)
+                        .selected_text(&n.results[*i].gpu)
+                        .show_ui(ui, |ui| {
+                            for (idx, r) in n.results.iter().enumerate() {
+                                if ui.selectable_value(i, idx, &r.gpu).changed()
+                                    && !r.modes.contains_key(mode.as_str())
+                                {
+                                    *mode = r.modes.first_key_value().unwrap().0.clone()
+                                }
+                            }
+                        });
+                    let r = &n.results[*i];
+                    ComboBox::from_id_salt("mode-reference")
+                        .width(130.)
+                        .selected_text(mode.replace('x', " × "))
+                        .show_ui(ui, |ui| {
+                            for m in r.resolutions() {
+                                ui.selectable_value(mode, m.to_string(), m.replace('x', " × "));
+                            }
+                        });
+                    let exact = self.gpu == catalog::gpu_key(&r.gpu) && self.mode == *mode;
+                    badge(
+                        ui,
+                        if exact {
+                            "GPU + desktop match"
+                        } else {
+                            "Reference hardware"
+                        },
+                        if exact { Tone::Success } else { Tone::Warning },
+                    );
+                });
+                ui.label(note(format!(
+                    "NVIDIA Recommended  ·  {}  ·  {} GB  ·  {}",
+                    n.cpu, n.ram_gb, n.observed
+                )));
+            }
+            Choice::Community(i) | Choice::History(i) => {
+                let profiles = if history {
+                    &g.historical.as_ref().unwrap().profiles
+                } else {
+                    &g.profiles
+                };
+                if let Some(selected) = profiles.get(*i) {
+                    ComboBox::from_id_salt("profile")
+                        .selected_text(&selected.name)
+                        .width(ui.available_width() - 14.)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for (idx, p) in profiles.iter().enumerate() {
+                                ui.selectable_value(i, idx, &p.name);
+                            }
+                        });
+                }
+            }
+            _ => {}
+        }
+        if self.choice != old {
+            self.reload();
+        }
+        let mut sources = vec![];
+        let mut context = None;
+        match self.choice {
+            Choice::Community(i) => {
+                let p = &g.profiles[i];
+                let state = if p.status == "tested" {
+                    "Tested"
+                } else {
+                    "Proposed · Untested"
+                };
+                context = Some(format!("{state}  ·  Base preset — {}. {}", p.base, p.notes));
+                for s in &g.sources {
+                    if p.sources.contains(&s.id) {
+                        sources.push((s.author.as_str(), s.title.as_str(), s.url.as_str()));
+                    }
+                }
+            }
+            Choice::History(i) => {
+                let p = &g.historical.as_ref().unwrap().profiles[i];
+                context = Some(format!(
+                    "Historical · Untested on current builds. {}",
+                    p.notes
+                ));
+                if let Some(url) = p.source.as_deref() {
+                    sources.push(("Source", &p.name, url));
+                }
+            }
+            Choice::Guide => {
+                context = Some("Individual tips from NVIDIA’s published graphics guide.".into());
+                for s in &g.sources {
+                    if self
+                        .rows
+                        .iter()
+                        .any(|row| row.source.as_ref() == Some(&s.id))
+                    {
+                        sources.push((&s.author, &s.title, &s.url));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(context) = context {
+            ui.add(Label::new(note(&context)).truncate())
+                .on_hover_text(&context);
+            ui.horizontal_wrapped(|ui| {
+                for (author, title, url) in sources {
+                    if url.starts_with("https://") {
+                        ui.hyperlink_to(author, url).on_hover_text(title);
+                    }
+                }
+            });
+        }
+    }
+
+    fn options(&mut self, ui: &mut Ui, g: &Game) {
+        rule(ui);
+        let before = self.compare.clone();
+        let available = self
+            .checked
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.editable(*i))
+            .count();
+        if let Some(info) = &self.unavailable {
+            ui.add(Label::new(note(info)).truncate())
+                .on_hover_text(info);
+        } else if let Some(cfg) = &self.config {
+            ui.horizontal(|ui| {
+                let all = self.checked.iter().filter(|v| **v).count() == available;
+                if ui
+                    .add_enabled(
+                        available > 0,
+                        Button::new(if all {
+                            "Clear selection"
+                        } else {
+                            "Select changes"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.checked = (0..self.rows.len())
+                        .map(|i| !all && cfg.mappings[i].as_ref().is_some_and(|m| m.changed()))
+                        .collect();
+                }
+                let mapped = cfg.mappings.iter().flatten().count();
+                ui.label(note(format!(
+                    "{} of {} mapped   ·   {available} changes",
+                    mapped,
+                    self.rows.len()
+                )))
+                .on_hover_text(cfg.path().display().to_string());
+                right(ui, |ui| {
+                    if cfg.backup_dir().is_dir()
+                        && ui
+                            .link("Backups")
+                            .on_hover_text(cfg.backup_dir().display().to_string())
+                            .clicked()
+                    {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(cfg.backup_dir())
+                            .spawn();
+                    }
+                });
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(note("Compare with"));
+            let default = if self.config.is_some() {
+                "Current settings"
+            } else {
+                "No comparison"
+            };
+            ComboBox::from_id_salt("compare")
+                .selected_text(if self.compare == Choice::Empty {
+                    default.into()
+                } else {
+                    self.compare.name(g)
+                })
+                .width((ui.available_width() - 158.).clamp(135., 306.))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.compare, Choice::Empty, default);
+                    let mut other = |c: Choice| {
+                        if c != self.choice {
+                            let name = c.name(g);
+                            ui.selectable_value(&mut self.compare, c, name);
+                        }
+                    };
+                    for i in 0..g.profiles.len() {
+                        other(Choice::Community(i));
+                    }
+                    if let Some(h) = &g.historical {
+                        for i in 0..h.profiles.len() {
+                            other(Choice::History(i));
+                        }
+                    }
+                    if !g.vendor_tips.is_empty() {
+                        other(Choice::Guide);
+                    }
+                    if let Some(n) = &g.nvidia {
+                        for (i, r) in n.results.iter().enumerate() {
+                            for mode in r.resolutions() {
+                                other(Choice::Nvidia(i, mode.into()));
+                            }
+                        }
+                    }
+                });
+            if self.config.is_some() || self.compare != Choice::Empty {
+                ui.checkbox(&mut self.differences, "Differences only")
+                    .on_hover_text("Show different values for settings available on both sides.");
+            }
+        });
+        if before != self.compare {
+            self.other = self.compare.rows(g);
+            self.reset_scroll = true;
+            self.differences = false;
+        }
+    }
+
+    fn table(&mut self, ui: &mut Ui) {
+        let local = self.compare == Choice::Empty;
+        let c = palette(ui);
+        let space = ui.available_width() - 24.;
+        let key = space * 0.43;
+        let value = space * 0.25;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            column(ui, key, "SETTING", c.dim, 24.);
+            column(
+                ui,
+                value,
+                if local {
+                    if self.config.is_some() {
+                        "CURRENT"
+                    } else {
+                        "APPLY"
+                    }
+                } else {
+                    "COMPARE"
+                },
+                c.dim,
+                24.,
+            );
+            column(ui, value, "PRESET", c.dim, 24.);
+        });
+        rule(ui);
+        let mut scroll = ScrollArea::vertical()
+            .id_salt("settings-list")
+            .auto_shrink([false, false]);
+        if std::mem::take(&mut self.reset_scroll) {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(4., 2.);
+            let mut visible = 0;
+            for (i, row) in self.rows.iter().enumerate() {
+                let mapping = self
+                    .config
+                    .as_ref()
+                    .and_then(|cfg| cfg.mappings[i].as_ref());
+                let supported = mapping.is_some_and(|m| m.changed());
+                let other = self
+                    .other
+                    .iter()
+                    .find(|s| s.label.eq_ignore_ascii_case(&row.label));
+                let changed = if local {
+                    supported
+                } else {
+                    other
+                        .is_some_and(|o| !o.unavailable && !row.unavailable && o.value != row.value)
+                };
+                if self.differences && !changed {
+                    continue;
+                }
+                visible += 1;
+                let current = if !local {
+                    other.map_or("—", |s| {
+                        if s.unavailable {
+                            "Unavailable"
+                        } else {
+                            &s.value
+                        }
+                    })
+                } else if let Some(m) = mapping {
+                    &m.current
+                } else if row.unavailable {
+                    "—"
+                } else {
+                    "Manual"
+                };
+                let preset = if row.unavailable {
+                    "Unavailable"
+                } else {
+                    &row.value
+                };
+                let detail = if row.why.is_empty() {
+                    row.label.clone()
+                } else {
+                    format!("{}\n{}", row.label, row.why)
+                };
+                ui.horizontal(|ui| {
+                    let start = ui.cursor().left();
+                    if supported {
+                        ui.checkbox(&mut self.checked[i], "")
+                            .on_hover_text("Include this game setting when applying the preset");
+                    } else if mapping.is_some() {
+                        dot(ui, Tone::Success);
+                    }
+                    let offset = ui.cursor().left() - start;
+                    column(ui, key - offset, &row.label, c.text, 34.).on_hover_text(detail);
+                    column(ui, value, current, c.dim, 34.).on_hover_text(current);
+                    column(
+                        ui,
+                        value,
+                        preset,
+                        if row.unavailable {
+                            c.muted
+                        } else if changed {
+                            c.green
+                        } else {
+                            c.text
+                        },
+                        34.,
+                    )
+                    .on_hover_text(if row.unavailable {
+                        row.why.as_str()
+                    } else {
+                        preset
+                    });
+                });
+                rule(ui);
+            }
+            if visible == 0 {
+                ui.label(note("No differences among comparable settings."));
+            }
+        });
+    }
+
+    pub fn confirm(&mut self, ctx: &Context) {
+        let (Some(review), Some(config), Some(game)) = (&self.review, &self.config, self.game)
+        else {
+            return;
+        };
+        let mut cancel = false;
+        let mut apply = false;
+        let close = modal(ctx, "game-config-review", |ui| {
+            ui.label(heading(
+                if review.restoring {
+                    "Restore game settings?"
+                } else {
+                    "Apply game settings?"
+                },
+                22.,
+            ));
+            ui.label(heading(&game.title, 16.));
+            ui.label(note(config.path().display().to_string()));
+            if review.restoring {
+                ui.label("Restore the complete file from the last matching backup. This also backs up the current file.");
+            } else {
+                ui.label(note(format!(
+                    "{}   ·   Only the {} checked settings will change. Preset sliders and manual settings stay as they are.",
+                    self.choice.name(game),
+                    review.changes.len()
+                )));
+                ScrollArea::vertical().max_height(230.).show(ui, |ui| {
+                    for (key, from, to) in &review.changes {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(heading(key, 13.));
+                            ui.label(note(format!("{from} → {to}")));
+                        });
+                    }
+                });
+            }
+            ui.label(note("Close the game first. VectorPanel verifies a local backup before replacing the file. A later edit by the game may require manual recovery."));
+            ui.horizontal(|ui| {
+                cancel = regular(ui, "Cancel").clicked();
+                right(ui, |ui| {
+                    apply = primary(
+                        ui,
+                        if review.restoring {
+                            "Restore backup"
+                        } else {
+                            "Back up and apply"
+                        },
+                    )
+                    .clicked()
+                });
+            });
+        });
+        if apply && !cfg!(feature = "ui-smoke-test") {
+            let result = config.commit(self.review.take().unwrap());
+            self.reload();
+            self.message = Some(match result {
+                Ok(file) => (
+                    format!(
+                        "Game settings saved and verified. Backup in {}.",
+                        file.parent().unwrap().display()
+                    ),
+                    Tone::Success,
+                ),
+                Err(e) => (format!("{e:#}"), Tone::Error),
+            });
+        } else if cancel || close {
+            self.review = None;
+        }
+    }
+}
+
+#[cfg(feature = "ui-smoke-test")]
+impl Panel {
+    pub(super) fn smoke_name(&self) -> &'static str {
+        if self.reviewing() {
+            "PresetReview"
+        } else if self.compare != Choice::Empty {
+            "PresetComparison"
+        } else {
+            "Presets"
+        }
+    }
+
+    pub(super) fn next_smoke_view(&mut self) -> bool {
+        if self.review.take().is_some() {
+            return false;
+        }
+        let Some(game) = self.game else { return false };
+        if self.compare == Choice::Empty && !game.profiles.is_empty() {
+            let nvidia = self.choice.clone();
+            if nvidia == Choice::Empty {
+                return false;
+            }
+            self.choice = Choice::Community(0);
+            self.reload();
+            self.compare = nvidia;
+            self.other = self.compare.rows(game);
+            return true;
+        }
+        if self.checked.contains(&true) {
+            self.request(false);
+        }
+        self.reviewing()
+    }
+}
+
+fn column(ui: &mut Ui, width: f32, text: &str, color: Color32, height: f32) -> Response {
+    ui.add_sized(
+        [width.max(15.), height],
+        Label::new(
+            RichText::new(text)
+                .size(if height < 30. { 11.5 } else { 13.5 })
+                .color(color),
+        )
+        .truncate()
+        .halign(Align::Min),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_an_exact_gpu_and_screen_or_a_valid_reference() {
+        let game = catalog::by_name("Cyberpunk 2077").unwrap();
+        let gpu = catalog::gpu_key("NVIDIA GeForce RTX 4070");
+        let selected = reference(game, &gpu, "3840x2160");
+        assert_eq!(selected.name(game), "RTX 4070 · 3840 × 2160");
+        let Choice::Nvidia(i, mode) = reference(game, &gpu, "123x456") else {
+            panic!()
+        };
+        assert_eq!(
+            catalog::gpu_key(&game.nvidia.as_ref().unwrap().results[i].gpu),
+            gpu
+        );
+        assert_eq!(mode, "2560x1440");
+        for game in catalog::games() {
+            let choice = reference(game, "unknown", "0x0");
+            assert!(!choice.rows(game).is_empty());
+            assert!(!choice.name(game).is_empty());
+        }
+    }
+
+    #[test]
+    fn switching_games_drops_the_comparison_and_selection() {
+        let mut panel = Panel {
+            compare: Choice::Nvidia(3, "3840x2160".into()),
+            differences: true,
+            checked: vec![true],
+            ..Default::default()
+        };
+        let game = catalog::games()
+            .iter()
+            .find(|g| g.nvidia.is_none())
+            .unwrap();
+        panel.select(game);
+        assert_eq!(panel.choice, Choice::Community(0));
+        assert_eq!(panel.compare, Choice::Empty);
+        assert!(!panel.differences);
+        assert!(!panel.checked.contains(&true));
+        assert!(panel.config.is_none());
+    }
+}

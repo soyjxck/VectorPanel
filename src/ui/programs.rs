@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use eframe::egui::*;
-use std::{fs, path::Path, sync::mpsc, thread, time::Duration};
+use std::{collections::HashSet, fs, path::Path, sync::mpsc, thread, time::Duration};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
 enum Filter {
@@ -24,6 +24,8 @@ enum Discovery {
 
 #[derive(Default)]
 pub struct Programs {
+    pub(super) preset: Option<&'static crate::catalog::Game>,
+    installed_ids: Option<HashSet<&'static str>>,
     local: Vec<Program>,
     driver: Vec<DriverProfile>,
     scan: Option<mpsc::Receiver<Discovery>>,
@@ -85,6 +87,7 @@ fn add_manual(list: &mut Vec<Program>, exe: &str) {
         .to_string_lossy()
         .into_owned();
     list.push(Program {
+        steam_id: None,
         name,
         exe: exe.into(),
         game: false,
@@ -135,11 +138,33 @@ impl Programs {
             let _ = tx.send(Discovery::Local(list, error));
         });
     }
+    pub(super) fn installed(&mut self, ctx: &Context) -> Option<&HashSet<&'static str>> {
+        self.start();
+        self.poll(ctx);
+        if self.scan.is_some() && self.local.is_empty() {
+            return None;
+        }
+        Some(self.installed_ids.get_or_insert_with(|| {
+            self.local
+                .iter()
+                .filter_map(crate::catalog::matched)
+                .map(|g| g.id.as_str())
+                .collect()
+        }))
+    }
+    pub(super) fn installed_game(&self, exe: &str) -> Option<&'static crate::catalog::Game> {
+        if let Some(p) = self.local.iter().find(|p| p.exe.eq_ignore_ascii_case(exe)) {
+            crate::catalog::matched(p)
+        } else {
+            crate::catalog::for_exe(exe)
+        }
+    }
     fn poll(&mut self, ctx: &Context) {
         if let Some(rx) = &self.scan {
             loop {
                 match rx.try_recv() {
                     Ok(Discovery::Local(v, error)) => {
+                        self.installed_ids = None;
                         self.local = v;
                         self.error = error;
                     }
@@ -174,6 +199,7 @@ impl Programs {
         if !self.local.iter().any(|p| p.exe.eq_ignore_ascii_case(exe)) {
             remember(exe)?;
             add_manual(&mut self.local, exe);
+            self.installed_ids = None;
         }
         sort(&mut self.local);
         let name = self
@@ -425,14 +451,29 @@ impl Programs {
                         let active = current.is_some_and(|s| s.exe.as_ref() == Some(&p.exe));
                         let exe = profiles::program_name(&p.exe).unwrap_or(&p.exe);
                         let icon = self.icons.get(ui.ctx(), &p.exe);
-                        program_row(
-                            ui,
-                            &p.name,
-                            exe,
-                            if narrow { "" } else { &p.source },
-                            icon,
-                            active,
-                        )
+                        if !narrow && let Some(game) = crate::catalog::matched(p) {
+                            ui.horizontal(|ui| {
+                                let width = ui.available_width() - 103.;
+                                let response = ui.allocate_ui_with_layout(
+                                    vec2(width, height),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(width);
+                                        program_row(ui, &p.name, exe, &p.source, icon, active)
+                                    },
+                                ).inner;
+                                if regular(ui, "Presets")
+                                    .on_hover_text(format!("Browse graphics presets for {}", game.title))
+                                    .clicked()
+                                {
+                                    self.preset = Some(game);
+                                }
+                                response
+                            }).inner
+                        } else {
+                            let source = if narrow { "" } else { &p.source };
+                            program_row(ui, &p.name, exe, source, icon, active)
+                        }
                         .on_hover_text(format!("{}\n{}", p.name, p.exe))
                     };
                     if !driver {
@@ -463,6 +504,7 @@ impl Programs {
             match forget(&self.local[i].exe) {
                 Ok(()) => {
                     self.local.remove(i);
+                    self.installed_ids = None;
                     self.error = None;
                 }
                 Err(e) => self.error = Some(format!("Could not update the program list. {e:#}")),

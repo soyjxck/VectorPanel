@@ -24,6 +24,15 @@ enum Event {
     Failed(String),
 }
 
+fn release_badge(has_release: bool, error: Option<&str>) -> Option<(&'static str, Tone)> {
+    match (has_release, error) {
+        (true, Some(_)) => Some(("Update failed", Tone::Warning)),
+        (false, Some(_)) => Some(("Check failed", Tone::Warning)),
+        (true, None) => Some(("Update available", Tone::Success)),
+        (false, None) => None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Updates {
     last_attempt: Option<Instant>,
@@ -71,7 +80,7 @@ impl Updates {
         self.progress.is_some()
     }
     pub(super) fn available(&self) -> bool {
-        self.release.is_some()
+        self.release.is_some() && self.error.is_none()
     }
     pub(super) fn discard(&mut self) {
         self.events = None;
@@ -115,6 +124,9 @@ impl Updates {
             return;
         }
         self.last_attempt = Some(Instant::now());
+        // Only a successful refresh can offer an asset again. A failed download
+        // can still retry the release from the most recent successful check.
+        self.release = None;
         self.start(|_| app_release::check().map(Event::Checked));
     }
 
@@ -127,10 +139,10 @@ impl Updates {
         };
         self.progress = Some((0, release.size));
         self.start(move |tx| {
-            let bytes = app_release::download(&release, |n, total| {
+            let update = app_release::download(&release, |n, total| {
                 let _ = tx.send(Event::Progress(n, total));
             })?;
-            app_install::prepare(&bytes, &release.version).map(Event::Prepared)
+            app_install::prepare(&update).map(Event::Prepared)
         });
     }
 
@@ -140,7 +152,7 @@ impl Updates {
                 Ok(e) => e,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    Event::Failed("The update check stopped. Try again.".into())
+                    Event::Failed("The update request stopped. Try again.".into())
                 }
             };
             match event {
@@ -195,11 +207,11 @@ impl Updates {
                     } else if self.busy() {
                         badge(ui, "Checking…", Tone::Info);
                     } else if self.prepared.is_some() {
-                        badge(ui, "Ready to install", Tone::Success);
-                    } else if self.available() {
-                        badge(ui, "Update available", Tone::Success);
-                    } else if self.error.is_some() {
-                        badge(ui, "Check failed", Tone::Warning);
+                        badge(ui, "Signature verified", Tone::Success);
+                    } else if let Some((label, tone)) =
+                        release_badge(self.release.is_some(), self.error.as_deref())
+                    {
+                        badge(ui, label, tone);
                     } else if self.checked.is_some() {
                         badge(ui, "Up to date", Tone::Success);
                     }
@@ -215,7 +227,12 @@ impl Updates {
                                 self.error = None;
                             }
                         } else if !self.busy() {
-                            if self.available() && primary(ui, "Download update").clicked() {
+                            let label = if self.error.is_some() {
+                                "Retry download"
+                            } else {
+                                "Download update"
+                            };
+                            if self.release.is_some() && primary(ui, label).clicked() {
                                 self.download();
                             }
                             if regular(ui, "Check now").clicked() {
@@ -247,13 +264,17 @@ impl Updates {
                     };
                     ui.add(ProgressBar::new(ratio).fill(ACCENT).desired_height(6.));
                     ui.label(note(if n >= total && total > 0 {
-                        "Verifying update…".to_owned()
+                        "Verifying the VectorPanel signature and package…".to_owned()
                     } else {
                         format!("{:.1} of {:.1} MB", n as f64 / 1e6, total as f64 / 1e6)
                     }));
                 }
                 if let Some(message) = &self.error {
                     status(ui, message, Tone::Error);
+                } else {
+                    ui.label(note(
+                        "VectorPanel verifies the project signature on every app update.",
+                    ));
                 }
                 if let Some(reason) = blocked.filter(|_| self.prepared.is_some()) {
                     status(ui, reason, Tone::Warning);
@@ -396,6 +417,24 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_failure_takes_priority_over_a_retryable_release() {
+        let failure = Some("Invalid project signature");
+        assert!(matches!(
+            release_badge(true, failure),
+            Some(("Update failed", Tone::Warning))
+        ));
+        assert!(matches!(
+            release_badge(false, failure),
+            Some(("Check failed", Tone::Warning))
+        ));
+        assert!(matches!(
+            release_badge(true, None),
+            Some(("Update available", Tone::Success))
+        ));
+        assert!(release_badge(false, None).is_none());
+    }
+
     #[test]
     fn checks_require_opt_in_and_preserve_an_active_job() {
         let now = Instant::now();

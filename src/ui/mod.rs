@@ -9,6 +9,7 @@ mod factors;
 mod history;
 mod icons;
 mod links;
+mod presets;
 mod programs;
 #[cfg(feature = "ui-smoke-test")]
 mod smoke;
@@ -24,6 +25,7 @@ enum Page {
     Drivers,
     Settings,
     Programs,
+    Presets,
     Displays,
     Backups,
     Updates,
@@ -35,6 +37,7 @@ pub struct App {
     updates: updates::Updates,
     editor: editor::Editor,
     programs: programs::Programs,
+    presets: presets::Panel,
     displays: displays::Displays,
     dsr: dsr::Panel,
     history: history::History,
@@ -51,12 +54,23 @@ impl App {
         theme::install(ctx);
         let driver = Updater::new();
         let backdrop = theme::set_mode(ctx, driver.light_mode && !cfg!(feature = "ui-smoke-test"));
+        // After an update, show the running version and the fresh release check.
+        let page = if !cfg!(feature = "ui-smoke-test")
+            && std::env::args_os()
+                .nth(1)
+                .is_some_and(|arg| arg == crate::app_install::SHOW_UPDATES)
+        {
+            Page::Updates
+        } else {
+            Page::Drivers
+        };
         Self {
-            page: Page::Drivers,
+            page,
             driver,
             updates: updates::Updates::default(),
             editor: Default::default(),
             programs: Default::default(),
+            presets: Default::default(),
             displays: Default::default(),
             dsr: dsr::Panel::new(ctx),
             history: Default::default(),
@@ -71,6 +85,22 @@ impl App {
     fn go(&mut self, page: Page) {
         if self.page == page || self.dsr.scaling_pending() {
             return;
+        }
+        if page == Page::Presets {
+            let game = if self.page == Page::Settings {
+                self.editor.current.as_ref().and_then(|s| {
+                    if let Some(exe) = &s.exe {
+                        self.programs.installed_game(exe)
+                    } else if s.named {
+                        crate::catalog::by_name(&s.profile)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                self.programs.preset.take()
+            };
+            self.presets.open(game, &self.driver);
         }
         self.page = page;
         self.dsr.invalidate();
@@ -145,6 +175,7 @@ impl App {
                     (Page::Drivers, "Drivers", '\u{e896}'),
                     (Page::Settings, "3D settings", '\u{e9e9}'),
                     (Page::Programs, "Games & apps", '\u{e7fc}'),
+                    (Page::Presets, "Game presets", '\u{e9d9}'),
                     (Page::Displays, "Displays", '\u{e7f4}'),
                     (Page::Backups, "Backups", '\u{e81c}'),
                 ] {
@@ -406,7 +437,11 @@ impl eframe::App for App {
                             self.editor.open(name, snap);
                             self.page = Page::Settings;
                         }
+                        if self.programs.preset.is_some() {
+                            self.go(Page::Presets);
+                        }
                     }
+                    Page::Presets => self.presets.show(ui, self.programs.installed(ctx)),
                     Page::Displays => self.displays.show(ui, &mut self.dsr),
                     Page::Backups => {
                         if self.history.show(ui, &mut self.editor) {
@@ -432,6 +467,8 @@ impl eframe::App for App {
             self.displays.color.confirm(ctx);
         } else if self.displays.desktop.previewing() {
             self.displays.desktop.confirm(ctx);
+        } else if self.presets.reviewing() {
+            self.presets.confirm(ctx);
         } else if self.editor.review {
             self.editor.confirm(ctx, driver);
             if std::mem::take(&mut self.editor.saved) {

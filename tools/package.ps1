@@ -8,14 +8,17 @@ try {
         throw "Could not determine the package version"
     }
     $version = $Matches[1]
+    $dist = Join-Path $root 'dist'
+    $archive = Join-Path $dist "VectorPanel-$version-windows-x64.zip"
+    if (Test-Path -LiteralPath "$archive.sig") {
+        throw 'A signed package already exists for this version. Bump the version or archive the signed pair before rebuilding.'
+    }
     cargo build --locked --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
     python tools/notices.py
     if ($LASTEXITCODE -ne 0) { throw 'Third-party notice generation failed' }
 
-    $dist = Join-Path $root 'dist'
     $folder = Join-Path $dist 'VectorPanel'
-    $archive = Join-Path $dist "VectorPanel-$version-windows-x64.zip"
     New-Item -ItemType Directory -Path $folder -Force | Out-Null
     $payload = @(
         'target/release/vector-panel.exe',
@@ -36,6 +39,8 @@ try {
     )
     Compress-Archive -LiteralPath $inputs -DestinationPath $source -CompressionLevel Optimal -Force
     Get-Item -LiteralPath $archive,$source | Select-Object FullName, Length
+    Write-Output "Portable ZIP SHA-256 $((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash)"
+    Write-Output 'Use tools\sign-update.ps1 to sign the reviewed ZIP before distribution.'
 }
 finally {
     Pop-Location

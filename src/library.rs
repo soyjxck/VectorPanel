@@ -22,6 +22,7 @@ use windows_sys::Win32::{
 
 #[derive(Clone, Debug)]
 pub struct Program {
+    pub steam_id: Option<u32>,
     pub name: String,
     pub exe: String,
     pub source: String,
@@ -77,6 +78,16 @@ impl Index {
             && !path.components().any(|c| c == Component::ParentDir)
     }
     fn add(&mut self, name: &str, path: &Path, source: &str, game: bool) {
+        self.add_with_id(name, path, source, game, None);
+    }
+    fn add_with_id(
+        &mut self,
+        name: &str,
+        path: &Path,
+        source: &str,
+        game: bool,
+        steam_id: Option<u32>,
+    ) {
         if !self.local(path) || !candidate(path) {
             return;
         }
@@ -100,6 +111,7 @@ impl Index {
         self.entries.insert(
             key,
             Program {
+                steam_id,
                 name: name.into(),
                 exe,
                 source: source.into(),

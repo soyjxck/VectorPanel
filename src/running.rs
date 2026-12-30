@@ -138,6 +138,26 @@ fn image_path(pid: u32, buffer: &mut [u16]) -> Option<String> {
 }
 
 fn scan(rules: &Rules, known: &Known, buffer: &mut [u16]) -> Result<Known> {
+    let mut found = Known::new();
+    processes(|pid, name| {
+        if let Some(image) = rules.identify(pid, name, known, || image_path(pid, buffer)) {
+            found.insert(pid, image);
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+pub fn ensure_closed(names: &[&str]) -> Result<()> {
+    processes(|_, current| {
+        if names.iter().any(|n| n.eq_ignore_ascii_case(current)) {
+            bail!("Close {current} before changing its settings.");
+        }
+        Ok(())
+    })
+}
+
+fn processes(mut visit: impl FnMut(u32, &str) -> Result<()>) -> Result<()> {
     // SAFETY: a successful Toolhelp snapshot is an owned kernel handle.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
@@ -148,7 +168,6 @@ fn scan(rules: &Rules, known: &Known, buffer: &mut [u16]) -> Result<Known> {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut found = Known::new();
     // SAFETY: row is sized and writable. No data is borrowed from the snapshot.
     let mut ok = unsafe { Process32FirstW(handle.as_raw_handle(), &mut row) };
     if ok == 0 {
@@ -161,10 +180,7 @@ fn scan(rules: &Rules, known: &Known, buffer: &mut [u16]) -> Result<Known> {
             .position(|&ch| ch == 0)
             .unwrap_or(row.szExeFile.len());
         let name = String::from_utf16_lossy(&row.szExeFile[..end]);
-        let pid = row.th32ProcessID;
-        if let Some(image) = rules.identify(pid, &name, known, || image_path(pid, buffer)) {
-            found.insert(pid, image);
-        }
+        visit(row.th32ProcessID, &name)?;
         // SAFETY: same live snapshot and sized writable structure as above.
         ok = unsafe { Process32NextW(handle.as_raw_handle(), &mut row) };
     }
@@ -172,7 +188,7 @@ fn scan(rules: &Rules, known: &Known, buffer: &mut [u16]) -> Result<Known> {
     if err.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
         bail!("Process enumeration was incomplete. {err}");
     }
-    Ok(found)
+    Ok(())
 }
 
 #[cfg(test)]

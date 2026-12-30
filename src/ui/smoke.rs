@@ -45,6 +45,8 @@ impl App {
             }
             let name = if self.editor.review {
                 "Review".to_owned()
+            } else if self.page == Page::Presets {
+                self.presets.smoke_name().into()
             } else if self.page == Page::Settings
                 && self.editor.group == Some(crate::profiles::Group::Dsr)
             {
@@ -139,7 +141,12 @@ impl App {
                 }
                 Page::Displays if self.displays.tab == 3 && self.dsr.next_smoke_tab() => {}
                 Page::Displays if self.displays.tab < 4 => self.displays.tab += 1,
-                Page::Displays => self.go(Page::Backups),
+                Page::Displays => {
+                    self.programs.preset = crate::catalog::by_name("Cyberpunk 2077");
+                    self.go(Page::Presets);
+                }
+                Page::Presets if self.presets.next_smoke_view() => {}
+                Page::Presets => self.go(Page::Backups),
                 Page::Backups => self.go(Page::Updates),
                 Page::Updates => ctx.send_viewport_cmd(ViewportCommand::Close),
             }

@@ -4,15 +4,15 @@ A native Rust desktop app for managing GeForce drivers, graphics profiles and di
 
 ## Running VectorPanel
 
-Extract the portable archive and open `vector-panel.exe`. Start as a regular user. NVIDIA's installer can request elevation. Certain driver profiles also require administrator rights to save. The VectorPanel executable is unsigned.
+Extract the portable archive and open `vector-panel.exe`. Start as a regular user. NVIDIA's installer can request elevation. Certain driver profiles also require administrator rights to save. The app verifies project signatures on update archives. The executable has no Windows Authenticode certificate, so Windows may show an unknown publisher.
 
 ### Updates
 
 Select **Updates** at the bottom of the sidebar to check VectorPanel and the NVIDIA driver together or separately. Each has its own switch for automatic checks. Both are on by default and check at startup and every 24 hours while the app is open. A green dot marks available updates. Downloads and installations always start with your click.
 
 - **VectorPanel** checks stable [GitHub releases](https://github.com/soyjxck/VectorPanel/releases). While the repository is private, install [GitHub CLI](https://cli.github.com/) in its default Program Files location and sign in with an account that has read access. The app uses the CLI's existing sign-in. It also supports public releases without the CLI.
-- **Download update** verifies the Windows x64 archive against the size and SHA-256 digest provided by GitHub and checks the unpacked app version. This is an integrity check. The app is unsigned. Keep all five files from the portable ZIP together in a writable folder and run as a standard user.
-- Choose **Update and restart** when ready. Save or discard any pending profile edits and finish display previews or active game display changes first. VectorPanel replaces only its packaged files and reopens. Local settings and backups stay in your user profile.
+- **Download update** checks the Windows x64 ZIP against GitHub's size and SHA-256 digest. Starting in 0.7.0, VectorPanel also requires a matching `.zip.sig` from the same release. It verifies the entire ZIP with its built-in public key before extraction and checks the executable version before installation. Keep all five files from the portable ZIP together in a writable folder and run as a standard user.
+- Choose **Update and restart** when ready. Save or discard any pending profile edits and finish display previews or active game display changes first. VectorPanel replaces only its packaged files and reopens on **Updates** so you can confirm the installed version. Local settings and backups stay in your user profile.
 - **View drivers** opens the Drivers page, where you can choose the release channel, download the package and start NVIDIA's installer.
 
 ### Appearance
@@ -37,6 +37,18 @@ Open **Games & apps** to browse installed programs, games or other applications.
 Choose **Add program…** if a game is missing. Right-click a local entry to copy its path. For a manually added entry you can also choose **Remove from list**. This action preserves the game and its NVIDIA profile.
 
 **NVIDIA profiles** searches the driver's full application catalogue by profile name or executable. This includes software you may never have installed. Several executables can share a profile, so check the target before applying changes. Choosing a local executable uses NVIDIA's application lookup. A new profile is created only when you save the first override.
+
+### Game presets
+
+Open **Game presets** to search the 101-game Open Game Settings catalogue offline. Use **Installed only** to narrow the list, or choose **Presets** beside a matching game in **Games & apps**.
+
+**NVIDIA** shows recommendations recorded for the selected GPU and resolution. Check both selectors when you see **Reference hardware**. Where available, switch to **Community** for proposed, untested presets, **Historical** for older configurations or **Guide** for individual NVIDIA tips. Use **Compare with** to check another preset or your current settings. **Differences only** shows changes for settings available on both sides.
+
+VectorPanel can edit the game files for **Cyberpunk 2077**, **Fallout 4**, **Grand Theft Auto V Legacy** and **Red Dead Redemption 2**. Other games are view only. Start the game once to create its settings file and set any base preset or **Manual** entries in the game. Close the game and launcher, then choose **Reload**. Clear any changes you want to skip, select **Review changes**, check the file and values, then choose **Back up and apply**. Only checked settings change.
+
+Before each save or restore, VectorPanel verifies a complete backup in `%LOCALAPPDATA%\VectorPanel\game-backups\<game-id>`. **Restore** replaces the entire file using the latest matching backup. If the game or another tool has since edited the file, automatic restore may be unavailable. Use **Backups** on the game page to find the saved copies.
+
+To refresh the bundled catalogue during development, rebuild the adjacent `open-game-settings` checkout, run `tools\sync-catalog.ps1` from the VectorPanel root, then rebuild VectorPanel. The script checks the local archive’s size and SHA-256 against its manifest before copying it.
 
 ### 3D settings
 
@@ -132,15 +144,32 @@ cargo build --locked --release
 cargo fmt --all --check
 cargo clippy --workspace --release --locked --all-targets --all-features -- -D warnings
 cargo test --workspace --locked --release
-cargo test --locked --release -- --include-ignored --skip app_release::tests::verify_published_package --test-threads=1
+cargo test --locked --release -- --include-ignored --skip app_release::tests:: --skip game_settings:: --test-threads=1
 ```
 
 The last command adds hardware and network checks. It expects an NVIDIA GPU, an active Windows display, the NVIDIA installer core, Microsoft Edge and access to NVIDIA’s driver service. The checks include local program discovery, NVIDIA profile enumeration, colour queries, Windows CDS_TEST mode validation and exercising preset choices and numeric endpoints in an unsaved driver session. They never install drivers, save driver settings or change the live display. DSR tests validate proposed changes with synthetic data. The read-only DSR query reports restricted access as an unavailable feature. A passing run does not verify a live SYSTEM write.
 
-To check the latest published package without installing it, run `cargo test --release --locked --bin vector-panel app_release::tests::verify_published_package -- --ignored --exact`. This requires read access to a published stable release.
+Run `cargo test --locked --bin vector-panel game_settings:: -- --ignored --nocapture` on a PC with settings for all four supported games to preview edits in memory. The checks leave the original files in place.
+
+Use `cargo test --locked --bin vector-panel app_release::tests::live_update_check -- --ignored --exact` to check release metadata. To check the latest signed package without installing it, run `cargo test --release --locked --bin vector-panel app_release::tests::verify_published_package -- --ignored --exact`. This requires read access to a signed stable release.
 
 For a visual smoke test, run `cargo run --locked --release --features ui-smoke-test`. This optional build renders the app offscreen, captures each view in dark mode under `target/ui-smoke` and light mode under `target/ui-smoke/light`, then exits without saving a theme preference. Captures may include installed game names, executable paths and hardware details. Set `VECTOR_PANEL_COMPACT=1` to check the minimum size. Rebuild without that feature to run the normal interactive app.
 
 Use `tools/package.ps1` to build the portable and source archives. Packaging also requires Python 3.9+ with the Rust toolchain documentation installed. See [third-party notices](THIRD_PARTY.md). The application source is [MIT licensed](LICENSE). NVIDIA and GeForce are trademarks of NVIDIA Corporation.
 
-For a new app release, bump both package versions and update the lock file, run the checks and package from the tagged source. Publish the unmodified `VectorPanel-X.Y.Z-windows-x64.zip` and source ZIP as a stable GitHub release tagged `vX.Y.Z` in `soyjxck/VectorPanel`. The update client ignores draft and prerelease builds.
+### Signing app updates
+
+VectorPanel uses ECDSA P-256 with SHA-256. The signing tool uses the current Windows account's `VectorPanel.Release.v1` key. The repository and source ZIP contain only the public key at `assets/update-key.blob`. Normal builds and signature verification need no signing key. Keep access to the signing account. Changing keys requires a trusted manual upgrade for clients with the old key.
+
+For a new version, bump both package versions, update the lock file, run the checks and package from the reviewed checkout. Review the five files and the SHA-256 shown by `tools\package.ps1`. Use the digest of that exact ZIP when signing. The examples use PowerShell from the repository root.
+
+```powershell
+$zip = '.\dist\VectorPanel-0.7.1-windows-x64.zip'
+.\tools\sign-update.ps1 -Sign -Package $zip -ExpectedSha256 '<reviewed SHA-256>'
+.\tools\test-sign-update.ps1 -Package $zip
+cargo test --locked --bin vector-panel app_release::tests::verify_local_package -- --ignored --exact
+```
+
+To check a downloaded pair with a trusted copy of the public key, place the signature beside the ZIP and run `.\tools\sign-update.ps1 -Verify -Package $zip`. Keep the private key in the Windows key store. `-PublicKey` prints the account's public key. `-Initialize` is only for first-time key creation and refuses to overwrite an existing key.
+
+Packaging and signing are local operations. When preparing a private GitHub release, keep the unchanged portable ZIP, its matching `.zip.sig` and the source ZIP together on the same stable `vX.Y.Z` release in `soyjxck/VectorPanel`. The updater ignores drafts and prereleases.

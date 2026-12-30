@@ -125,7 +125,7 @@ pub(super) fn collect(index: &mut Index) {
                 .into_iter()
                 .filter_map(|s| relative(&dir, s))
                 .collect();
-            games::game(index, &name, &dir, "Steam", paths);
+            games::game(index, &name, &dir, "Steam", paths, Some(id));
         }
     }
 }

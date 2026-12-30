@@ -19,7 +19,7 @@ pub(super) fn collect(index: &mut Index) {
             .map(PathBuf::from)
             .filter(|exe| exe.starts_with(&root))
             .or_else(|| relative(&root, &key.get_string("exeFile").ok()?));
-        game(index, &name, &root, "GOG", exe.into_iter().collect());
+        game(index, &name, &root, "GOG", exe.into_iter().collect(), None);
     });
     registry_branches(r"Software\Ubisoft\Launcher\Installs", |_, key| {
         let Ok(path) = key.get_string("InstallDir") else {
@@ -27,7 +27,7 @@ pub(super) fn collect(index: &mut Index) {
         };
         let root = PathBuf::from(path);
         if let Some(name) = root.file_name().and_then(|s| s.to_str()) {
-            game(index, name, &root, "Ubisoft Connect", vec![]);
+            game(index, name, &root, "Ubisoft Connect", vec![], None);
         }
     });
 }
@@ -133,7 +133,7 @@ fn xbox(index: &mut Index) {
                 })
                 .filter_map(|n| relative(&root, n.attribute("Name")?))
                 .collect();
-            game(index, title, &root, "Xbox", declared);
+            game(index, title, &root, "Xbox", declared, None);
         }
     }
 }
@@ -187,7 +187,7 @@ fn epic(index: &mut Index) {
         ) {
             index.add(name, &launch, "Epic Games", false);
         } else {
-            game(index, name, root, "Epic Games", vec![launch]);
+            game(index, name, root, "Epic Games", vec![launch], None);
         }
     }
 }
@@ -228,6 +228,7 @@ pub(super) fn game(
     root: &Path,
     source: &str,
     declared: Vec<PathBuf>,
+    steam_id: Option<u32>,
 ) {
     if !index.local(root) || root.file_name().is_none() || !root.is_dir() {
         return;
@@ -308,7 +309,7 @@ pub(super) fn game(
     let Some((_, _, main, _)) = scored.first() else {
         return;
     };
-    index.add(title, main, source, true);
+    index.add_with_id(title, main, source, true, steam_id);
     let alt = scored.iter().skip(1).find(|(_, _, path, matched)| {
         !main.as_os_str().eq_ignore_ascii_case(path.as_os_str())
             && (*matched
@@ -318,7 +319,13 @@ pub(super) fn game(
     });
     if let Some((_, _, path, _)) = alt {
         let filename = path.file_name().unwrap_or_default().to_string_lossy();
-        index.add(&format!("{title} ({filename})"), path, source, true);
+        index.add_with_id(
+            &format!("{title} ({filename})"),
+            path,
+            source,
+            true,
+            steam_id,
+        );
     }
 }
 
@@ -401,7 +408,8 @@ mod tests {
             fs::File::create(path).unwrap().set_len(512 * 1024).unwrap();
         }
         let mut index = Index::new();
-        game(&mut index, "Foo", root, "Steam", vec![loader]);
+        game(&mut index, "Foo", root, "Steam", vec![loader], Some(1234));
+        assert!(index.entries.values().all(|p| p.steam_id == Some(1234)));
         assert_eq!(index.entries.len(), 2);
         assert!(
             index

@@ -40,6 +40,7 @@ use windows_sys::Win32::{
 use zip::ZipArchive;
 
 const FINISH: &str = "--finish-vectorpanel-update";
+pub const SHOW_UPDATES: &str = "--show-updates";
 const PREFIX: &str = ".vectorpanel-update-";
 const EXE: &str = "vector-panel.exe";
 // The executable is committed last so a failed document replacement
@@ -260,9 +261,22 @@ fn fingerprint(dir: &Path, stage: &Path) -> Result<String> {
     Ok(format!("{:x}", result.finalize()))
 }
 
-/// The caller verifies the GitHub asset digest before passing bytes here.
-pub fn prepare(zip_bytes: &[u8], version: &str) -> Result<Prepared> {
+#[cfg(test)]
+pub(super) fn validate_local_package(update: &crate::app_release::VerifiedUpdate) -> Result<()> {
+    let dir = TempDir::new_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))?;
+    let mut expected = Sha256::new();
+    unpack(update.bytes(), dir.path(), &mut expected)?;
+    ensure!(executable_version(&dir.path().join(EXE))? == Version::parse(update.version())?);
+    let mut on_disk = Sha256::new();
+    hash_folder(dir.path(), &mut on_disk)?;
+    ensure!(expected.finalize() == on_disk.finalize());
+    Ok(())
+}
+
+/// Only authenticated archives can enter the staging path.
+pub fn prepare(update: &crate::app_release::VerifiedUpdate) -> Result<Prepared> {
     check_user()?;
+    let version = update.version();
     let wanted = Version::parse(version)?;
     ensure!(
         wanted.pre.is_empty()
@@ -279,7 +293,7 @@ pub fn prepare(zip_bytes: &[u8], version: &str) -> Result<Prepared> {
         .context("Extract VectorPanel to a folder you can write to before updating")?;
     let mut expected = Sha256::new();
     hash_folder(dir, &mut expected)?;
-    unpack(zip_bytes, stage.path(), &mut expected)?;
+    unpack(update.bytes(), stage.path(), &mut expected)?;
     ensure!(
         executable_version(&stage.path().join(EXE))? == wanted,
         "App version differs from the selected release"
@@ -449,6 +463,7 @@ fn install(dir: &Path, stage: &Path, launch: impl FnOnce() -> Result<()>) -> Res
 fn start(dir: &Path) -> Result<()> {
     Command::new(dir.join(EXE))
         .current_dir(dir)
+        .arg(SHOW_UPDATES)
         .spawn()
         .context("Could not open VectorPanel")?;
     Ok(())
