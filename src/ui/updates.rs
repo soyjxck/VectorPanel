@@ -1,0 +1,427 @@
+//! Checked in the background. Both the download and the restart require a click.
+use super::{App, theme::*};
+use crate::{
+    app_install::{self, Prepared},
+    app_release::{self, Release},
+    drivers::Branch,
+    updater::{Task, Updater},
+};
+use chrono::Local;
+use eframe::egui::*;
+use std::{
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
+
+const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+enum Event {
+    Checked(Option<Release>),
+    Progress(u64, u64),
+    Prepared(Prepared),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub(super) struct Updates {
+    last_attempt: Option<Instant>,
+    checked: Option<String>,
+    release: Option<Release>,
+    prepared: Option<Prepared>,
+    events: Option<Receiver<Event>>,
+    progress: Option<(u64, u64)>,
+    error: Option<String>,
+    pub(super) confirm: bool,
+    restarting: bool,
+}
+
+impl App {
+    pub(super) fn update_blocker(&self) -> Option<&'static str> {
+        if !self.editor.changes.is_empty() || self.editor.review {
+            Some("Apply or discard pending profile changes before restarting.")
+        } else if self.dsr.scaling_pending()
+            || self.dsr.previewing()
+            || self.displays.preview.is_some()
+            || self.displays.color.previewing()
+            || self.displays.desktop.previewing()
+            || self.dsr.manager.active.is_some()
+        {
+            Some("Finish the active display change or game session before restarting.")
+        } else if self.install || matches!(self.driver.task(), Some(Task::Download | Task::Launch))
+        {
+            Some("Finish the driver download or installer launch before restarting.")
+        } else if self.quitting || self.want_close {
+            Some("A close request is pending.")
+        } else {
+            None
+        }
+    }
+}
+
+impl Updates {
+    pub(super) fn restarting(&self) -> bool {
+        self.restarting
+    }
+    pub(super) fn busy(&self) -> bool {
+        self.events.is_some()
+    }
+    pub(super) fn downloading(&self) -> bool {
+        self.progress.is_some()
+    }
+    pub(super) fn available(&self) -> bool {
+        self.release.is_some()
+    }
+    pub(super) fn discard(&mut self) {
+        self.events = None;
+        self.progress = None;
+        self.prepared = None;
+        self.confirm = false;
+    }
+
+    fn due(&self, automatic: bool, now: Instant) -> bool {
+        automatic
+            && !self.busy()
+            && self.prepared.is_none()
+            && !self.restarting
+            && !self.confirm
+            && self
+                .last_attempt
+                .is_none_or(|t| now.saturating_duration_since(t) >= INTERVAL)
+    }
+
+    pub(super) fn check_if_due(&mut self, automatic: bool) {
+        if self.due(automatic, Instant::now()) && !cfg!(feature = "ui-smoke-test") {
+            self.check();
+        }
+    }
+
+    fn start(
+        &mut self,
+        work: impl FnOnce(&mpsc::Sender<Event>) -> anyhow::Result<Event> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.error = None;
+        self.events = Some(rx);
+        thread::spawn(move || {
+            let event = work(&tx).unwrap_or_else(|e| Event::Failed(format!("{e:#}")));
+            let _ = tx.send(event);
+        });
+    }
+
+    fn check(&mut self) {
+        if self.busy() || self.prepared.is_some() || cfg!(feature = "ui-smoke-test") {
+            return;
+        }
+        self.last_attempt = Some(Instant::now());
+        self.start(|_| app_release::check().map(Event::Checked));
+    }
+
+    fn download(&mut self) {
+        if self.busy() || self.prepared.is_some() || cfg!(feature = "ui-smoke-test") {
+            return;
+        }
+        let Some(release) = self.release.clone() else {
+            return;
+        };
+        self.progress = Some((0, release.size));
+        self.start(move |tx| {
+            let bytes = app_release::download(&release, |n, total| {
+                let _ = tx.send(Event::Progress(n, total));
+            })?;
+            app_install::prepare(&bytes, &release.version).map(Event::Prepared)
+        });
+    }
+
+    pub(super) fn poll(&mut self) {
+        while let Some(rx) = &self.events {
+            let event = match rx.try_recv() {
+                Ok(e) => e,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    Event::Failed("The update check stopped. Try again.".into())
+                }
+            };
+            match event {
+                Event::Checked(release) => {
+                    self.checked = Some(Local::now().format("%d %b %Y at %H:%M").to_string());
+                    self.release = release;
+                }
+                Event::Progress(n, total) => {
+                    self.progress = Some((n, total));
+                    continue;
+                }
+                Event::Prepared(p) => self.prepared = Some(p),
+                Event::Failed(message) => self.error = Some(message),
+            }
+            self.events = None;
+            self.progress = None;
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        driver: &mut Updater,
+        blocked: Option<&str>,
+    ) -> bool {
+        let mut go_drivers = false;
+        title(
+            ui,
+            "Updates",
+            "Choose when to download and install each update.",
+            |ui| {
+                let can_check = !self.busy() && self.prepared.is_none() && driver.task().is_none();
+                ui.add_enabled_ui(can_check, |ui| {
+                    if regular(ui, "Check both").clicked() {
+                        self.check();
+                        driver.check();
+                    }
+                });
+            },
+        );
+        scroll(ui, "updates-body", |ui| {
+            let panel =
+                card(ui).inner_margin(Margin::symmetric(20, if compact(ui) { 14 } else { 20 }));
+            ui.spacing_mut().item_spacing.y = 14.;
+            panel.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.;
+                ui.horizontal(|ui| {
+                    ui.label(heading("VectorPanel", 20.));
+                    if self.downloading() {
+                        badge(ui, "Downloading", Tone::Info);
+                    } else if self.busy() {
+                        badge(ui, "Checking…", Tone::Info);
+                    } else if self.prepared.is_some() {
+                        badge(ui, "Ready to install", Tone::Success);
+                    } else if self.available() {
+                        badge(ui, "Update available", Tone::Success);
+                    } else if self.error.is_some() {
+                        badge(ui, "Check failed", Tone::Warning);
+                    } else if self.checked.is_some() {
+                        badge(ui, "Up to date", Tone::Success);
+                    }
+                    right(ui, |ui| {
+                        if self.prepared.is_some() {
+                            ui.add_enabled_ui(blocked.is_none(), |ui| {
+                                if primary(ui, "Update and restart").clicked() {
+                                    self.confirm = true;
+                                }
+                            });
+                            if flat(ui, "Discard").clicked() {
+                                self.discard();
+                                self.error = None;
+                            }
+                        } else if !self.busy() {
+                            if self.available() && primary(ui, "Download update").clicked() {
+                                self.download();
+                            }
+                            if regular(ui, "Check now").clicked() {
+                                self.check();
+                            }
+                        } else {
+                            ui.spinner();
+                        }
+                    });
+                });
+                let installed = format!("Installed  {VERSION}");
+                ui.label(
+                    note(match &self.release {
+                        Some(r) => format!(
+                            "{installed}     ·     Available  {}     ·     {:.1} MB",
+                            r.version,
+                            r.size as f64 / 1e6
+                        ),
+                        None => installed,
+                    })
+                    .size(14.)
+                    .color(palette(ui).dim),
+                );
+                if let Some((n, total)) = self.progress {
+                    let ratio = if total == 0 {
+                        0.
+                    } else {
+                        (n as f32 / total as f32).clamp(0., 1.)
+                    };
+                    ui.add(ProgressBar::new(ratio).fill(ACCENT).desired_height(6.));
+                    ui.label(note(if n >= total && total > 0 {
+                        "Verifying update…".to_owned()
+                    } else {
+                        format!("{:.1} of {:.1} MB", n as f64 / 1e6, total as f64 / 1e6)
+                    }));
+                }
+                if let Some(message) = &self.error {
+                    status(ui, message, Tone::Error);
+                }
+                if let Some(reason) = blocked.filter(|_| self.prepared.is_some()) {
+                    status(ui, reason, Tone::Warning);
+                }
+                ui.horizontal(|ui| {
+                    if let Some(t) = &self.checked {
+                        ui.label(note(format!("Last checked {t}")));
+                    }
+                    right(ui, |ui| {
+                        ui.hyperlink_to(
+                            "Release notes",
+                            "https://github.com/soyjxck/VectorPanel/releases",
+                        );
+                    });
+                });
+                rule(ui);
+                if toggle(
+                    ui,
+                    &mut driver.automatic_app,
+                    "Check for app updates at startup and daily",
+                )
+                .changed()
+                {
+                    driver.save_preferences();
+                }
+            });
+            panel.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.;
+                ui.horizontal(|ui| {
+                    ui.label(heading("NVIDIA driver", 20.));
+                    match driver.task() {
+                        Some(Task::Lookup) => badge(ui, "Checking…", Tone::Info),
+                        Some(Task::Download) => badge(ui, "Downloading", Tone::Info),
+                        Some(Task::Launch) => badge(ui, "Opening installer", Tone::Info),
+                        None if driver.error.is_some() => {
+                            badge(ui, "Needs attention", Tone::Warning)
+                        }
+                        None if driver.update_available() => {
+                            badge(ui, "Update available", Tone::Success)
+                        }
+                        None if driver.checked.is_some() && driver.version.is_some() => {
+                            badge(ui, "Up to date", Tone::Success)
+                        }
+                        _ => {}
+                    }
+                    right(ui, |ui| {
+                        if regular(ui, "View drivers").clicked() {
+                            go_drivers = true;
+                        }
+                        if driver.task().is_none() && flat(ui, "Check now").clicked() {
+                            driver.check();
+                        }
+                    });
+                });
+                let channel = match driver.branch {
+                    Branch::GameReady => "Game Ready",
+                    Branch::Studio => "Studio",
+                };
+                let mut detail = format!(
+                    "{channel}     ·     Installed  {}",
+                    driver.version.as_deref().unwrap_or("Unknown")
+                );
+                if driver.update_available()
+                    && let Some(r) = &driver.release
+                {
+                    detail.push_str(&format!("     ·     Available  {}", r.version));
+                }
+                ui.label(note(detail).size(14.).color(palette(ui).dim));
+                if let Some(error) = &driver.error {
+                    status(ui, error, Tone::Error);
+                }
+                if let Some(t) = &driver.checked {
+                    ui.label(note(format!("Last checked {t}")));
+                }
+                rule(ui);
+                if toggle(
+                    ui,
+                    &mut driver.automatic,
+                    "Check for drivers at startup and daily",
+                )
+                .changed()
+                {
+                    driver.save_preferences();
+                }
+            });
+            ui.label(note("Automatic checks run while VectorPanel is open. You can check manually at any time."));
+        });
+        go_drivers
+    }
+
+    pub(super) fn confirm_restart(&mut self, ctx: &Context, blocked: Option<&str>) {
+        let mut install = false;
+        let Some(release) = self.release.as_ref() else {
+            self.confirm = false;
+            return;
+        };
+        let closed = modal(ctx, "restart-for-update", |ui| {
+            ui.label(heading(
+                format!("Install VectorPanel {}?", release.version),
+                22.,
+            ));
+            ui.label("VectorPanel will close, replace the app files and reopen. Your settings and backups will be kept.");
+            if let Some(reason) = blocked {
+                status(ui, reason, Tone::Warning);
+            }
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                right(ui, |ui| {
+                    ui.add_enabled_ui(blocked.is_none(), |ui| {
+                        install = primary(ui, "Update and restart").clicked();
+                    });
+                    if flat(ui, "Cancel").clicked() {
+                        self.confirm = false;
+                    }
+                })
+            });
+        });
+        if closed {
+            self.confirm = false;
+        }
+        if install
+            && !closed
+            && blocked.is_none()
+            && !cfg!(feature = "ui-smoke-test")
+            && let Some(p) = self.prepared.as_mut()
+        {
+            self.confirm = false;
+            match p.launch() {
+                Ok(()) => self.restarting = true,
+                Err(e) => {
+                    self.error = Some(format!("Could not start the update. {e:#}"));
+                    self.prepared = None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checks_require_opt_in_and_preserve_an_active_job() {
+        let now = Instant::now();
+        let mut app = Updates::default();
+        assert!(!app.due(false, now));
+        assert!(app.due(true, now));
+        app.last_attempt = Some(now);
+        assert!(!app.due(true, now + INTERVAL - Duration::from_millis(1)));
+        assert!(app.due(true, now + INTERVAL));
+        let (tx, rx) = mpsc::channel();
+        app.events = Some(rx);
+        assert!(!app.due(true, now + INTERVAL));
+        tx.send(Event::Checked(None)).unwrap();
+        app.poll();
+        assert!(!app.busy() && app.checked.is_some());
+        assert!(!app.confirm && !app.restarting());
+    }
+    #[test]
+    fn background_failure_never_restarts_or_claims_success() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = Updates {
+            events: Some(rx),
+            ..Default::default()
+        };
+        drop(tx);
+        app.poll();
+        assert!(app.error.is_some() && app.checked.is_none() && !app.busy() && !app.restarting());
+    }
+}

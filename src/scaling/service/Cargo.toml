@@ -1,0 +1,25 @@
+[package]
+name = "vector-panel-dsr-writer"
+version = "0.6.0"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "vector-panel-dsr-writer"
+path = "main.rs"
+
+[features]
+default = ["dsr-writer"]
+dsr-writer = []
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-registry = "0.6.1"
+windows-result = "0.4"
+windows-service = "0.8.1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_Security",
+] }

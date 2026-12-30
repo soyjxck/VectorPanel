@@ -1,0 +1,348 @@
+use super::theme::*;
+use crate::display::{self, Mode, Preview, Rotation, Screen};
+use eframe::egui::*;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct Displays {
+    screens: Vec<Screen>,
+    pub color: super::color::Panel,
+    pub desktop: super::desktop::Panel,
+    pub tab: usize,
+    index: usize,
+    pending: Option<Mode>,
+    pub preview: Option<Preview>,
+    message: Option<(String, Tone)>,
+}
+
+impl Displays {
+    pub fn refresh(&mut self) {
+        self.screens = display::screens();
+        self.index = self.index.min(self.screens.len().saturating_sub(1));
+        self.pending = self.screens.get(self.index).map(|s| s.current);
+        if let Some(screen) = self.screens.get(self.index) {
+            self.color.refresh(&screen.device_name());
+            self.desktop.refresh(&screen.device_name());
+        }
+        self.message = None;
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, dsr: &mut super::dsr::Panel) {
+        title(ui, "Displays", "", |ui| {
+            if regular(ui, "Refresh").clicked() {
+                self.refresh();
+                dsr.invalidate();
+            }
+            if self.tab == 3 {
+                dsr.display_picker(ui);
+            } else if self.tab < 3
+                && let Some(screen) = self.screens.get(self.index)
+            {
+                let mut index = self.index;
+                monitor(ui, &mut index, screen, self.screens.iter());
+                if index != self.index {
+                    self.index = index;
+                    let selected = &self.screens[index];
+                    self.color.refresh(&selected.device_name());
+                    self.desktop.refresh(&selected.device_name());
+                    self.pending = Some(selected.current);
+                    self.message = None;
+                }
+                if self.screens[index].primary {
+                    badge(ui, "Primary", Tone::Success);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            for (n, caption) in [
+                "Display mode",
+                "Output colour",
+                "Desktop colour",
+                "DSR / DLDSR",
+                "More controls",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if segment(ui, caption, self.tab == n).clicked() {
+                    if self.tab != n && (n == 3 || self.tab == 3) {
+                        self.refresh();
+                        dsr.invalidate();
+                    }
+                    self.tab = n;
+                }
+            }
+        });
+        ui.add_space(6.);
+        if self.tab == 3 {
+            dsr.show_on_displays(ui);
+            return;
+        }
+        if self.tab == 4 {
+            super::links::show(ui);
+            return;
+        }
+        scroll(ui, &format!("displays-{}", self.tab), |ui| {
+            if self.screens.is_empty() {
+                status(
+                    ui,
+                    "No active 32-bit progressive display modes were found.",
+                    Tone::Warning,
+                );
+                return;
+            }
+            if self.tab == 1 {
+                self.color.show(ui);
+                return;
+            }
+            if self.tab == 2 {
+                self.desktop.show(ui);
+                return;
+            }
+            let s = &self.screens[self.index];
+            let m = s.current;
+            let Some(next) = &mut self.pending else {
+                return;
+            };
+            summary(ui, self.index, s);
+            ui.add_space(8.);
+            card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(heading("Resolution", 15.));
+                    right(ui, |ui| {
+                        let mut sizes = s
+                            .modes
+                            .iter()
+                            .filter(|r| r.rotation == next.rotation)
+                            .map(|r| (r.width, r.height))
+                            .collect::<Vec<_>>();
+                        sizes.dedup();
+                        ComboBox::from_id_salt("resolution")
+                            .width(215.)
+                            .selected_text(next.resolution())
+                            .show_ui(ui, |ui| {
+                                for (w, h) in sizes {
+                                    if ui
+                                        .selectable_label(
+                                            w == next.width && h == next.height,
+                                            format!("{w} × {h}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        *next = *s
+                                            .modes
+                                            .iter()
+                                            .filter(|q| {
+                                                q.width == w
+                                                    && q.height == h
+                                                    && q.rotation == next.rotation
+                                            })
+                                            .min_by_key(|q| q.hz.abs_diff(next.hz))
+                                            .unwrap();
+                                    }
+                                }
+                            });
+                    });
+                });
+                ui.add_space(7.);
+                ui.horizontal(|ui| {
+                    ui.label(heading("Refresh rate", 15.));
+                    right(ui, |ui| {
+                        ComboBox::from_id_salt("refresh")
+                            .width(215.)
+                            .selected_text(format!("{} Hz", next.hz))
+                            .show_ui(ui, |ui| {
+                                for r in &s.modes {
+                                    if r.width == next.width
+                                        && r.height == next.height
+                                        && r.rotation == next.rotation
+                                    {
+                                        ui.selectable_value(next, *r, format!("{} Hz", r.hz));
+                                    }
+                                }
+                            });
+                    });
+                });
+                if let Some(rotation) = next.rotation {
+                    ui.add_space(7.);
+                    ui.horizontal(|ui| {
+                        ui.label(heading("Rotation", 15.));
+                        right(ui, |ui| {
+                            ComboBox::from_id_salt("rotation")
+                                .width(215.)
+                                .selected_text(rotation.label())
+                                .show_ui(ui, |ui| {
+                                    for orientation in Rotation::ALL {
+                                        if let Some(mode) = next.rotated(orientation, &s.modes) {
+                                            ui.selectable_value(next, mode, orientation.label());
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                }
+                ui.add_space(14.);
+                rule(ui);
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    ui.label(note("Unconfirmed previews revert after 15 seconds."));
+                    right(ui, |ui| {
+                        if ui
+                            .add_enabled_ui(*next != m, |ui| primary(ui, "Preview mode"))
+                            .inner
+                            .clicked()
+                        {
+                            self.message = None;
+                            match Preview::begin(s, *next) {
+                                Ok(p) => self.preview = Some(p),
+                                Err(e) => self.message = Some((format!("{e:#}"), Tone::Error)),
+                            }
+                        }
+                    });
+                });
+            });
+            if let Some((msg, c)) = &self.message {
+                status(ui, msg, *c);
+            }
+        });
+    }
+
+    pub fn confirm(&mut self, ctx: &Context) {
+        let until = self.preview.as_ref().unwrap().until;
+        let secs = until
+            .saturating_duration_since(Instant::now())
+            .as_secs_f32()
+            .ceil() as u32;
+        let mut decision = None;
+        ctx.request_repaint_after(Duration::from_millis(200));
+        let closed = modal(ctx, "keep-display-mode", |ui| {
+            ui.label(heading("Keep this display mode?", 22.));
+            if let Some(mode) = self.pending {
+                let mut summary = format!("{}  ·  {} Hz", mode.resolution(), mode.hz);
+                if let Some(rotation) = mode.rotation {
+                    summary.push_str(&format!("  ·  {}", rotation.label()));
+                }
+                ui.label(note(summary));
+            }
+            ui.label(format!("Returning to the previous mode in {secs} seconds."));
+            ui.add_space(10.);
+            ui.horizontal(|ui| {
+                right(ui, |ui| {
+                    if primary(ui, "Keep changes").clicked() {
+                        decision = Some(true);
+                    }
+                    if regular(ui, "Revert").clicked() {
+                        decision = Some(false);
+                    }
+                })
+            });
+        });
+        if closed || secs == 0 || decision.is_some() {
+            let result = self
+                .preview
+                .take()
+                .unwrap()
+                .finish(decision.unwrap_or(false));
+            self.refresh();
+            self.message = Some(match result {
+                Ok(true) => ("Display mode saved.".into(), Tone::Success),
+                Ok(false) => ("Previous display mode restored.".into(), Tone::Muted),
+                Err(e) => (format!("{e:#}"), Tone::Error),
+            });
+        }
+    }
+}
+
+// Keep long monitor names within the toolbar and show them in full on hover.
+pub(super) fn monitor<'a>(
+    ui: &mut Ui,
+    index: &mut usize,
+    selected: &Screen,
+    screens: impl Iterator<Item = &'a Screen>,
+) {
+    let width = (ui.available_width() * 0.56).clamp(230., 315.);
+    ui.allocate_ui_with_layout(
+        vec2(width, 32.),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ComboBox::from_id_salt("screen")
+                .width(width)
+                .truncate()
+                .selected_text(&selected.name)
+                .show_ui(ui, |ui| {
+                    for (i, screen) in screens.enumerate() {
+                        ui.selectable_value(index, i, &screen.name);
+                    }
+                })
+                .response
+                .on_hover_text(&selected.name);
+        },
+    );
+}
+
+fn summary(ui: &mut Ui, index: usize, screen: &Screen) {
+    let mode = screen.current;
+    let small = compact(ui);
+    card(ui)
+        .inner_margin(Margin::symmetric(20, if small { 12 } else { 18 }))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let size = if small {
+                    vec2(122., 81.)
+                } else {
+                    vec2(155., 102.)
+                };
+                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                let p = ui.painter();
+                let ratio = (mode.width as f32 / mode.height as f32).clamp(0.55, 3.8);
+                let width = (size.x - 8.).min((size.y - 16.) * ratio);
+                let screen_rect =
+                    Rect::from_center_size(r.center() - vec2(0., 6.), vec2(width, width / ratio));
+                let foot = screen_rect.center_bottom() + vec2(0., 11.);
+                p.line_segment(
+                    [screen_rect.center_bottom(), foot],
+                    Stroke::new(4_f32, palette(ui).dim),
+                );
+                p.hline(
+                    foot.x - 19. ..=foot.x + 19.,
+                    foot.y,
+                    Stroke::new(3_f32, palette(ui).dim),
+                );
+                p.rect_filled(screen_rect, 7, palette(ui).well);
+                p.rect_stroke(
+                    screen_rect,
+                    7,
+                    Stroke::new(2_f32, ACCENT),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    screen_rect.center(),
+                    Align2::CENTER_CENTER,
+                    (index + 1).to_string(),
+                    bold(23.),
+                    palette(ui).green,
+                );
+                ui.add_space(8.);
+                ui.vertical(|ui| {
+                    ui.add_space(if small { 0. } else { 8. });
+                    ui.label(note("Current mode"));
+                    ui.horizontal(|ui| {
+                        ui.label(heading(mode.resolution(), if small { 24. } else { 29. }));
+                        ui.separator();
+                        ui.label(heading(
+                            format!("{} Hz", mode.hz),
+                            if small { 24. } else { 29. },
+                        ));
+                        if let Some(rotation) = mode.rotation {
+                            ui.separator();
+                            ui.label(heading(rotation.label(), 16.).color(palette(ui).dim));
+                        }
+                    });
+                    ui.add(Label::new(note(&screen.adapter)).truncate())
+                        .on_hover_text(&screen.adapter);
+                });
+            });
+        });
+}

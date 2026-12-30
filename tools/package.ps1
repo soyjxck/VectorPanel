@@ -1,0 +1,42 @@
+# Build the normal interactive executable even if a smoke build ran last.
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location -LiteralPath $root
+try {
+    $manifest = Get-Content -LiteralPath Cargo.toml -Raw
+    if ($manifest -notmatch '(?m)^version\s*=\s*"([0-9.]+)"') {
+        throw "Could not determine the package version"
+    }
+    $version = $Matches[1]
+    cargo build --locked --release --target-dir target
+    if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+    python tools/notices.py
+    if ($LASTEXITCODE -ne 0) { throw 'Third-party notice generation failed' }
+
+    $dist = Join-Path $root 'dist'
+    $folder = Join-Path $dist 'VectorPanel'
+    $archive = Join-Path $dist "VectorPanel-$version-windows-x64.zip"
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $payload = @(
+        'target/release/vector-panel.exe',
+        'README.md', 'LICENSE', 'THIRD_PARTY.md',
+        'target/THIRD_PARTY_NOTICES.html'
+    )
+    $files = foreach ($item in $payload) {
+        Copy-Item -LiteralPath $item -Destination $folder -Force
+        Join-Path $folder (Split-Path -Leaf $item)
+    }
+    Compress-Archive -LiteralPath $files -DestinationPath $archive -CompressionLevel Optimal -Force
+    # Ship only the Rust project and its reproducible build inputs. Local
+    # captures and driver files are never part of the source distribution.
+    $source = Join-Path $dist "VectorPanel-$version-source.zip"
+    $inputs = @(
+        '.gitignore', 'Cargo.toml', 'Cargo.lock', 'build.rs',
+        'LICENSE', 'README.md', 'THIRD_PARTY.md', 'assets', 'src', 'tools'
+    )
+    Compress-Archive -LiteralPath $inputs -DestinationPath $source -CompressionLevel Optimal -Force
+    Get-Item -LiteralPath $archive,$source | Select-Object FullName, Length
+}
+finally {
+    Pop-Location
+}
