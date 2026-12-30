@@ -1,6 +1,6 @@
 use super::{icons::Icons, theme::*};
 use crate::{
-    library::{self, Program},
+    library::{self, Program, Sources},
     profiles::{self, DriverProfile, Snapshot},
     updater::data_dir,
 };
@@ -26,6 +26,7 @@ enum Discovery {
 pub struct Programs {
     pub(super) preset: Option<&'static crate::catalog::Game>,
     installed_ids: Option<HashSet<&'static str>>,
+    sources: Sources,
     local: Vec<Program>,
     driver: Vec<DriverProfile>,
     scan: Option<mpsc::Receiver<Discovery>>,
@@ -102,6 +103,74 @@ fn match_text(filter: &str, text: &str) -> bool {
 }
 
 impl Programs {
+    pub(super) fn set_sources(&mut self, sources: &Sources) {
+        if self.sources != *sources {
+            self.sources = *sources;
+            self.local.retain(|p| p.source == "Added manually");
+            self.installed_ids = None;
+            self.loaded = false;
+        }
+    }
+
+    pub(super) fn detection(&mut self, ui: &mut Ui, sources: &mut Sources) -> bool {
+        self.poll(ui.ctx());
+        let mut changed = false;
+        ui.label(note(
+            "Choose where to look for programs. Manual entries and NVIDIA profiles stay available.",
+        ));
+        let columns = (ui.available_width() / 190.).floor().clamp(1., 3.) as usize;
+        ui.columns(columns, |cols| {
+            for (i, (value, label)) in [
+                (&mut sources.steam, "Steam"),
+                (&mut sources.epic, "Epic Games"),
+                (&mut sources.gog, "GOG"),
+                (&mut sources.xbox, "Xbox"),
+                (&mut sources.ubisoft, "Ubisoft Connect"),
+                (&mut sources.store, "Microsoft Store"),
+                (&mut sources.shortcuts, "Start menu"),
+                (&mut sources.desktop, "Desktop apps"),
+                (&mut sources.running, "Open windows"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                changed |= toggle(&mut cols[i % columns], value, label).changed();
+            }
+        });
+        if self.sources != *sources {
+            self.set_sources(sources);
+            self.scan();
+        }
+        ui.horizontal(|ui| {
+            if self.scan.is_some() {
+                ui.spinner();
+                ui.label(note("Scanning programs…"));
+            } else if self.loaded {
+                let games = self.local.iter().filter(|p| p.game).count();
+                ui.label(note(format!(
+                    "{} programs found   ·   {games} marked as games",
+                    self.local.len()
+                )));
+            } else {
+                ui.label(note("Scans run locally on this PC."));
+            }
+            right(ui, |ui| {
+                if ui
+                    .add_enabled_ui(self.scan.is_none(), |ui| regular(ui, "Rescan"))
+                    .inner
+                    .clicked()
+                {
+                    self.scan();
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+        if let Some(error) = &self.error {
+            status(ui, error, Tone::Error);
+        }
+        changed
+    }
+
     pub fn start(&mut self) {
         if !self.loaded && self.scan.is_none() {
             self.scan();
@@ -123,8 +192,9 @@ impl Programs {
         thread::spawn(move || {
             let _ = t.send(Discovery::Profiles(profiles::driver_profiles()));
         });
+        let sources = self.sources;
         thread::spawn(move || {
-            let mut list = library::discover();
+            let mut list = library::discover(sources);
             let error = match manual_paths() {
                 Ok(paths) => {
                     for exe in paths {
@@ -163,6 +233,9 @@ impl Programs {
         if let Some(rx) = &self.scan {
             loop {
                 match rx.try_recv() {
+                    // If preferences changed mid-scan, drain this worker and run
+                    // one replacement scan using the latest selection.
+                    Ok(_) if !self.loaded => continue,
                     Ok(Discovery::Local(v, error)) => {
                         self.installed_ids = None;
                         self.local = v;
@@ -178,6 +251,10 @@ impl Programs {
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.scan = None;
+                        if !self.loaded {
+                            self.scan();
+                            ctx.request_repaint();
+                        }
                         break;
                     }
                 }
@@ -708,6 +785,34 @@ fn program_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_changes_discard_stale_results_without_removing_manual_entries() {
+        let (tx, rx) = mpsc::channel();
+        let mut programs = Programs {
+            scan: Some(rx),
+            loaded: true,
+            installed_ids: Some(HashSet::from(["old"])),
+            ..Default::default()
+        };
+        let path = std::env::current_exe().unwrap();
+        add_manual(&mut programs.local, path.to_str().unwrap());
+        let mut old = programs.local[0].clone();
+        old.source = "Steam".into();
+        programs.local.push(old.clone());
+        programs.set_sources(&Sources {
+            steam: false,
+            ..Default::default()
+        });
+        tx.send(Discovery::Local(vec![old], None)).unwrap();
+        programs.poll(&Context::default());
+        assert!(programs.scan.is_some());
+        assert!(!programs.loaded);
+        assert!(programs.installed_ids.is_none());
+        assert_eq!(programs.local.len(), 1);
+        assert_eq!(programs.local[0].source, "Added manually");
+        assert!(!programs.sources.steam);
+    }
+
     #[test]
     fn manual_entries_are_real_and_deduplicated() {
         let mut v = vec![];

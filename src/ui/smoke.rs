@@ -45,6 +45,8 @@ impl App {
             }
             let name = if self.editor.review {
                 "Review".to_owned()
+            } else if self.page == Page::Preferences {
+                self.preferences.smoke_name()
             } else if self.page == Page::Presets {
                 self.presets.smoke_name().into()
             } else if self.page == Page::Settings
@@ -147,7 +149,9 @@ impl App {
                 }
                 Page::Presets if self.presets.next_smoke_view() => {}
                 Page::Presets => self.go(Page::Backups),
-                Page::Backups => self.go(Page::Updates),
+                Page::Backups => self.go(Page::Preferences),
+                Page::Preferences if self.preferences.next_smoke_tab() => {}
+                Page::Preferences => self.go(Page::Updates),
                 Page::Updates => ctx.send_viewport_cmd(ViewportCommand::Close),
             }
         }

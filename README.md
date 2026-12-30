@@ -15,9 +15,17 @@ Select **Updates** at the bottom of the sidebar to check VectorPanel and the NVI
 - Choose **Update and restart** when ready. Save or discard any pending profile edits and finish display previews or active game display changes first. VectorPanel replaces only its packaged files and reopens on **Updates** so you can confirm the installed version. Local settings and backups stay in your user profile.
 - **View drivers** opens the Drivers page, where you can choose the release channel, download the package and start NVIDIA's installer.
 
-### Appearance
+### Settings
 
-Select **Light** or **Dark** in the top right of any page. VectorPanel starts in dark mode and saves your choice with your driver preferences. Switching themes keeps the selected program, staged changes and active downloads in place. Both themes use NVIDIA green for active controls.
+Open **Settings** in the sidebar for app preferences. Changes save as you make them. Use **3D settings** to edit NVIDIA profiles.
+
+- **General** lets you select Light or Dark. The header on the other pages uses the same theme preference. Closing the window sends VectorPanel to the system tray by default. Minimizing keeps it on the taskbar unless you enable **Minimize to the system tray**. Click the tray icon or launch the same copy again to reopen it. Right-click the icon for Updates, Settings or Exit. **Exit VectorPanel** in Settings also quits the app.
+- **Windows startup** is off by default. Enable **Launch VectorPanel at sign-in** to create a shortcut in your Windows Startup folder. Optionally enable **Start in the tray at sign-in**. Turn off sign-in launch before moving or removing the portable folder. The shortcut points to this copy of VectorPanel.
+- **Updates & notifications** controls the two daily checks, the Game Ready or Studio driver channel and Windows notifications for new versions and completed or failed downloads. Use **Send test** to try a notification. Windows notification preferences can silence these alerts. Select an update alert to review it in VectorPanel.
+- **Downloads** shows the driver download folder, tracked installer count and size. Choose a different local folder or restore the default for future downloads. **Clear downloads** asks you to review the list first. It removes only unchanged installers tracked in the selected folder since version 0.8. Existing drivers, older downloads, unrelated files and backups stay in place.
+- **Game detection** lets you choose which launchers, shortcuts, installed apps and open windows to scan. Changing a source refreshes the list. Another source might still find the same game. Manually added entries and NVIDIA profiles remain available.
+
+Update checks and saved game display rules continue while VectorPanel is in the tray. If Windows cannot create a tray icon, the window stays accessible and closing it exits the app.
 
 ### Drivers
 
@@ -28,7 +36,9 @@ Select **Light** or **Dark** in the top right of any page. VectorPanel starts in
 
 The updater accepts a limited set of NVIDIA HTTPS hosts and package names. It checks the product, operating system, release channel and filename, then checks Windows Authenticode and the NVIDIA Corporation publisher after download and before launch. If NVIDIA changes its web service or a model is ambiguous, use **Manual driver search**. Automatic driver installation, historical driver selection and rollback are outside this version.
 
-**Check for updates on launch** is on by default. Disable it to use the app offline. Lookup requests go to NVIDIA's catalogue and driver search services and include product, OS, channel and language identifiers. Download and certificate validation also need network access. The app does not upload profile backups or installed program paths.
+When your installed driver matches the available release, **Download installer** lets you save another copy for a reinstall. **Reinstall** opens a confirmation before launching NVIDIA setup. An older package also carries a warning.
+
+Both automatic checks are on by default. Disable them in **Settings → Updates & notifications** to work offline. Driver lookup requests go to NVIDIA's catalogue and driver search services and include product, OS, channel and language identifiers. Download and certificate validation also need network access. The app does not upload profile backups or installed program paths.
 
 ### Games & apps
 
@@ -83,7 +93,7 @@ Super Resolution and Ray Reconstruction controls require a detected GeForce RTX 
 - **Desktop colour** adjusts digital vibrance and hue on supported outputs. Use **Use defaults** to stage the values reported by NVIDIA.
 - **DSR / DLDSR** lists resolutions above the monitor's native size and manages per-game switching.
 
-A preview changes the actual display. Confirm it within 15 seconds to keep it. Revert, timeout or normal close attempts to restore the original values. Avoid hot-plugging monitors, changing the same settings elsewhere or terminating the process during a preview. Profile backups do not capture display state.
+A preview changes the actual display. Confirm it within 15 seconds to keep it. Revert or timeout attempts to restore the original values. Finish any active confirmation before closing the window. Avoid hot-plugging monitors, changing the same settings elsewhere or terminating the process during a preview. Profile backups do not capture display state.
 
 **More controls** opens the installed NVIDIA or Windows controls for features outside this editor. Desktop scaling, custom resolutions, multi-display layout, Surround, PhysX processor choice, CUDA and OpenGL GPU selection, video enhancements and detailed desktop colour calibration still need external controls. A link to NVIDIA software requires that software to be installed.
 
@@ -99,7 +109,7 @@ You can use modes the driver already exposes without NVIDIA Control Panel or the
 
 1. In **Games & apps**, select the installed game's executable and open **DSR**. A name from the NVIDIA profile catalogue alone is insufficient.
 2. Choose the monitor, resolution and refresh rate. Select **Test & save**, then **Save rule** within 15 seconds if the picture looks right. Saving restores the previous desktop immediately. If the mode is already active, choose **Save rule** directly.
-3. Leave VectorPanel open or minimised and launch the game normally. The rule temporarily changes the desktop for that monitor. Borderless games usually follow the desktop. An exclusive fullscreen game may select its own mode.
+3. Leave VectorPanel running in the foreground, minimized or in the tray and launch the game normally. The rule temporarily changes the desktop for that monitor. Borderless games usually follow the desktop. An exclusive fullscreen game may select its own mode.
 
 Rules match the exact executable path and apply on a new launch. Restart a game that was already running when switching started. Only one rule runs at a time. Overlapping launches are skipped. VectorPanel checks that the saved monitor and mode are still available before switching. If you move the game or reconnect the monitor to another port, you may need to recreate the rule.
 
@@ -164,7 +174,7 @@ VectorPanel uses ECDSA P-256 with SHA-256. The signing tool uses the current Win
 For a new version, bump both package versions, update the lock file, run the checks and package from the reviewed checkout. Review the five files and the SHA-256 shown by `tools\package.ps1`. Use the digest of that exact ZIP when signing. The examples use PowerShell from the repository root.
 
 ```powershell
-$zip = '.\dist\VectorPanel-0.7.1-windows-x64.zip'
+$zip = '.\dist\VectorPanel-0.8.0-windows-x64.zip'
 .\tools\sign-update.ps1 -Sign -Package $zip -ExpectedSha256 '<reviewed SHA-256>'
 .\tools\test-sign-update.ps1 -Package $zip
 cargo test --locked --bin vector-panel app_release::tests::verify_local_package -- --ignored --exact

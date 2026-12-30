@@ -170,10 +170,14 @@ fn package(ui: &mut Ui, u: &mut Updater, confirm: &mut bool) {
         return;
     };
     debug_assert_eq!(release.branch, u.branch);
+    let comparison = u
+        .version
+        .as_deref()
+        .and_then(|v| drivers::compare(&release.version, v));
     let busy = u.task().is_some();
     let mut download = false;
     ui.horizontal(|ui| {
-        let width = ((ui.available_width() - 330.) / 3.).clamp(105., 175.);
+        let width = ((ui.available_width() - 365.) / 3.).clamp(95., 175.);
         for (i, (label, value)) in [
             ("Latest version", &release.version),
             ("Released", &release.date),
@@ -196,9 +200,16 @@ fn package(ui: &mut Ui, u: &mut Updater, confirm: &mut bool) {
         right(ui, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 if u.package.is_some() {
-                    if primary(ui, "Open installer").clicked() {
+                    let label = if comparison == Some(Ordering::Equal) {
+                        "Reinstall…"
+                    } else {
+                        "Open installer"
+                    };
+                    if primary(ui, label).clicked() {
                         *confirm = true;
                     }
+                } else if matches!(comparison, Some(Ordering::Equal | Ordering::Less)) {
+                    download = regular(ui, "Download installer").clicked();
                 } else {
                     download = primary(ui, "Download").clicked();
                 }
@@ -211,6 +222,23 @@ fn package(ui: &mut Ui, u: &mut Updater, confirm: &mut bool) {
             }
         });
     });
+    match comparison {
+        Some(Ordering::Equal) => {
+            ui.label(note(if u.package.is_some() {
+                "This version is already installed. You can reopen NVIDIA’s setup to reinstall it."
+            } else {
+                "This version is already installed. Download the installer only if you want to reinstall it."
+            }));
+        }
+        Some(Ordering::Less) => {
+            status(
+                ui,
+                "This package is older than your installed driver. Opening setup requires confirmation.",
+                Tone::Warning,
+            );
+        }
+        _ => {}
+    }
     if let Some(path) = &u.package {
         ui.horizontal(|ui| {
             if flat(ui, "Show in folder").clicked() {
@@ -289,15 +317,22 @@ pub fn confirm(ctx: &Context, u: &mut Updater, open: &mut bool) {
             r.version,
             u.gpus[u.selected].short_name()
         ));
-        if u.version
-            .as_ref()
-            .is_some_and(|v| drivers::compare(&r.version, v) == Some(Ordering::Less))
+        match u
+            .version
+            .as_deref()
+            .and_then(|v| drivers::compare(&r.version, v))
         {
-            status(
+            Some(Ordering::Less) => status(
                 ui,
                 "This version is older than your installed driver.",
                 Tone::Warning,
-            );
+            ),
+            Some(Ordering::Equal) => status(
+                ui,
+                "This version is already installed. Continue to reinstall it.",
+                Tone::Info,
+            ),
+            _ => {}
         }
         ui.label(note("VectorPanel will recheck the publisher. Windows may ask for administrator permission. Choose components and confirm installation in NVIDIA’s setup window."));
         if let Some(package) = &u.package {

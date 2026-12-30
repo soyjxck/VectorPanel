@@ -14,10 +14,13 @@ mod game_settings;
 mod hardware;
 mod installer;
 mod library;
+mod preferences;
 mod profiles;
 mod running;
 mod scaling;
+mod startup;
 mod supersampling;
+mod tray;
 mod ui;
 mod updater;
 
@@ -33,8 +36,20 @@ fn main() -> eframe::Result {
     if let Some(exit_code) = app_install::handle_command() {
         std::process::exit(exit_code);
     }
+    // Installer and driver helpers must always run their own command first.
+    let argument = std::env::args_os().nth(1);
+    let action = match argument.as_deref().and_then(|a| a.to_str()) {
+        Some(app_install::SHOW_UPDATES) => tray::Action::Updates,
+        Some("--settings") => tray::Action::Settings,
+        _ => tray::Action::Open,
+    };
+    let at_login = argument.is_some_and(|a| a == startup::ARG);
+    if !cfg!(feature = "ui-smoke-test") && tray::open_existing(action) {
+        return Ok(());
+    }
     let viewport = egui::ViewportBuilder::default()
         .with_title("VectorPanel")
+        .with_active(!at_login)
         .with_inner_size([1096., 750.])
         .with_min_inner_size([900., 620.])
         .with_icon(egui::IconData {
@@ -61,6 +76,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "VectorPanel",
         options,
-        Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx)))),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, action, at_login)))),
     )
 }

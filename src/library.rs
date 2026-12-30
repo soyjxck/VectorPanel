@@ -4,6 +4,7 @@ mod games;
 mod shortcuts;
 mod steam;
 
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env, fs,
@@ -20,6 +21,38 @@ use windows_sys::Win32::{
     UI::Shell::SHLoadIndirectString,
 };
 
+/// A switch controls whether we read a source. The same executable can still
+/// be found through another enabled source, or added manually.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sources {
+    pub steam: bool,
+    pub epic: bool,
+    pub xbox: bool,
+    pub gog: bool,
+    pub ubisoft: bool,
+    pub shortcuts: bool,
+    pub store: bool,
+    pub desktop: bool,
+    pub running: bool,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            steam: true,
+            epic: true,
+            xbox: true,
+            gog: true,
+            ubisoft: true,
+            shortcuts: true,
+            store: true,
+            desktop: true,
+            running: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Program {
     pub steam_id: Option<u32>,
@@ -29,14 +62,36 @@ pub struct Program {
     pub game: bool,
 }
 
-pub fn discover() -> Vec<Program> {
+pub fn discover(sources: Sources) -> Vec<Program> {
     let mut index = Index::new();
     // Earlier entries win when multiple sources identify the same executable.
-    games::collect(&mut index);
-    shortcuts::collect(&mut index);
-    packaged_apps(&mut index);
-    registry_apps(&mut index);
-    shortcuts::running(&mut index);
+    if sources.steam {
+        steam::collect(&mut index);
+    }
+    if sources.epic {
+        games::epic(&mut index);
+    }
+    if sources.xbox {
+        games::xbox(&mut index);
+    }
+    if sources.gog {
+        games::gog(&mut index);
+    }
+    if sources.ubisoft {
+        games::ubisoft(&mut index);
+    }
+    if sources.shortcuts {
+        shortcuts::collect(&mut index);
+    }
+    if sources.store {
+        packaged_apps(&mut index);
+    }
+    if sources.desktop {
+        registry_apps(&mut index);
+    }
+    if sources.running {
+        shortcuts::running(&mut index);
+    }
     let mut apps: Vec<_> = index.entries.into_values().collect();
     apps.sort_by_cached_key(|p| (p.name.to_lowercase(), p.exe.to_lowercase()));
     apps
@@ -390,6 +445,43 @@ fn packaged_apps(index: &mut Index) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_source_preferences_preserve_other_scanners() {
+        let preferences: Sources =
+            serde_json::from_str(r#"{"steam":false,"running":false}"#).unwrap();
+        assert_eq!(
+            preferences,
+            Sources {
+                steam: false,
+                running: false,
+                ..Sources::default()
+            }
+        );
+        assert!(preferences.store && preferences.epic && preferences.gog);
+        let bytes = serde_json::to_vec(&preferences).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Sources>(&bytes).unwrap(),
+            preferences
+        );
+    }
+
+    #[test]
+    fn disabling_every_source_returns_no_detected_entries() {
+        let sources = Sources {
+            steam: false,
+            epic: false,
+            xbox: false,
+            gog: false,
+            ubisoft: false,
+            shortcuts: false,
+            store: false,
+            desktop: false,
+            running: false,
+        };
+        assert!(discover(sources).is_empty());
+    }
+
     #[test]
     fn metadata_paths() {
         let p = Path::new(r"D:\Games\Odd, Name\main.exe");
@@ -442,7 +534,7 @@ mod tests {
     #[ignore = "reads local installed apps and game manifests"]
     fn live_discovery() {
         let start = std::time::Instant::now();
-        let apps = discover();
+        let apps = discover(Sources::default());
         let elapsed = start.elapsed();
         let mut stats = std::collections::BTreeMap::new();
         for app in &apps {

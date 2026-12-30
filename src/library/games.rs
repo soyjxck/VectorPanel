@@ -1,13 +1,10 @@
-use super::{Index, candidate, manifest, registry_branches, relative, steam};
+use super::{Index, candidate, manifest, registry_branches, relative};
 use std::{
     env, fs,
     path::{Path, PathBuf},
 };
 
-pub(super) fn collect(index: &mut Index) {
-    steam::collect(index);
-    epic(index);
-    xbox(index);
+pub(super) fn gog(index: &mut Index) {
     registry_branches(r"Software\GOG.com\Games", |_, key| {
         let (Ok(name), Ok(path)) = (key.get_string("gameName"), key.get_string("path")) else {
             return;
@@ -21,6 +18,9 @@ pub(super) fn collect(index: &mut Index) {
             .or_else(|| relative(&root, &key.get_string("exeFile").ok()?));
         game(index, &name, &root, "GOG", exe.into_iter().collect(), None);
     });
+}
+
+pub(super) fn ubisoft(index: &mut Index) {
     registry_branches(r"Software\Ubisoft\Launcher\Installs", |_, key| {
         let Ok(path) = key.get_string("InstallDir") else {
             return;
@@ -98,7 +98,7 @@ pub(super) fn in_library(key: &str) -> bool {
         || (file.ends_with("-shipping.exe") && dir.ends_with(r"\binaries\win64"))
 }
 
-fn xbox(index: &mut Index) {
+pub(super) fn xbox(index: &mut Index) {
     for i in 0..26 {
         if index.drives & (1 << i) == 0 {
             continue;
@@ -138,7 +138,7 @@ fn xbox(index: &mut Index) {
     }
 }
 
-fn epic(index: &mut Index) {
+pub(super) fn epic(index: &mut Index) {
     let Some(base) = env::var_os("ProgramData").map(PathBuf::from) else {
         return;
     };

@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -34,6 +34,8 @@ struct Preferences {
     automatic: bool,
     automatic_app: bool,
     light_mode: bool,
+    #[serde(default)]
+    pub app: crate::preferences::Options,
 }
 
 impl Default for Preferences {
@@ -43,6 +45,7 @@ impl Default for Preferences {
             automatic: true,
             automatic_app: true,
             light_mode: false,
+            app: Default::default(),
         }
     }
 }
@@ -76,6 +79,7 @@ pub struct Updater {
     pub automatic: bool,
     pub automatic_app: bool,
     pub light_mode: bool,
+    pub app: crate::preferences::Options,
     pub release: Option<Release>,
     pub checked: Option<String>,
     pub package: Option<PathBuf>,
@@ -115,6 +119,7 @@ impl Updater {
             automatic: prefs.automatic,
             automatic_app: prefs.automatic_app,
             light_mode: prefs.light_mode,
+            app: prefs.app,
             release: None,
             checked: None,
             package: None,
@@ -146,24 +151,63 @@ impl Updater {
     }
 
     pub fn save_preferences(&mut self) {
-        if let Err(e) = (|| -> Result<()> {
-            let dir = data_dir()?;
-            fs::create_dir_all(&dir)?;
-            let temp = tempfile::NamedTempFile::new_in(&dir)?;
-            serde_json::to_writer(
-                &temp,
-                &Preferences {
-                    studio: self.branch == Branch::Studio,
-                    automatic: self.automatic,
-                    automatic_app: self.automatic_app,
-                    light_mode: self.light_mode,
-                },
-            )?;
-            temp.persist(dir.join("settings.json"))?;
-            Ok(())
-        })() {
+        if let Err(e) = self.try_save_preferences() {
             self.error = Some(format!("Could not save preferences. {e:#}"));
         }
+    }
+
+    pub fn try_save_preferences(&self) -> Result<()> {
+        let dir = data_dir()?;
+        fs::create_dir_all(&dir)?;
+        let temp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(
+            &temp,
+            &Preferences {
+                studio: self.branch == Branch::Studio,
+                automatic: self.automatic,
+                automatic_app: self.automatic_app,
+                light_mode: self.light_mode,
+                app: self.app.clone(),
+            },
+        )?;
+        temp.as_file().sync_all()?;
+        temp.persist(dir.join("settings.json"))?;
+        Ok(())
+    }
+
+    pub fn download_dir(&self) -> Result<PathBuf> {
+        match &self.app.download_folder {
+            Some(path) => {
+                installer::check_directory(path)?;
+                Ok(path.clone())
+            }
+            None => Ok(data_dir()?.join("downloads")),
+        }
+    }
+
+    pub fn set_download_dir(&mut self, dir: Option<PathBuf>) -> Result<()> {
+        anyhow::ensure!(self.task().is_none(), "Wait for the driver task to finish.");
+        if let Some(path) = &dir {
+            installer::check_directory(path)?;
+        }
+        let previous = std::mem::replace(&mut self.app.download_folder, dir);
+        if let Err(err) = self.try_save_preferences() {
+            self.app.download_folder = previous;
+            return Err(err).context("Could not save the download folder");
+        }
+        self.refresh_package();
+        Ok(())
+    }
+
+    pub fn refresh_package(&mut self) {
+        self.package = self.release.as_ref().and_then(|release| {
+            installer::cached_package(
+                &self.download_dir().ok()?,
+                &release.url,
+                self.app.download_folder.is_none(),
+            )
+        });
+        self.message = None;
     }
 
     pub fn task(&self) -> Option<Task> {
@@ -254,10 +298,10 @@ impl Updater {
     pub fn download(&mut self) {
         if let Some(release) = self.release.as_ref() {
             let url = release.url.clone();
+            let dir = self.download_dir();
             self.progress = (0, None);
             self.start(Task::Download, move |cancel, tx| {
-                let dir = data_dir()?.join("downloads");
-                installer::download(&url, &dir, cancel, |n, max| {
+                installer::download(&url, &dir?, cancel, |n, max| {
                     let _ = tx.send(Event::Progress(n, max));
                 })
                 .map(Event::Ready)
@@ -289,10 +333,8 @@ impl Updater {
                 }
                 Event::Release(r) => {
                     self.checked = Some(Local::now().format("%d %b %Y at %H:%M").to_string());
-                    if let Ok(dir) = data_dir() {
-                        self.package = cached_package(&dir.join("downloads"), &r.url);
-                    }
                     self.release = Some(r);
+                    self.refresh_package();
                 }
                 Event::Ready(path) => {
                     self.package = Some(path);
@@ -312,22 +354,6 @@ impl Updater {
     }
 }
 
-// A cached filename is only a hint. launch() locks and checks the publisher
-// again, for both cached and newly downloaded packages.
-fn cached_package(dir: &Path, url: &str) -> Option<PathBuf> {
-    let file = installer::filename(url).ok()?;
-    fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .filter(|entry| {
-            entry.file_name().to_string_lossy().starts_with("NVIDIA-")
-                && entry.file_type().is_ok_and(|t| t.is_dir())
-        })
-        .map(|entry| entry.path().join(&file))
-        .filter(|p| p.is_file())
-        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +366,7 @@ mod tests {
         assert!(!prefs.automatic);
         assert!(prefs.automatic_app);
         assert!(!prefs.light_mode);
+        assert!(prefs.app.download_folder.is_none());
     }
 
     #[test]
@@ -350,6 +377,10 @@ mod tests {
                 automatic: light_mode,
                 automatic_app: !light_mode,
                 light_mode,
+                app: crate::preferences::Options {
+                    download_folder: Some(r"F:\Drivers".into()),
+                    ..Default::default()
+                },
             };
             let json = serde_json::to_vec(&prefs).unwrap();
             let restored: Preferences = serde_json::from_slice(&json).unwrap();
@@ -357,6 +388,22 @@ mod tests {
             assert!(restored.studio);
             assert_eq!(restored.automatic, prefs.automatic);
             assert_eq!(restored.automatic_app, prefs.automatic_app);
+            assert_eq!(restored.app, prefs.app);
+        }
+    }
+
+    #[test]
+    fn download_folder_changes_are_blocked_during_driver_work() {
+        let mut updater = Updater::from_preferences(Preferences::default());
+        updater.app.download_folder = Some(r"F:\Drivers".into());
+        for kind in [Task::Lookup, Task::Download, Task::Launch] {
+            updater.job = Some(Job {
+                kind,
+                cancel: Arc::new(AtomicBool::new(false)),
+                events: mpsc::channel().1,
+            });
+            assert!(updater.set_download_dir(None).is_err());
+            assert_eq!(updater.app.download_folder, Some(r"F:\Drivers".into()));
         }
     }
 

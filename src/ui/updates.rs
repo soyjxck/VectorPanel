@@ -82,6 +82,15 @@ impl Updates {
     pub(super) fn available(&self) -> bool {
         self.release.is_some() && self.error.is_none()
     }
+    pub(super) fn available_version(&self) -> Option<&str> {
+        self.release
+            .as_ref()
+            .filter(|_| self.error.is_none())
+            .map(|r| r.version.as_str())
+    }
+    pub(super) fn prepared(&self) -> bool {
+        self.prepared.is_some()
+    }
     pub(super) fn discard(&mut self) {
         self.events = None;
         self.progress = None;
@@ -361,7 +370,9 @@ impl Updates {
                     driver.save_preferences();
                 }
             });
-            ui.label(note("Automatic checks run while VectorPanel is open. You can check manually at any time."));
+            ui.label(note(
+                "Automatic checks continue while VectorPanel is in the system tray.",
+            ));
         });
         go_drivers
     }

@@ -3129,7 +3129,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vector-panel"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3137,6 +3137,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "nvidia-profile-sys",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "roxmltree",
@@ -3156,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "vector-panel-dsr-writer"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "serde",

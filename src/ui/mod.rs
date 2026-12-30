@@ -1,6 +1,9 @@
+mod app_settings;
+mod background;
 mod color;
 mod desktop;
 mod displays;
+mod downloads;
 mod draft;
 mod drivers;
 mod dsr;
@@ -29,12 +32,15 @@ enum Page {
     Displays,
     Backups,
     Updates,
+    Preferences,
 }
 
 pub struct App {
     page: Page,
     driver: Updater,
     updates: updates::Updates,
+    background: background::Background,
+    preferences: app_settings::Settings,
     editor: editor::Editor,
     programs: programs::Programs,
     presets: presets::Panel,
@@ -50,26 +56,25 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &Context) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        action: crate::tray::Action,
+        at_login: bool,
+    ) -> Self {
+        let ctx = &cc.egui_ctx;
         theme::install(ctx);
         let driver = Updater::new();
         let backdrop = theme::set_mode(ctx, driver.light_mode && !cfg!(feature = "ui-smoke-test"));
-        // After an update, show the running version and the fresh release check.
-        let page = if !cfg!(feature = "ui-smoke-test")
-            && std::env::args_os()
-                .nth(1)
-                .is_some_and(|arg| arg == crate::app_install::SHOW_UPDATES)
-        {
-            Page::Updates
-        } else {
-            Page::Drivers
-        };
-        Self {
-            page,
+        let mut programs = programs::Programs::default();
+        programs.set_sources(&driver.app.sources);
+        let mut app = Self {
+            page: Page::Drivers,
+            background: background::Background::new(cc, at_login && driver.app.start_in_tray),
+            preferences: Default::default(),
             driver,
             updates: updates::Updates::default(),
             editor: Default::default(),
-            programs: Default::default(),
+            programs,
             presets: Default::default(),
             displays: Default::default(),
             dsr: dsr::Panel::new(ctx),
@@ -80,7 +85,11 @@ impl App {
             backdrop,
             #[cfg(feature = "ui-smoke-test")]
             smoke: Default::default(),
+        };
+        if !cfg!(feature = "ui-smoke-test") {
+            app.navigate_from_tray(action);
         }
+        app
     }
     fn go(&mut self, page: Page) {
         if self.page == page || self.dsr.scaling_pending() {
@@ -109,6 +118,7 @@ impl App {
             Page::Programs => self.programs.start(),
             Page::Displays => self.displays.refresh(),
             Page::Backups => self.history.refresh(),
+            Page::Preferences => self.preferences.refresh(),
             _ => {}
         }
     }
@@ -178,6 +188,7 @@ impl App {
                     (Page::Presets, "Game presets", '\u{e9d9}'),
                     (Page::Displays, "Displays", '\u{e7f4}'),
                     (Page::Backups, "Backups", '\u{e81c}'),
+                    (Page::Preferences, "Settings", '\u{e713}'),
                 ] {
                     let selected = self.page == page;
                     let (bounds, response) = ui.allocate_exact_size(
@@ -300,7 +311,9 @@ impl App {
                 dot(ui, Tone::Warning);
                 ui.label(note("Driver unavailable"));
             }
-            if let Some(light) = right(ui, theme::appearance) {
+            if self.page != Page::Preferences
+                && let Some(light) = right(ui, theme::appearance)
+            {
                 self.backdrop = theme::set_mode(ui.ctx(), light);
                 if !cfg!(feature = "ui-smoke-test") {
                     u.light_mode = light;
@@ -327,12 +340,7 @@ impl App {
             }
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested())
-            && (!self.editor.changes.is_empty() || downloading)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.want_close = true;
-        }
+        self.handle_window_requests(ctx, downloading);
         if !self.want_close {
             return;
         }
@@ -376,8 +384,7 @@ impl eframe::App for App {
         {
             self.displays.refresh();
         }
-        self.driver.poll();
-        self.updates.poll();
+        self.poll_background(ctx);
         if !self.quitting
             && !self.want_close
             && !self.install
@@ -442,6 +449,7 @@ impl eframe::App for App {
                         }
                     }
                     Page::Presets => self.presets.show(ui, self.programs.installed(ctx)),
+                    Page::Preferences => self.show_app_settings(ui),
                     Page::Displays => self.displays.show(ui, &mut self.dsr),
                     Page::Backups => {
                         if self.history.show(ui, &mut self.editor) {
@@ -469,6 +477,8 @@ impl eframe::App for App {
             self.displays.desktop.confirm(ctx);
         } else if self.presets.reviewing() {
             self.presets.confirm(ctx);
+        } else if self.preferences.downloads.confirming() {
+            self.preferences.downloads.confirm(ctx, &mut self.driver);
         } else if self.editor.review {
             self.editor.confirm(ctx, driver);
             if std::mem::take(&mut self.editor.saved) {
@@ -484,6 +494,7 @@ impl eframe::App for App {
             return;
         }
         self.close_guard(ctx);
+        self.schedule_background_checks();
         #[cfg(feature = "ui-smoke-test")]
         self.capture(ctx);
     }
