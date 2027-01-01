@@ -17,14 +17,15 @@
 </div>
 
 <p align="center">
-  <a href="https://ko-fi.com/soyjack"><img src="docs/images/ko-fi.svg" height="36" alt="Support VectorPanel on Ko-fi"></a>
+  <a href="https://github.com/soyjxck/vectorpanel/releases/latest"><img src="docs/images/download.svg" height="42" alt="Download for Windows x64"></a>
   &nbsp;
-  <a href="https://buymeacoffee.com/soyjack"><img src="docs/images/buy-me-a-coffee.svg" height="36" alt="Buy Me a Coffee"></a>
+  <a href="https://ko-fi.com/soyjack"><img src="docs/images/ko-fi.svg" height="42" alt="Support VectorPanel on Ko-fi"></a>
+  &nbsp;
+  <a href="https://buymeacoffee.com/soyjack"><img src="docs/images/buy-me-a-coffee.svg" height="42" alt="Buy Me a Coffee"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/soyjxck/vectorpanel/releases/latest"><strong>Download for Windows x64</strong></a>
-  &nbsp; · &nbsp; <a href="https://soyjxck.github.io/vectorpanel/">Website</a>
+  <a href="https://soyjxck.github.io/vectorpanel/">Website</a>
   &nbsp; · &nbsp; <a href="#getting-started">Quick start</a>
   &nbsp; · &nbsp; <a href="docs/guide.md">User guide</a>
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
