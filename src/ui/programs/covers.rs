@@ -1,6 +1,6 @@
 //! Queue only visible library headers. Decoding and file access stay off the UI thread.
 use crate::library::shelf;
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use crate::widgets::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,

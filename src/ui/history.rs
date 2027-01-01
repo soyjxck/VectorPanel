@@ -1,9 +1,9 @@
 use super::{editor::Editor, theme::*};
+use crate::widgets::*;
 use crate::{
     backups::{self, Backup},
     updater::data_dir,
 };
-use eframe::egui::*;
 
 #[derive(Default)]
 pub struct History {

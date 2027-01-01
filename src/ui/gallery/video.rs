@@ -1,8 +1,8 @@
 //! FFmpeg is run only for explicitly requested video previews and exports.
 use super::media::{self, HEIGHT, Item, WIDTH};
 use crate::capture::{self, platform::Process};
+use crate::widgets::ColorImage;
 use anyhow::{Context, Result, ensure};
-use eframe::egui::ColorImage;
 use std::{
     fs::{self, File},
     io::{Read, Seek},

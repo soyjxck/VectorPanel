@@ -33,11 +33,10 @@ mod ui;
 mod updater;
 mod video;
 
-use eframe::egui;
+mod native;
+mod widgets;
 
-const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
-
-fn main() -> eframe::Result {
+fn main() -> anyhow::Result<()> {
     if let Some(code) = automation::command() {
         std::process::exit(code);
     }
@@ -59,35 +58,11 @@ fn main() -> eframe::Result {
     if !cfg!(feature = "ui-smoke-test") && tray::open_existing(action) {
         return Ok(());
     }
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("VectorPanel")
-        .with_active(!at_login)
-        .with_inner_size([1096., 750.])
-        .with_min_inner_size([900., 620.])
-        .with_icon(egui::IconData {
-            rgba: ICON.to_vec(),
-            width: 64,
-            height: 64,
-        });
-    #[cfg(feature = "ui-smoke-test")]
-    let viewport = {
-        let viewport = viewport.with_position([-5000., -5000.]).with_active(false);
-        if std::env::var_os("VECTOR_PANEL_COMPACT").is_some() {
-            viewport.with_inner_size([900., 620.])
-        } else {
-            viewport
-        }
-    };
-    let options = eframe::NativeOptions {
-        viewport,
-        vsync: true,
-        multisampling: 4,
-        persist_window: false,
-        ..Default::default()
-    };
-    eframe::run_native(
+    native::run(
         "VectorPanel",
-        options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, action, at_login)))),
+        [1096., 750.],
+        [900., 620.],
+        at_login,
+        move |cc| ui::App::new(cc, action, at_login),
     )
 }

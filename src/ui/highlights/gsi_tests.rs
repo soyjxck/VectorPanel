@@ -16,7 +16,7 @@ fn active() -> Filters {
 
 #[test]
 fn setup_and_error_banners_fit_narrow_overlay_without_opening_a_listener() {
-    use eframe::egui::{CentralPanel, Frame, Pos2, RawInput, Rect, vec2};
+    use crate::widgets::{CentralPanel, Frame, Pos2, RawInput, Rect, vec2};
     let ctx = Context::default();
     install(&ctx);
     for game in [Game::Cs2, Game::Dota] {

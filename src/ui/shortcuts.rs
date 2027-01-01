@@ -1,8 +1,8 @@
 //! Alt+Z belongs to General settings. Every other action has its own opt-in.
 use super::theme::*;
 use crate::overlay_key::{Action, Chord, Modifiers, Shortcut};
+use crate::widgets::{ComboBox, Context, Ui};
 use anyhow::{Result, ensure};
-use eframe::egui::{ComboBox, Context, Ui};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::ErrorKind};
@@ -136,7 +136,7 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(cc: &eframe::CreationContext<'_>, alt_z: bool) -> Self {
+    pub(super) fn new(cc: &crate::native::CreationContext<'_>, alt_z: bool) -> Self {
         let hwnd = match cc.window_handle().map(|handle| handle.as_raw()) {
             Ok(RawWindowHandle::Win32(window)) => window.hwnd.get(),
             _ => 0,
@@ -149,14 +149,14 @@ impl State {
             file_error: None,
         };
         if !cfg!(feature = "ui-smoke-test") {
-            state.register(&cc.egui_ctx, alt_z);
+            state.register(&cc.context, alt_z);
             match load() {
                 Ok(settings) => {
                     state.settings = settings;
                     for action in ACTIONS {
                         let binding = state.settings[&action];
                         if binding.enabled {
-                            state.bind(&cc.egui_ctx, action, binding.chord);
+                            state.bind(&cc.context, action, binding.chord);
                         }
                     }
                 }
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn compact_layout_fits_without_enabling_anything() {
-        use eframe::egui::{CentralPanel, Frame, Pos2, RawInput, Rect, vec2};
+        use crate::widgets::{CentralPanel, Frame, Pos2, RawInput, Rect, vec2};
         let ctx = Context::default();
         install(&ctx);
         let mut state = inactive();

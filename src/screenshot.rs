@@ -6,7 +6,7 @@ use crate::{
     filters::Capture,
 };
 use anyhow::{Context, Result, ensure};
-use eframe::{egui::IconData, icon_data::IconDataExt};
+use image::ImageEncoder;
 #[cfg(test)]
 use std::fs;
 use std::{
@@ -238,13 +238,14 @@ fn encode(w: i32, h: i32, mut rgba: Vec<u8>) -> Result<Vec<u8>> {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }
-    IconData {
-        width: w as u32,
-        height: h as u32,
-        rgba,
-    }
-    .to_png_bytes()
-    .map_err(anyhow::Error::msg)
+    let mut output = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut output).write_image(
+        &rgba,
+        w as u32,
+        h as u32,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -254,9 +255,9 @@ mod tests {
     #[test]
     fn synthetic_pixels_are_opaque_rgb_in_top_down_order() {
         let png = encode(1, 2, vec![23, 42, 17, 0, 110, 53, 97, 1]).unwrap();
-        let img = eframe::icon_data::from_png_bytes(&png).unwrap();
-        assert_eq!((img.width, img.height), (1, 2));
-        assert_eq!(img.rgba, [17, 42, 23, 255, 97, 53, 110, 255]);
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (1, 2));
+        assert_eq!(img.as_raw().as_slice(), [17, 42, 23, 255, 97, 53, 110, 255]);
         assert!(encode(2, 2, vec![0; 15]).is_err());
         assert!(byte_count(7680, 4320).is_ok());
         for (w, h) in [(-1, 10), (10, 0), (16384, 16384), (i32::MAX, 1)] {

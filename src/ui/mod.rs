@@ -38,7 +38,7 @@ mod updates;
 mod video;
 mod video_options;
 use crate::updater::{Task, Updater};
-use eframe::egui::*;
+use crate::widgets::*;
 use std::time::Duration;
 use theme::*;
 
@@ -104,11 +104,11 @@ pub struct App {
 
 impl App {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        cc: &crate::native::CreationContext<'_>,
         action: crate::tray::Action,
         at_login: bool,
     ) -> Self {
-        let ctx = &cc.egui_ctx;
+        let ctx = &cc.context;
         theme::install(ctx);
         let driver = Updater::new();
         let backdrop = theme::set_mode(ctx, driver.light_mode && !cfg!(feature = "ui-smoke-test"));
@@ -190,8 +190,6 @@ impl App {
     fn navigation(&mut self, ctx: &Context, gap: i8) {
         let width = 106.;
         SidePanel::left("nav")
-            .resizable(false)
-            .show_separator_line(false)
             .exact_width(width + f32::from(gap))
             .frame(Frame::NONE.inner_margin(Margin {
                 left: gap,
@@ -463,12 +461,20 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
-        [0.; 4]
+impl crate::native::View for App {
+    fn window_failed(&mut self, id: ViewportId, message: &str) {
+        if id == ViewportId::from_hash_of("vp-game-menu") {
+            self.overlay.close();
+        } else if id == ViewportId::from_hash_of("vectorpanel-performance-overlay")
+            && self.performance.overlay_active()
+        {
+            self.performance.toggle_overlay();
+        }
+        self.background
+            .notify("Overlay unavailable", message, crate::tray::Action::Capture);
     }
 
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context) {
         if self.dsr.poll()
             && self.page == Page::Displays
             && self.displays.preview.is_none()

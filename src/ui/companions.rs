@@ -1,5 +1,5 @@
 use super::{App, theme::*};
-use eframe::egui::*;
+use crate::widgets::*;
 use std::{path::PathBuf, process::Command};
 
 impl App {

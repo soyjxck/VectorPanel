@@ -1,8 +1,7 @@
 //! A hidden top-level window receives Explorer's tray callbacks, including
-//! TaskbarCreated broadcasts. Its message pump remains live while egui is hidden.
+//! TaskbarCreated broadcasts. Its message pump remains live while GPUI is hidden.
 pub(crate) mod metrics;
 use anyhow::{Context, Result, bail, ensure};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, OnceCell},
@@ -184,18 +183,15 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self> {
-        let RawWindowHandle::Win32(window) = cc.window_handle()?.as_raw() else {
-            bail!("The main window is unavailable");
-        };
-        let main_window = window.hwnd.get();
+    pub fn new(cc: &crate::native::CreationContext<'_>) -> Result<Self> {
+        let context = cc.context.clone();
         let (send, events) = mpsc::channel();
         let (shutdown, stop) = mpsc::channel();
         let (ready, started) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("VectorPanel tray".into())
             .spawn(move || {
-                if let Err(err) = run(main_window, send, stop, &ready) {
+                if let Err(err) = run(context, send, stop, &ready) {
                     let _ = ready.send(Err(err));
                 }
             })?;
@@ -211,7 +207,7 @@ impl Tray {
         })
     }
 
-    // Hidden Win32 windows don't receive winit's ordinary redraw requests.
+    // Tray timers also wake the model when Windows suppresses painting.
     // Schedule no work when automatic checks are off and no jobs are pending.
     pub fn schedule(&self, hidden: bool, busy: bool, automatic: bool, interactive: bool) {
         let delay = match (hidden, busy, automatic) {
@@ -338,7 +334,7 @@ fn add_icon(hwnd: HWND) -> bool {
 }
 
 struct Owner {
-    main_window: isize,
+    context: crate::widgets::Context,
     send: Sender<Event>,
     stop: Receiver<()>,
     taskbar_created: u32,
@@ -353,16 +349,7 @@ thread_local! {
 
 impl Owner {
     fn wake(&self) {
-        // SAFETY: The main window receives a normal, pointer-free paint event.
-        // Check process ownership in case shutdown recycled the handle.
-        unsafe {
-            let hwnd = self.main_window as HWND;
-            let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == std::process::id() {
-                PostMessageW(hwnd, WM_PAINT, 0, 0);
-            }
-        }
+        self.context.request_repaint();
     }
 
     fn emit(&self, event: Event) {
@@ -389,7 +376,7 @@ impl Owner {
 }
 
 fn run(
-    main_window: isize,
+    context: crate::widgets::Context,
     send: Sender<Event>,
     stop: Receiver<()>,
     ready: &Sender<Result<isize>>,
@@ -402,7 +389,7 @@ fn run(
         ensure!(taskbar_created != 0, "Cannot listen for Explorer restarts");
         OWNER.with(|slot| {
             let _ = slot.set(Owner {
-                main_window,
+                context,
                 send,
                 stop,
                 taskbar_created,

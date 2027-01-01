@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::{replay_camera::State, theme::install};
-use eframe::egui::{CentralPanel, Context, Frame, Pos2, RawInput, Rect, vec2};
+use crate::widgets::{CentralPanel, Context, Frame, Pos2, RawInput, Rect, vec2};
 
 struct Replay {
     process: Value,

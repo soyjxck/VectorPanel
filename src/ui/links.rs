@@ -1,7 +1,7 @@
 //! These operations belong to the vendor and Windows settings apps.
 //! All destinations are fixed local URIs, never values from the program list.
 use super::theme::*;
-use eframe::egui::*;
+use crate::widgets::*;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 

@@ -1,6 +1,6 @@
 //! Highlights only request a save from an existing replay session.
 use super::theme::*;
-use eframe::egui::{Context, Ui};
+use crate::widgets::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

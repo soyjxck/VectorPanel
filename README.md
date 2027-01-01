@@ -61,6 +61,8 @@ Enable **Settings → General → Open overlay with Alt+Z**. Choose a game windo
 
 ## Build from source
 
+The desktop app and overlay use the same [GPUI fork](https://github.com/soyjxck/gpui/tree/v0.3.0-hibiki.1) as RustBurner. Cargo fetches the pinned revision on the first build.
+
 Install stable Rust for Windows MSVC, Visual Studio Build Tools with **Desktop development with C++**, and the Windows SDK. From the repository root, run the following in PowerShell.
 
 ```powershell

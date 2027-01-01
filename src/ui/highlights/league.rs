@@ -2,7 +2,7 @@
 //! One snapshot provides the active player, roster (to disambiguate bare names),
 //! event history and game clock from the same match.
 use super::{Moment, Options};
-use eframe::egui::Context;
+use crate::widgets::Context;
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use std::{

@@ -1,6 +1,5 @@
 //! Optional read-only smoke run. Capture only this app's framebuffer and exit.
 use super::*;
-use eframe::icon_data::IconDataExt;
 
 #[derive(Default)]
 pub(super) struct Smoke {
@@ -20,7 +19,7 @@ impl App {
             return;
         }
         if !self.smoke.waiting {
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot);
             self.smoke.waiting = true;
         }
         let screen = ctx.input(|input| {
@@ -30,11 +29,6 @@ impl App {
             })
         });
         if let Some(img) = screen {
-            let icon = IconData {
-                width: img.width() as u32,
-                height: img.height() as u32,
-                rgba: img.as_raw().to_vec(),
-            };
             let mut dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ui-smoke");
             let light = ctx.theme() == Theme::Light;
             if light {
@@ -81,11 +75,7 @@ impl App {
                 format!("{:?}", self.page)
             };
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join(format!("{name}.png")),
-                icon.to_png_bytes().unwrap(),
-            )
-            .unwrap();
+            img.save(dir.join(format!("{name}.png"))).unwrap();
             // Switch the current screen in place, without persisting a preference.
             self.backdrop = theme::set_mode(ctx, !light);
             if !light {

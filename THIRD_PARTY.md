@@ -4,9 +4,17 @@ VectorPanel is an independent project. NVIDIA does not sponsor or endorse it.
 
 - The Windows build uses [nvidia-profile-sys](https://github.com/mayocream/nvidia-profile) and NVIDIA’s [NVAPI](https://github.com/NVIDIA/nvapi) import library. The notices include both Mayo Takanashi’s MIT license and NVIDIA’s separate MIT license for the library. The installed NVIDIA driver provides the NVAPI implementation. Driver installers are downloaded separately from NVIDIA.
 - VectorPanel embeds [Host Grotesk](https://github.com/Element-Type/HostGrotesk) Regular, Medium and SemiBold from [@expo-google-fonts/host-grotesk 0.4.1](https://www.npmjs.com/package/@expo-google-fonts/host-grotesk/v/0.4.1). Copyright 2023 The Host Grotesk Project Authors. The [SIL Open Font License 1.1](assets/fonts/OFL-HostGrotesk.txt) accompanies the source and appears in **THIRD_PARTY_NOTICES.html** in the Windows archive.
-- [egui](https://github.com/emilk/egui) supplies the embedded Hack Regular, Ubuntu Light, Noto Emoji and Emoji Icon Font typefaces. VectorPanel uses the Windows Segoe family for fallback glyphs and icons. Those system fonts are not included in the package.
+- DirectWrite uses installed Windows fonts for icons, monospace text and fallback glyphs. Those fonts stay on the user's system.
 - VectorPanel uses the [windows-service crate](https://github.com/mullvad/windows-service-rs) to manage the temporary DSR service. The service is built from VectorPanel’s Rust source and embedded in the app.
 - The portable archive includes **THIRD_PARTY_NOTICES.html** with the license index and texts for the Windows dependency graph, build tools, bundled fonts and Rust standard library. Open it locally in any browser.
+
+## Desktop interface and graphics
+
+VectorPanel uses the [Hibiki fork of GPUI](https://github.com/soyjxck/gpui/tree/dde808e1b48e916968a8e87d6299a87b57ff9852), based on [Zed Industries' GPUI](https://github.com/zed-industries/gpui). The Windows platform and Direct3D 11 renderer use tag `v0.3.0-hibiki.1` under the [Apache License 2.0](https://github.com/soyjxck/gpui/blob/dde808e1b48e916968a8e87d6299a87b57ff9852/LICENSE-APACHE). VectorPanel uses the standalone `ecolor` and `emath` crates for colour and geometry.
+
+The offline notices include the MIT terms and credits for GPUI's adaptations of [rust-glass](https://github.com/soyjxck/gpui/blob/dde808e1b48e916968a8e87d6299a87b57ff9852/LICENSE-rust-glass) by Mohammad Amara, [Slug](https://github.com/EricLengyel/Slug/blob/be3c13eb7d63f9e8aa5c583e42d92c374cb91d98/SlugPixelShader.hlsl) by Eric Lengyel and [Windows Terminal](https://github.com/microsoft/terminal/tree/1283c0f5b99a2961673249fa77c6b986efb5086c) by Microsoft. GPUI's scheduler uses [Veykril’s async-task](https://github.com/Veykril/async-task/tree/e91a66cfe9fbdbebe189d86a30d7957cececdc71). The inventory identifies that Git revision separately from [async-task 4.8.0 on crates.io](https://crates.io/crates/async-task/4.8.0).
+
+Some crates omit the licence text shared by their workspace. The inventory includes the MIT terms with the notices from [Plotters 0.3.7 and its backends](https://github.com/plotters-rs/plotters/blob/cb7791f6814024d85aa6f9968e73051a4b295bf0/LICENSE) and [Taffy 0.16.1](https://github.com/DioxusLabs/taffy/blob/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE) and the credits from the [SeaHash 4.1.0 manifest](https://docs.rs/crate/seahash/4.1.0/source/Cargo.toml). For packages that also offer Apache 2.0 and omit their licence files, the inventory includes the Apache 2.0 text supplied with Rust.
 
 ## Capture, overlay and frame statistics
 
@@ -141,6 +149,6 @@ SOFTWARE.
 
 ## Rebuilding the notices
 
-Run `python tools/notices.py` from the project root after `cargo build --release --locked` on Windows x64. The script uses Python 3.9 or newer, Cargo’s local package cache and the active Rust toolchain’s copyright files. It runs offline.
+Run `python tools/notices.py` from the project root after `cargo build --release --locked` on Windows x64. The script uses Python 3.9 or newer, Cargo’s cached packages and Git checkouts, and the active Rust toolchain’s copyright files. It runs offline.
 
 Include `target/THIRD_PARTY_NOTICES.html` alongside this file and the project’s `LICENSE` in the portable archive. Review bundled assets and package-specific notices whenever dependencies change.

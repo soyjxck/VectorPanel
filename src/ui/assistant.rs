@@ -1,8 +1,8 @@
 //! On-demand local chat. Data flows only on Ask. Model text is displayed
 //! verbatim, never interpreted as a command, a link or a program to run.
 use super::{App, theme::*};
+use crate::widgets::*;
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::*;
 use serde_json::{Value, json};
 use std::{io::Read, thread, time::Duration};
 

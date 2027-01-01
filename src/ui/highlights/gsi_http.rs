@@ -1,7 +1,7 @@
 //! One small, local JSON POST per connection. A slow client has at most
 //! 750 ms and is never handled on the UI or recording thread.
 use super::{Filters, Game, Moment, Status, events};
-use eframe::egui::Context;
+use crate::widgets::Context;
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},

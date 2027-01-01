@@ -2,8 +2,8 @@
 //! token. Configuration is written only via the explicit Create file action.
 use super::Moment;
 use crate::ui::theme::*;
+use crate::widgets::{Context, Ui};
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -307,7 +307,7 @@ impl Integration {
             }
             if filters.enabled || filters.token_hash.is_some() {
                 ui.label(note("VectorPanel listens only during instant replay. To stop the game sending local updates, remove its VectorPanel config and restart the game."));
-                eframe::egui::CollapsingHeader::new("Game State Integration")
+                crate::widgets::CollapsingHeader::new("Game State Integration")
                     .id_salt(game.port())
                     .default_open(filters.token_hash.is_none())
                     .show(ui, |ui| self.setup_controls(ui, filters));

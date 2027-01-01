@@ -1,6 +1,6 @@
 use super::{App, theme::*};
 use crate::video::{Change, HdrDisplay, Snapshot};
-use eframe::egui::*;
+use crate::widgets::*;
 use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -50,7 +50,7 @@ impl Panel {
     }
 
     // Read off the UI thread only while the page is visible. No timer can
-    // apply a change, and driver handles never enter egui's data store.
+    // apply a change, and driver handles never enter GPUI's data store.
     fn refresh(&mut self, ui: &Ui) {
         if let Some(reading) = &self.reading {
             if let Some(result) = reading.get() {

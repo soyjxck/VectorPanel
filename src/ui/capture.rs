@@ -1,7 +1,7 @@
 //! User-initiated capture and shared controls for the app and overlay.
 use super::{App, theme::*};
 use crate::capture::{Event, Mode, Options, Session, check_ffmpeg};
-use eframe::egui::*;
+use crate::widgets::*;
 use std::{path::Path, process::Command, time::Duration};
 
 #[derive(Clone, Debug, PartialEq)]

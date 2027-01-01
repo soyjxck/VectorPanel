@@ -3,8 +3,8 @@
 use super::{Item, media};
 use crate::capture;
 use crate::ui::theme::*;
+use crate::widgets::*;
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::*;
 use image::{
     ImageEncoder,
     codecs::png::{CompressionType, FilterType, PngEncoder},

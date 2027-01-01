@@ -1,9 +1,9 @@
 //! Selecting an executable only opens a draft. Opt-in is always explicit.
+use crate::widgets::*;
 use crate::{
     game_overlay::policy::{Catalog, Mode},
     ui::{programs, theme::*},
 };
-use eframe::egui::*;
 use std::path::{Path, PathBuf};
 
 const APPROVAL: &str =

@@ -9,7 +9,7 @@ mod tests;
 mod video;
 
 use super::theme::*;
-use eframe::egui::*;
+use crate::widgets::*;
 use media::{Item, Library};
 use std::{
     collections::BTreeSet,

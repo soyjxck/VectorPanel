@@ -3,8 +3,8 @@
 use super::Moment;
 mod feeds;
 use crate::ui::theme::*;
+use crate::widgets::{Context, TextEdit, Ui};
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::{Context, TextEdit, Ui};
 pub(super) use feeds::{Feed, FeedSettings};
 use serde::{Deserialize, Serialize};
 use std::{

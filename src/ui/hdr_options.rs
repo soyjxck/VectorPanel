@@ -1,8 +1,8 @@
 use super::theme::*;
 use crate::capture::{Options, hdr};
-use eframe::egui;
+use crate::widgets;
 
-pub(super) fn show(ui: &mut egui::Ui, options: &mut Options) -> bool {
+pub(super) fn show(ui: &mut widgets::Ui, options: &mut Options) -> bool {
     let supported = hdr::supported(options);
     let mut changed = ui
         .add_enabled_ui(supported || options.hdr, |ui| {

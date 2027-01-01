@@ -1,5 +1,6 @@
 //! Independent of the NVAPI profile editor. These are game-owned settings.
 use super::{programs::search, theme::*};
+use crate::widgets::*;
 use crate::{
     catalog::{
         self, Game, Setting,
@@ -9,7 +10,6 @@ use crate::{
     game_settings::{self, Config, Review},
     updater::Updater,
 };
-use eframe::egui::*;
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

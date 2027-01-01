@@ -233,7 +233,6 @@ mod tests {
     #[test]
     fn mixed_dpi_moves_use_the_hud_scale_and_restore_after_reconnect() {
         let ctx = Context::default();
-        ctx.set_embed_viewports(false);
         let id = ViewportId::from_hash_of("vectorpanel-performance-overlay");
         let origin = |state: &mut State, native: f32| {
             let mut input = RawInput::default();

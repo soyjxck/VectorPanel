@@ -19,7 +19,7 @@ fn sample(x: f64, y: f64) -> Option<[u32; 3]> {
     Some([0x76, 0xb9, 0x00])
 }
 
-/// Straight alpha RGBA8 for egui and the Windows icon generator.
+/// Straight alpha RGBA8 for the Windows icon generator.
 pub fn rgba(size: usize) -> Vec<u8> {
     let mut pixels = Vec::with_capacity(size * size * 4);
     const AA: usize = 8;

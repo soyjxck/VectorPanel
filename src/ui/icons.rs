@@ -1,6 +1,6 @@
 //! The shell can block on a cold disk. Only queue icons for visible rows and
 //! keep all shell/GDI resources on the worker that created them.
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureId, TextureOptions};
+use crate::widgets::{ColorImage, Context, TextureHandle, TextureId, TextureOptions};
 use std::{
     collections::HashMap,
     path::{Component, Path, Prefix},

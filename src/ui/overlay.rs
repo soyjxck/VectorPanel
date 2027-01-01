@@ -1,12 +1,12 @@
 //! A native, topmost control panel. Only an explicit command can start a
 //! capture. Opening the menu or enabling its own shortcut never starts one.
 use super::{App, Page, capture::Tab, performance::Geometry, theme::*};
+use crate::widgets::*;
 use crate::{
     capture::{Mode, Snapshot},
     overlay_key::Action as KeyAction,
     tray::Action,
 };
-use eframe::egui::*;
 use std::{
     path::PathBuf,
     thread::JoinHandle,
@@ -142,7 +142,7 @@ impl State {
     }
 
     fn lost_focus(&mut self, focused: bool, now: Instant) -> bool {
-        // A newly created egui viewport can briefly claim focus before Windows
+        // A newly created GPUI viewport can briefly claim focus before Windows
         // has processed activation. Only dismiss after a stable focus interval.
         if focused {
             self.focused_since.get_or_insert(now);
@@ -387,17 +387,11 @@ impl App {
             .with_title(TITLE)
             .with_position(origin / (current_scale * zoom))
             .with_inner_size(menu_size)
-            .with_decorations(false)
             .with_taskbar(false)
-            .with_resizable(false)
             .with_always_on_top()
             .with_active(true);
         let mut command = None;
-        ctx.show_viewport_immediate(id, builder, |ctx, class| {
-            if class == ViewportClass::Embedded {
-                command = Some(Command::Close);
-                return;
-            }
+        ctx.show_viewport_immediate(id, builder, |ctx, _| {
             if first {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
@@ -548,44 +542,35 @@ impl App {
             .with_title("VectorPanel capture timer")
             .with_position([(screen(ctx).x / 2. - 172.).max(0.), 18.])
             .with_inner_size([344., 38.])
-            .with_decorations(false)
             .with_taskbar(false)
-            .with_resizable(false)
             .with_mouse_passthrough(true)
             .with_always_on_top()
             .with_active(false);
-        ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("vp-timer"),
-            builder,
-            |ctx, class| {
-                if class == ViewportClass::Embedded {
-                    return;
-                }
-                let c = colors(ctx.theme() == Theme::Dark);
-                CentralPanel::default()
-                    .frame(Frame::new().fill(c.surface))
-                    .show(ctx, |ui| {
-                        let p = ui.painter();
-                        let left = ui.max_rect().left_center();
-                        p.circle_filled(
-                            left + vec2(15., 0.),
-                            4.,
-                            if self.capture.mode().is_some_and(Mode::recording) {
-                                c.error
-                            } else {
-                                c.green
-                            },
-                        );
-                        p.text(
-                            left + vec2(29., 0.),
-                            Align2::LEFT_CENTER,
-                            format!("{label}  ·  {time}  ·  {mic}"),
-                            bold(13.),
-                            c.text,
-                        );
-                    });
-            },
-        );
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("vp-timer"), builder, |ctx, _| {
+            let c = colors(ctx.theme() == Theme::Dark);
+            CentralPanel::default()
+                .frame(Frame::new().fill(c.surface))
+                .show(ctx, |ui| {
+                    let p = ui.painter();
+                    let left = ui.max_rect().left_center();
+                    p.circle_filled(
+                        left + vec2(15., 0.),
+                        4.,
+                        if self.capture.mode().is_some_and(Mode::recording) {
+                            c.error
+                        } else {
+                            c.green
+                        },
+                    );
+                    p.text(
+                        left + vec2(29., 0.),
+                        Align2::LEFT_CENTER,
+                        format!("{label}  ·  {time}  ·  {mic}"),
+                        bold(13.),
+                        c.text,
+                    );
+                });
+        });
     }
 }
 

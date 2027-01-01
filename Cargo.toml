@@ -1,6 +1,6 @@
 [package]
 name = "vector-panel"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 license = "MIT"
 description = "A native Windows driver updater and graphics profile editor for NVIDIA GPUs"
@@ -17,7 +17,12 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 csv = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow"] }
+gpui = { git = "https://github.com/soyjxck/gpui", tag = "v0.3.0-hibiki.1", default-features = false, features = ["image", "test-support"] }
+gpui_platform_windows = { git = "https://github.com/soyjxck/gpui", tag = "v0.3.0-hibiki.1", default-features = false, features = ["d3d11", "headless-renderer"] }
+emath = "0.33.3"
+ecolor = "0.33.3"
+async-channel = "2"
+futures-lite = "2"
 raw-window-handle = "0.6"
 nvidia-profile-sys = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
@@ -59,4 +64,4 @@ strip = true
 winresource = "0.1"
 
 [features]
-ui-smoke-test = []
+ui-smoke-test = ["gpui_platform_windows/test-support"]

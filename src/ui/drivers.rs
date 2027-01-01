@@ -1,10 +1,10 @@
 use super::theme::*;
+use crate::widgets::*;
 use crate::{
     art,
     drivers::{self, Branch, Release},
     updater::{Task, Updater},
 };
-use eframe::egui::*;
 use std::cmp::Ordering;
 
 pub fn show(ui: &mut Ui, u: &mut Updater, confirm: &mut bool) {

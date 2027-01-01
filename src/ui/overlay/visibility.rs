@@ -47,16 +47,11 @@ impl super::State {
             .with_title("VectorPanel capture notice")
             .with_position([(screen.x / 2. - 194.).max(0.), (screen.y - 110.).max(0.)])
             .with_inner_size([388., 54.])
-            .with_decorations(false)
             .with_taskbar(false)
-            .with_resizable(false)
             .with_mouse_passthrough(true)
             .with_always_on_top()
             .with_active(false);
-        ctx.show_viewport_immediate(id, builder, |ctx, class| {
-            if class == ViewportClass::Embedded {
-                return;
-            }
+        ctx.show_viewport_immediate(id, builder, |ctx, _| {
             let c = colors(ctx.theme() == Theme::Dark);
             CentralPanel::default()
                 .frame(

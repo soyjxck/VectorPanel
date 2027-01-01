@@ -1,12 +1,12 @@
 //! The selected window is shared with Recording. No preview, target or
 //! permission to apply a filter to captures survives an app restart.
 use super::theme::*;
+use crate::widgets::*;
 use crate::{
     capture::Options,
     filters::{Look, Preview, Range},
 };
 use anyhow::{Result, ensure};
-use eframe::egui::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

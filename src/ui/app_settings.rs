@@ -4,8 +4,8 @@ use super::{
     downloads::Downloads,
     theme::{self, *},
 };
+use crate::widgets::*;
 use crate::{drivers::Branch, startup, tray::Action};
-use eframe::egui::*;
 
 mod overlay;
 

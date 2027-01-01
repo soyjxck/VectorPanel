@@ -4,6 +4,8 @@ A small, reproducible example is often the fastest way to help. For a bug, inclu
 
 ## Build on Windows
 
+VectorPanel pins the [Hibiki GPUI fork](https://github.com/soyjxck/gpui/tree/v0.3.0-hibiki.1). The [desktop host](src/native.rs) manages the GPUI event loop, native windows and tray wakeups. The [shared controls](src/widgets) use GPUI's canvas, DirectWrite text and Direct3D 11 renderer. Keep page state and actions in [src/ui](src/ui). Test any input or layout change in both themes and at compact window sizes.
+
 Use an x64 Windows machine with stable Rust for MSVC, Visual Studio Build Tools with **Desktop development with C++**, and a Windows SDK. Run these commands in PowerShell from the repository root.
 
 ```powershell

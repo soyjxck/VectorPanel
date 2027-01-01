@@ -147,7 +147,7 @@ fn all_camera_controls_fit_compact_overlay() {
         replay_camera::{Game, State},
         theme::install,
     };
-    use eframe::egui::*;
+    use crate::widgets::*;
     let ctx = Context::default();
     install(&ctx);
     for game in [Game::XPlane, Game::Skyrim, Game::Fallout3, Game::NewVegas] {

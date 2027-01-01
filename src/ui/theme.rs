@@ -1,5 +1,4 @@
-use eframe::egui::*;
-use std::path::PathBuf;
+use crate::widgets::*;
 
 mod palette;
 pub use palette::*;
@@ -48,58 +47,6 @@ pub fn note(s: impl Into<String>) -> RichText {
     RichText::new(s).size(13.0).weak()
 }
 pub fn install(ctx: &Context) {
-    let mut fonts = FontDefinitions::default();
-    let system =
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-            .join("Fonts");
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
-    // Bundle the three static faces so clean Windows installations render
-    // identically. Keep system fallbacks for international names and icons.
-    for (family, name, bytes, system_font) in [
-        (
-            FontFamily::Proportional,
-            "Host Regular",
-            include_bytes!("../../assets/fonts/HostGrotesk_400Regular.ttf").as_slice(),
-            "segoeui.ttf",
-        ),
-        (
-            family("semibold"),
-            "Host Medium",
-            include_bytes!("../../assets/fonts/HostGrotesk_500Medium.ttf").as_slice(),
-            "seguisb.ttf",
-        ),
-        (
-            family("display"),
-            "Host Semibold",
-            include_bytes!("../../assets/fonts/HostGrotesk_600SemiBold.ttf").as_slice(),
-            "segoeuib.ttf",
-        ),
-    ] {
-        let mut faces = vec![name.to_owned()];
-        fonts
-            .font_data
-            .insert(name.into(), FontData::from_static(bytes).into());
-        if let Ok(data) = std::fs::read(system.join(system_font)) {
-            fonts
-                .font_data
-                .insert(system_font.into(), FontData::from_owned(data).into());
-            faces.push(system_font.into());
-        }
-        faces.extend(fallback.iter().cloned());
-        fonts.families.insert(family, faces);
-    }
-    let mut icons = fallback;
-    if let Some(bytes) = ["SegoeIcons.ttf", "segmdl2.ttf"]
-        .iter()
-        .find_map(|name| std::fs::read(system.join(name)).ok())
-    {
-        fonts
-            .font_data
-            .insert("Windows icons".into(), FontData::from_owned(bytes).into());
-        icons.insert(0, "Windows icons".into());
-    }
-    fonts.families.insert(family("symbols"), icons);
-    ctx.set_fonts(fonts);
     ctx.all_styles_mut(|s| {
         let c = colors(s.visuals.dark_mode);
         s.text_styles
@@ -129,7 +76,6 @@ pub fn install(ctx: &Context) {
         v.interact_cursor = Some(CursorIcon::PointingHand);
         v.window_stroke = Stroke::new(1_f32, c.soft);
         v.slider_trailing_fill = true;
-        v.handle_shape = style::HandleShape::Circle;
         v.selection.bg_fill = c.selected;
         v.selection.stroke = Stroke::new(1.6_f32, c.green);
         v.extreme_bg_color = c.well;
@@ -278,7 +224,7 @@ pub fn toggle(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
 }
 
 /// Native keyboard, drag and numeric editing with a separate, high-contrast
-/// track. The circular egui handle travels between 0.4-height end insets.
+/// track. The circular GPUI handle travels between 0.4-height end insets.
 pub fn slider<T: emath::Numeric>(
     ui: &mut Ui,
     name: &str,
@@ -405,7 +351,6 @@ pub fn status(ui: &mut Ui, text: &str, tone: Tone) {
 pub fn modal(ctx: &Context, id: &str, content: impl FnOnce(&mut Ui)) -> bool {
     let id = Id::new(id);
     Modal::new(id)
-        .area(Modal::default_area(id).fade_in(false))
         .backdrop_color(Color32::from_black_alpha(168))
         .frame(panel(colors(ctx.theme() == Theme::Dark).surface).inner_margin(24))
         .show(ctx, |ui| {
@@ -458,7 +403,7 @@ pub fn scroll(ui: &mut Ui, id: &str, content: impl FnOnce(&mut Ui)) {
 mod tests {
     use super::*;
 
-    // Exercise the custom controls in a standalone egui context. No native
+    // Exercise the custom controls in a standalone GPUI context. No native
     // window, driver or settings store is involved.
     fn click(light: bool, pos: Pos2, mut widget: impl FnMut(&mut Ui) -> bool) -> bool {
         let ctx = Context::default();

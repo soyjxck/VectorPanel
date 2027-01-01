@@ -2,7 +2,7 @@
 //! downloads, display changes and every decision to hide, show or quit.
 use super::{App, Page, Task};
 use crate::tray::{Action, Tray};
-use eframe::egui::{Context, ViewportCommand};
+use crate::widgets::{Context, ViewportCommand};
 
 #[derive(Default)]
 pub(super) struct Background {
@@ -17,7 +17,7 @@ pub(super) struct Background {
 }
 
 impl Background {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+    pub fn new(cc: &crate::native::CreationContext<'_>, start_hidden: bool) -> Self {
         let mut state = Self::default();
         if !cfg!(feature = "ui-smoke-test") {
             match Tray::new(cc) {
@@ -115,7 +115,7 @@ impl App {
                 || self.performance.follows_games()
                 || self.performance.overlay_active();
             let automatic = self.driver.automatic || self.driver.automatic_app;
-            // egui's immediate viewport shares its event processing with the
+            // GPUI's immediate viewport shares its event processing with the
             // root. Keep it responsive when the root is in the tray.
             tray.schedule(self.background.hidden, busy, automatic, self.overlay.busy());
         }

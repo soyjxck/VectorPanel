@@ -1,6 +1,6 @@
 use super::theme::*;
 use crate::color::{Display, Output, Preview};
-use eframe::egui::*;
+use crate::widgets::*;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]

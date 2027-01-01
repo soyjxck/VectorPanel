@@ -4,7 +4,7 @@ use super::theme::*;
 use crate::layout::{
     self, AdaptiveSync, CustomMode, Monitor, Preview, Region, Scaling, ScalingState, Signal, Timing,
 };
-use eframe::egui::*;
+use crate::widgets::*;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

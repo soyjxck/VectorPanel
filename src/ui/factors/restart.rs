@@ -116,7 +116,12 @@ impl Offer {
 
     /// Called only from the separate restart confirmation. The existing
     /// scaling write grant cannot authorize either of these requests.
-    pub fn run(self, ctx: &eframe::egui::Context, target: Target, state: State) -> Result<Report> {
+    pub fn run(
+        self,
+        ctx: &crate::widgets::Context,
+        target: Target,
+        state: State,
+    ) -> Result<Report> {
         ensure!(
             !cfg!(feature = "ui-smoke-test") && !restart_blocked(ctx),
             "Finish active tasks first."

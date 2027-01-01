@@ -1,7 +1,7 @@
 //! Explicit camera controls for supported games. No background watcher.
 use super::theme::*;
+use crate::widgets::{self, Ui};
 use api::{Camera, Command, Reply, Snapshot, Vector};
-use eframe::egui::{self, Ui};
 use std::{thread, time::Duration};
 
 mod api;
@@ -109,7 +109,7 @@ impl State {
         self.poll();
         let old = self.game;
         ui.add_enabled_ui(self.worker.is_none() && !self.flight.busy(), |ui| {
-            egui::ComboBox::from_id_salt("camera-game")
+            widgets::ComboBox::from_id_salt("camera-game")
                 .selected_text(self.game.title())
                 .width(ui.available_width().min(344.))
                 .show_ui(ui, |ui| {
@@ -218,8 +218,8 @@ impl Session {
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 96.).clamp(100., 300.);
             ui.add(
-                egui::Slider::new(&mut self.draft.field_of_view, 1.0..=179.0)
-                    .clamping(egui::SliderClamping::Edits)
+                widgets::Slider::new(&mut self.draft.field_of_view, 1.0..=179.0)
+                    .clamping(widgets::SliderClamping::Edits)
                     .suffix("°")
                     .max_decimals(1),
             );
@@ -289,7 +289,7 @@ fn vector(ui: &mut Ui, value: &mut Vector, rotation: bool) {
             // Each axis needs space for a signed coordinate at overlay widths.
             column.spacing_mut().button_padding.x = 2.;
             if column.available_width() < 105. {
-                column.style_mut().override_font_id = Some(egui::FontId::monospace(11.));
+                column.style_mut().override_font_id = Some(widgets::FontId::monospace(11.));
             }
             let range = match (rotation, axis) {
                 (false, _) => -1_000_000.0..=1_000_000.0,
@@ -298,7 +298,7 @@ fn vector(ui: &mut Ui, value: &mut Vector, rotation: bool) {
             };
             column.add_sized(
                 [column.available_width(), 30.],
-                egui::DragValue::new(field)
+                widgets::DragValue::new(field)
                     .prefix(format!("{axis} "))
                     .speed(if rotation { 0.25 } else { 10. })
                     .range(range)

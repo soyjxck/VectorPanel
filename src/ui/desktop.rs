@@ -1,6 +1,6 @@
 use super::theme::*;
 use crate::desktop::{Desktop, HUE_RANGE, Levels, Preview};
-use eframe::egui::*;
+use crate::widgets::*;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]

@@ -460,7 +460,7 @@ impl State {
         let origin = hud
             .corner
             .pixels(screen, size, ctx.zoom_factor(), hud.appearance.inset);
-        // egui-winit multiplies position commands by the receiving window's
+        // The window manager multiplies position commands by the receiving window's
         // current scale. The main app can be on a third, differently scaled screen.
         let current = ctx
             .input(|i| {
@@ -475,16 +475,11 @@ impl State {
             .with_transparent(true)
             .with_position(origin / (current * ctx.zoom_factor()))
             .with_inner_size(size)
-            .with_decorations(false)
-            .with_resizable(false)
             .with_always_on_top()
             .with_active(false)
             .with_taskbar(false)
             .with_mouse_passthrough(true);
-        ctx.show_viewport_deferred(id, builder, move |ctx, class| {
-            if class == ViewportClass::Embedded {
-                return;
-            }
+        ctx.show_viewport_deferred(id, builder, move |ctx, _| {
             // Windows can adjust both position and size when the viewport
             // crosses a DPI boundary. Reconcile from the HUD's own measurements
             // after the move, allowing a pixel for native rounding.

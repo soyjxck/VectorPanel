@@ -1,13 +1,13 @@
 //! Desktop modes are available even when NVIDIA's protected factor table
 //! isn't. No UI path treats a resolution ratio as proof that DL scaling is on.
 use super::theme::*;
+use crate::widgets::*;
 use crate::{
     display::{Mode, Preview},
     game_modes::{self, Manager, Rule, Target},
     supersampling::{self, Output, factor},
 };
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::*;
 use std::time::{Duration, Instant};
 
 struct Trial {

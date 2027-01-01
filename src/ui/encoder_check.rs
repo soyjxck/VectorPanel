@@ -2,8 +2,8 @@
 //! Reading a listing never opens an audio device or a display.
 use super::theme::*;
 use crate::capture::{Codec, Options, check_ffmpeg};
+use crate::widgets;
 use anyhow::{Context, Result, anyhow, ensure};
-use eframe::egui;
 use std::{
     collections::HashSet,
     io::Read,
@@ -29,7 +29,7 @@ fn suggested() -> Option<PathBuf> {
 }
 
 impl State {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, options: &mut Options) -> bool {
+    pub(super) fn show(&mut self, ui: &mut widgets::Ui, options: &mut Options) -> bool {
         if cfg!(feature = "ui-smoke-test") {
             return false;
         }

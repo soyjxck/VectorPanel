@@ -1,6 +1,3 @@
-#[path = "assets/icon.rs"]
-mod icon;
-
 // Build the small, separately linked service from the same locked workspace.
 // Use a private target directory to avoid re-entering the outer Cargo lock.
 // Only these embedded bytes can be staged by the administrator process.
@@ -40,14 +37,15 @@ fn build_writer(out: &std::path::Path) -> std::io::Result<()> {
 
 fn main() -> std::io::Result<()> {
     println!("cargo:rustc-check-cfg=cfg(feature, values(\"dsr-writer\"))");
-    println!("cargo:rerun-if-changed=assets/icon.rs");
+    println!("cargo:rerun-if-changed=assets/vector-panel.manifest");
     println!("cargo:rerun-if-changed=assets/vector-panel.ico");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(out.join("icon.rgba"), icon::rgba(64))?;
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         build_writer(&out)?;
         winresource::WindowsResource::new()
+            // GPUI's Windows platform imports TaskDialogIndirect from Common Controls v6.
+            .set_manifest(include_str!("assets/vector-panel.manifest"))
             .set_icon("assets/vector-panel.ico")
             .set("ProductName", "VectorPanel")
             .set("FileDescription", "VectorPanel")

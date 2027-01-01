@@ -2,8 +2,8 @@
 //! Only the seven camera datarefs below can be written. All camera changes
 //! require an explicit button press and a readback from the same flight.
 use super::{Tone, Ui, bookmarks, flat, heading, note, primary, regular, rule, status};
+use crate::widgets;
 use anyhow::{Context as _, Result, bail, ensure};
-use eframe::egui;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::{
@@ -305,9 +305,9 @@ impl Panel {
         ));
         for (i, value) in session.draft.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                ui.add_sized([100., 24.], egui::Label::new(LABELS[i]));
+                ui.add_sized([100., 24.], widgets::Label::new(LABELS[i]));
                 ui.add(
-                    egui::DragValue::new(value)
+                    widgets::DragValue::new(value)
                         .speed(if i < 3 { 0.01 } else { 0.2 })
                         .range(bounds(i))
                         .max_decimals(if i < 3 { 3 } else { 2 })

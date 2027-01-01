@@ -1,8 +1,8 @@
 //! A short-lived obs-websocket 5 session on localhost. No cached credentials on disk.
 use super::theme::*;
+use crate::widgets::*;
 use anyhow::{Context as _, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use eframe::egui::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

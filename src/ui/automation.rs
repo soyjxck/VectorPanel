@@ -5,8 +5,8 @@ use super::{
     editor::Editor,
     theme::{self, *},
 };
+use crate::widgets::*;
 use anyhow::Result;
-use eframe::egui::*;
 use serde_json::Value;
 
 impl super::App {
@@ -133,8 +133,8 @@ impl Review {
         }
     }
 }
-impl eframe::App for Review {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+impl crate::native::View for Review {
+    fn update(&mut self, ctx: &Context) {
         CentralPanel::default().frame(Frame::central_panel(&ctx.style()).inner_margin(26)).show(ctx,|ui|{
             ui.label(heading("VectorPanel  /  Automation",19.));
             ui.add_space(16.);
@@ -179,22 +179,16 @@ pub(crate) fn game_plan(request: &Value) -> Result<Panel> {
 }
 
 pub(crate) fn review(request: &Value) -> Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("VectorPanel · Automation request")
-            .with_inner_size([590., 650.])
-            .with_min_inner_size([560., 600.]),
-        persist_window: false,
-        ..Default::default()
-    };
-    eframe::run_native(
+    let request = request.clone();
+    crate::native::run(
         "VectorPanel · Automation request",
-        options,
-        Box::new(move |cc| {
-            theme::install(&cc.egui_ctx);
-            let _ = theme::set_mode(&cc.egui_ctx, crate::automation::light_mode());
-            Ok(Box::new(Review::new(request)))
-        }),
+        [590., 650.],
+        [560., 600.],
+        false,
+        move |cc| {
+            theme::install(&cc.context);
+            let _ = theme::set_mode(&cc.context, crate::automation::light_mode());
+            Review::new(&request)
+        },
     )
-    .map_err(|e| anyhow::anyhow!("{e}"))
 }

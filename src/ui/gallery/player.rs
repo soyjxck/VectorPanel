@@ -4,9 +4,9 @@ use super::{
     Item,
     video::{Info, Job},
 };
+use crate::widgets::*;
 use crate::{capture::platform::Process, ui::theme::*};
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::*;
 use std::{
     io::Read,
     path::Path,

@@ -9,7 +9,7 @@ mod profiles;
 mod screens;
 use super::{App, Page, theme::*};
 use crate::performance::{Action, Change, Monitor, Report, Sample, system::Readings};
-use eframe::egui::*;
+use crate::widgets::*;
 pub(super) use screens::Geometry;
 use std::{
     collections::VecDeque,
@@ -737,7 +737,6 @@ mod tests {
     #[test]
     fn overlay_is_a_pass_through_window_without_focus_or_taskbar_presence() {
         let ctx = Context::default();
-        ctx.set_embed_viewports(false);
         let mut state = State::default();
         state.accept(report("GPU-A"));
         let output = ctx.run(Default::default(), |ctx| state.viewport(ctx));

@@ -1,6 +1,6 @@
 //! The driver page illustration is drawn in card space. The top and end faces,
 //! fan rotors and PCIe edge all share the same parallel projection.
-use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, epaint::Mesh, vec2};
+use crate::widgets::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, vec2};
 use std::f32::consts::TAU;
 
 const fn ink(rgb: u32) -> Color32 {

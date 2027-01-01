@@ -2,9 +2,9 @@
 //! Disabling one drops its pending press and releases only that registration.
 mod chord;
 pub mod game;
+use crate::widgets;
 use anyhow::{Context, Result};
 pub use chord::{Chord, Modifiers};
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -104,7 +104,7 @@ pub struct Shortcut {
 
 impl Shortcut {
     pub fn register(
-        ctx: &egui::Context,
+        ctx: &widgets::Context,
         hwnd: isize,
         action: Action,
         chord: Chord,
@@ -125,7 +125,7 @@ impl Shortcut {
         })
     }
 
-    fn start(ctx: &egui::Context, hwnd: isize, chord: Chord) -> Result<Self> {
+    fn start(ctx: &widgets::Context, hwnd: isize, chord: Chord) -> Result<Self> {
         // Use a fresh application-range ID even when a thread ID gets recycled.
         let id = 1
             + (getrandom::u32().map_err(|e| anyhow::anyhow!("Cannot allocate shortcut ID. {e}"))?
@@ -211,8 +211,8 @@ impl Shortcut {
     }
 }
 
-fn wake(ctx: &egui::Context, window: isize) {
-    ctx.request_repaint_of(egui::ViewportId::ROOT);
+fn wake(ctx: &widgets::Context, window: isize) {
+    ctx.request_repaint_of(widgets::ViewportId::ROOT);
     // A hidden main window needs a native paint as well. Recheck ownership
     // in case the handle was recycled during shutdown.
     let hwnd = window as HWND;

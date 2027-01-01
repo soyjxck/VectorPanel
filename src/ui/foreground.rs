@@ -2,7 +2,7 @@
 //! separately. No process scan or capture permission follows from Alt+Z alone.
 use super::App;
 use crate::running;
-use eframe::egui::Context;
+use crate::widgets::Context;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},

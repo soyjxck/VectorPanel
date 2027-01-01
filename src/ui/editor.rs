@@ -3,12 +3,12 @@ use super::{
     programs::search,
     theme::*,
 };
+use crate::widgets::*;
 use crate::{
     backups,
     profiles::{self, Change, Group, Setting, Snapshot, Spec},
     updater::data_dir,
 };
-use eframe::egui::*;
 
 #[derive(Default)]
 pub struct Editor {

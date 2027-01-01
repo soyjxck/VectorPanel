@@ -4,13 +4,13 @@ mod reload;
 mod restart;
 
 use super::theme::*;
+use crate::widgets::*;
 use crate::{
     display::Lease,
     scaling::{self, Backup, DlFactors, Factor, State},
     supersampling::Output,
 };
 use anyhow::{Context as _, Result};
-use eframe::egui::*;
 use std::{thread, time::Duration};
 
 const RESTART_BLOCKED: &str = "vectorpanel.gpu-restart-blocked";
@@ -493,7 +493,7 @@ impl Panel {
             pending @ Activity::Pending { operation, .. } => {
                 self.activity = pending;
                 ctx.request_repaint_after(Duration::from_millis(100));
-                // Dismissal in egui cannot cancel an outstanding Windows request.
+                // Dismissal in GPUI cannot cancel an outstanding Windows request.
                 modal(ctx, "scaling-request", |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();

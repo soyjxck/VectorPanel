@@ -1,7 +1,7 @@
 //! The capture page disables these controls while the recorder owns its settings.
 use super::theme::*;
 use crate::capture::{Codec, Options, displays};
-use eframe::egui::*;
+use crate::widgets::*;
 
 fn choices<T: Copy + PartialEq>(
     ui: &mut Ui,

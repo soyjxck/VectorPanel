@@ -1,7 +1,7 @@
 //! Independent playback and microphone opt-ins for recording and instant replay.
 use super::theme::*;
 use crate::capture::{Options, audio};
-use eframe::egui::*;
+use crate::widgets::*;
 
 #[derive(Clone)]
 enum Inputs {

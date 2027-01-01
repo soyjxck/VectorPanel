@@ -1,11 +1,11 @@
 //! Driver downloads have their own cache. No app updates or backups live here.
 use super::theme::*;
+use crate::widgets::*;
 use crate::{
     installer::{self, CachedInstaller},
     updater::{Updater, data_dir},
 };
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::*;
 use std::{fs, path::PathBuf, process::Command};
 
 #[derive(Default)]

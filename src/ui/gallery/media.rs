@@ -1,8 +1,8 @@
 //! Inspect the capture root and Games/<name> without following links.
 pub(super) use crate::capture::storage::check_directory;
+use crate::widgets::ColorImage;
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDateTime;
-use eframe::egui::ColorImage;
 use image::ImageDecoder;
 use std::{
     fs::{self, File},
@@ -315,7 +315,10 @@ impl Item {
         Ok(file)
     }
 
-    pub fn decode(&self, thumbnail: bool) -> Result<(image::RgbaImage, bool, eframe::egui::Vec2)> {
+    pub fn decode(
+        &self,
+        thumbnail: bool,
+    ) -> Result<(image::RgbaImage, bool, crate::widgets::Vec2)> {
         ensure!(
             !self.video() && self.bytes <= MAX_PNG_BYTES,
             "Preview unavailable."
@@ -349,7 +352,7 @@ impl Item {
         } else {
             image.into_rgba8()
         };
-        Ok((pixels, hdr, eframe::egui::vec2(w as f32, h as f32)))
+        Ok((pixels, hdr, crate::widgets::vec2(w as f32, h as f32)))
     }
 
     pub fn preview(&self) -> Result<(ColorImage, bool)> {

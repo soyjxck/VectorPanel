@@ -10,11 +10,30 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
 OUTPUT = ROOT / "target" / "THIRD_PARTY_NOTICES.html"
 NOTICE = re.compile(r"^(?:licen[sc]e|unlicense|copyright|copying|notice)", re.I)
-# These crates declare their license in Cargo.toml but omit the corresponding
-# repository-level text from the .crate archive.
-APACHE = {
-    "ecolor", "eframe", "egui", "egui-winit", "egui_glow", "emath", "epaint",
-    "epaint_default_fonts", "gl_generator", "khronos_api", "profiling",
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+GPUI = ("git+https://github.com/soyjxck/gpui?tag=v0.3.0-hibiki.1"
+        "#dde808e1b48e916968a8e87d6299a87b57ff9852")
+TASK_REV = "e91a66cfe9fbdbebe189d86a30d7957cececdc71"
+TASK = f"git+https://github.com/Veykril/async-task?rev={TASK_REV}#{TASK_REV}"
+
+# Reviewed upstream credits for MIT-only packages that omit the text or ship
+# a relative path to a file outside the published archive. See THIRD_PARTY.md.
+PLOTTERS = "Copyright (c) 2019-2021 Hao Hou <haohou302@gmail.com>"
+MIT_CREDITS = {
+    "plotters 0.3.7": PLOTTERS,
+    "plotters-backend 0.3.7": PLOTTERS,
+    "plotters-svg 0.3.7": PLOTTERS,
+    "seahash 4.1.0": "Copyright (c) ticki and Tom Almeida",
+    "taffy 0.16.1": "Copyright (c) 2018 Visly Inc.\nCopyright (c) 2026 Taffy Authors",
+}
+EXTRA = {
+    "regex-syntax": "src/unicode_tables/LICENSE-UNICODE",
+    "sha1_smol": "AUTHORS",
+    "simd_helpers": "THIRD_PARTY_NOTICES.md",
+    "simplecss": "AUTHORS",
+    "svgtypes": "AUTHORS",
+    "tracing-core": "src/spin/LICENSE",
+    "unicode-bidi": "AUTHORS",
 }
 
 
@@ -26,39 +45,49 @@ def read(path):
     return path.read_text(encoding="utf-8-sig").strip()
 
 
-def notices(name, directory, standard):
-    files = {p.name: read(p) for p in sorted(directory.iterdir())
-             if p.is_file() and NOTICE.match(p.name)}
-    if name in APACHE:
-        files["Apache-2.0"] = standard["Apache-2.0"]
-    if name == "clipboard-win":
-        files["BSL-1.0"] = standard["BSL-1.0"]
-    if name == "nvidia-profile-sys":
-        for key in ("LICENSE-MIT", "LICENSE-NVAPI"):
-            if not files.get(key):
-                raise ValueError(f"Missing {name} {key}")
-    if name == "epaint_default_fonts":
-        # Copyright lines from name ID 0 in the Noto Emoji and Ubuntu Light
-        # font files. Recheck these when upgrading epaint_default_fonts.
-        if directory.name != "epaint_default_fonts-0.33.3":
-            raise ValueError("Review the default font names and copyright lines")
-        for title, file, prefix in [
-            ("Hack Regular", "Hack-Regular.txt", ""),
-            ("Emoji Icon Font", "emoji-icon-font-mit-license.txt", ""),
-            ("Noto Emoji", "OFL.txt", "Copyright 2013 Google Inc. All Rights Reserved."),
-            ("Ubuntu Light", "UFL.txt", "Copyright 2011 Canonical Ltd.  Licensed under the Ubuntu Font Licence 1.0"),
-        ]:
-            files[f"{title} ({file})"] = (prefix + "\n\n" + read(directory / "fonts" / file)).strip()
-    if name == "tracing-core":
-        files["src/spin/LICENSE"] = read(directory / "src/spin/LICENSE")
-    if name == "gl_generator":
-        files["gl-rs"] = read(directory / "lib.rs").split("\n\n", 1)[0]
-    if name == "khronos_api":
-        for path in ("api/xml/gl.xml", "api/xml/wgl.xml", "api_egl/api/egl.xml"):
-            head = read(directory / path)[:5000]
-            files[path] = re.search(r"(?:<comment>|<!--)(.*?)(?:</comment>|-->)", head, re.S)[1].strip()
-    if not files or not all(files.values()):
-        raise ValueError(f"Check the license texts for {name}")
+def mit(credits):
+    body = read(ROOT / "LICENSE")
+    body = body[body.index("Permission is hereby granted, free of charge,"):]
+    if not body.endswith("SOFTWARE."):
+        raise ValueError("Review the MIT license template")
+    return f"MIT License\n\n{credits}\n\n{body}"
+
+
+def notices(package, gpui_root, apache):
+    name = package["name"]
+    directory = Path(package["manifest_path"]).parent
+    label = f'{name} {package["version"]}'
+    source = package["source"]
+    if source == GPUI:
+        # On Windows the per-crate license symlinks may contain only the
+        # relative target name. Always read the actual checkout's root files.
+        files = {"LICENSE-APACHE": read(gpui_root / "LICENSE-APACHE")}
+        if name == "gpui":
+            files["LICENSE-rust-glass"] = read(gpui_root / "LICENSE-rust-glass")
+        if name == "gpui_renderer_d3d11":
+            files["Slug and Windows Terminal"] = mit(
+                "Copyright (c) 2017 Eric Lengyel.\nCopyright (c) Microsoft Corporation.")
+    elif source == REGISTRY or (source == TASK and name == "async-task"):
+        if label in MIT_CREDITS and package["license"] == "MIT":
+            files = {"MIT": mit(MIT_CREDITS[label])}
+        else:
+            files = {p.name: read(p) for p in sorted(directory.iterdir())
+                     if p.is_file() and NOTICE.match(p.name)}
+        # Several workspace crates publish only their SPDX declaration.
+        if not files and package["license"] in {
+            "MIT OR Apache-2.0", "MIT OR Apache-2.0 OR Zlib",
+        }:
+            files["Apache-2.0"] = apache
+        if name in EXTRA:
+            files[EXTRA[name]] = read(directory / EXTRA[name])
+        if name == "nvidia-profile-sys":
+            for key in ("LICENSE-MIT", "LICENSE-NVAPI"):
+                if not files.get(key):
+                    raise ValueError(f"Missing {name} {key}")
+    else:
+        raise ValueError(f"Review the source and notices for {label}")
+    if not files or any(not text or text.startswith(("../", "..\\")) for text in files.values()):
+        raise ValueError(f"Check the license texts for {label}")
     return files
 
 
@@ -68,12 +97,8 @@ def main():
     packages = [p for p in metadata["packages"] if p["id"] not in metadata["workspace_members"]]
     roots = {p["name"]: Path(p["manifest_path"]).parent for p in packages}
     rust = Path(run("rustc", "--print", "sysroot")) / "share/doc/rust"
-    standard = {
-        "Apache-2.0": read(rust / "licenses/Apache-2.0.txt"),
-        "BSL-1.0": read(roots["error-code"] / "LICENSE"),
-    }
-    if not standard["BSL-1.0"].startswith("Boost Software License - Version 1.0"):
-        raise ValueError("Check the Boost Software License source")
+    apache = read(rust / "licenses/Apache-2.0.txt")
+    gpui_root = roots["gpui"].parents[1]
     library = read(rust / "COPYRIGHT-library.html")
     library_body = library.split("<body>", 1)[1].split("</body>", 1)[0]
     sections = ["""<!doctype html><html lang="en"><meta charset="utf-8">
@@ -87,18 +112,26 @@ td,th { text-align: left; border-bottom: 1px solid #c4ced6; padding: .45rem }
 tr:target,h3:target { background: #d7f8ed } pre { white-space: pre-wrap; font: .92rem/1.5 monospace }
 body, code, pre { overflow-wrap: anywhere } article { border-top: 1px solid #c4ced6; margin-top: 2rem }
 </style><body id="index"><h1>VectorPanel third-party notices</h1>
-<p><a href="#nvidia-profile-sys">NVAPI</a> · <a href="#host-grotesk">Host Grotesk</a> · <a href="#epaint_default_fonts">Fallback fonts</a> ·
+<p><a href="#nvidia-profile-sys">NVAPI</a> · <a href="#host-grotesk">Host Grotesk</a> · <a href="#gpui">GPUI</a> ·
 <a href="#texts">License texts</a> · <a href="#rust">Rust standard library</a></p>""",
         f"<p>This inventory covers {len(packages)} Cargo packages for {TARGET}, including build tools. "
         "The license column shows each package’s declaration. Multiple packages can share a license text.</p>",
         "<table><thead><tr><th>Package</th><th>Declared license</th><th>Notices</th></tr></thead><tbody>"]
     # Preserve each distinct notice and all original copyright lines.
     texts = {}
-    for package in sorted(packages, key=lambda p: (p["name"], p["version"])):
+    for package in sorted(packages, key=lambda p: (p["name"], p["version"], p["source"])):
         name = package["name"]
         label = escape(f'{name} {package["version"]}')
-        key = name if name in {"nvidia-profile-sys", "epaint_default_fonts"} else f'{name}-{package["version"]}'
-        files = notices(name, Path(package["manifest_path"]).parent, standard)
+        key = name if name in {"nvidia-profile-sys", "gpui"} else f'{name}-{package["version"]}'
+        files = notices(package, gpui_root, apache)
+        if package["source"] != REGISTRY:
+            # The graph includes registry and Git builds of async-task 4.8.0.
+            repo, revision = package["source"][4:].rsplit("#", 1)
+            repo = repo.split("?", 1)[0]
+            if name != "gpui":
+                key += f"-{revision}"
+            label += (f'<br><a href="{escape(repo)}/tree/{revision}">'
+                      f'{escape(repo.split("/")[-2])} / {revision}</a>')
         links = []
         for filename, body in files.items():
             ident, refs = texts.setdefault(body, (len(texts) + 1, []))

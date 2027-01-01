@@ -83,7 +83,7 @@ fn long_bursts_are_bounded_and_stale_or_stopped_markers_expire() {
 
 #[test]
 fn compact_panel_draws_idle_and_pending_without_starting_a_reader() {
-    use eframe::egui::{CentralPanel, Pos2, RawInput, Rect, vec2};
+    use crate::widgets::{CentralPanel, Pos2, RawInput, Rect, vec2};
     let ctx = Context::default();
     install(&ctx);
     let mut state = State::default();

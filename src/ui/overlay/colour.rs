@@ -1,11 +1,11 @@
 //! The driver owns a display-wide adjustment. Stage controls locally and use
 //! the same verified, independently timed rollback as Displays → Desktop colour.
+use crate::widgets::*;
 use crate::{
     desktop::{Desktop, HUE_RANGE, Levels, Preview},
     display::{self, Screen},
     ui::{displays, theme::*},
 };
-use eframe::egui::*;
 use std::{
     ops::RangeInclusive,
     time::{Duration, Instant},

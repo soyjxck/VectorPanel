@@ -1,5 +1,6 @@
 //! Per-executable, temporary desktop resolution changes. The worker keeps
-//! observing launches and exits even while the egui window is minimised.
+//! observing launches and exits even while the GPUI window is minimised.
+use crate::widgets;
 use crate::{
     display::{Lease, Mode},
     running::Observer,
@@ -7,7 +8,6 @@ use crate::{
     updater::data_dir,
 };
 use anyhow::{Context, Result, bail, ensure};
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -281,7 +281,7 @@ struct Worker {
     thread: thread::JoinHandle<Result<()>>,
 }
 impl Worker {
-    fn start(rules: Vec<Rule>, ctx: egui::Context) -> Result<Self> {
+    fn start(rules: Vec<Rule>, ctx: widgets::Context) -> Result<Self> {
         let (stop, shutdown) = mpsc::channel();
         let (emit, events) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -373,10 +373,10 @@ pub struct Manager {
     pub error: Option<String>,
     pub previous: Option<Settings>,
     worker: Option<Worker>,
-    ctx: egui::Context,
+    ctx: widgets::Context,
 }
 impl Manager {
-    pub fn new(ctx: &egui::Context) -> Self {
+    pub fn new(ctx: &widgets::Context) -> Self {
         let mut m = Self {
             ctx: ctx.clone(),
             settings: Settings::default(),

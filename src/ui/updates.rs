@@ -1,5 +1,6 @@
 //! Checked in the background. Both the download and the restart require a click.
 use super::{App, theme::*};
+use crate::widgets::*;
 use crate::{
     app_install::{self, Prepared},
     app_release::{self, Release},
@@ -7,7 +8,6 @@ use crate::{
     updater::{Task, Updater},
 };
 use chrono::Local;
-use eframe::egui::*;
 use std::{
     cmp::Ordering,
     sync::mpsc::{self, Receiver, TryRecvError},

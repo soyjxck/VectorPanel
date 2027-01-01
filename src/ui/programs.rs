@@ -1,13 +1,13 @@
 mod covers;
 mod grid;
 use super::{icons::Icons, theme::*};
+use crate::widgets::*;
 use crate::{
     library::{self, Program, Sources},
     profiles::{self, DriverProfile, Snapshot},
     updater::data_dir,
 };
 use anyhow::{Context as _, Result};
-use eframe::egui::*;
 use std::{collections::HashSet, fs, path::Path, sync::mpsc, thread, time::Duration};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
