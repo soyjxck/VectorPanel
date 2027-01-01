@@ -1,0 +1,514 @@
+use super::*;
+use std::process::Command;
+
+#[test]
+fn capture_automation_and_hdr_photos_require_explicit_source_choices() {
+    let defaults = Options::decode(b"{}");
+    assert!(!defaults.follow_games && !defaults.cleanup && !defaults.hdr_screenshots);
+    assert!(defaults.profiles.is_empty() && defaults.limit_gib == 0);
+    let invalid = Options::decode(br#"{"follow_games":true,"window_only":false}"#);
+    assert!(invalid.window_only && invalid.snapshot().is_err());
+    let mut opts = Options {
+        hdr_screenshots: true,
+        ..Default::default()
+    };
+    assert!(opts.snapshot().is_err());
+    opts.ffmpeg = Some(PathBuf::from("ffmpeg.exe"));
+    assert!(matches!(opts.snapshot(), Ok(Snapshot::Hdr(_, _))));
+    opts.window_only = true;
+    assert!(opts.snapshot().is_err());
+}
+
+#[test]
+fn private_window_mode_never_recovers_as_desktop_capture() {
+    for bytes in [
+        br#"{"window_only":true,"system_audio":true}"#.as_slice(),
+        b"{broken",
+        br#"{"fps":0}"#,
+    ] {
+        let opts = Options::decode(bytes);
+        assert!(opts.window_only && opts.window.is_none());
+        assert!(!opts.playback());
+        assert!(opts.snapshot().is_err());
+        assert!(Session::launch(opts, Mode::Record, Source::Pattern).is_err());
+    }
+}
+
+#[test]
+#[ignore = "Only this test's own moving colour bars, generated audio and the specified local FFmpeg"]
+fn selected_window_record_replay_and_png() -> Result<()> {
+    window_round_trip(None, false)
+}
+
+#[test]
+#[ignore = "GPU-filtered test colour bars and generated audio through the specified local FFmpeg"]
+fn filtered_window_record_replay_and_png() -> Result<()> {
+    window_round_trip(Some(crate::filters::Look::MONO), false)
+}
+
+#[test]
+#[ignore = "Own test window, SDR expansion, Vulkan, HEVC/AV1 NVENC and generated audio only"]
+fn expanded_hdr_window_record_replay_and_png() -> Result<()> {
+    window_round_trip(
+        Some(crate::filters::Look {
+            range: crate::filters::Range::Expand,
+            ..Default::default()
+        }),
+        true,
+    )
+}
+
+#[test]
+#[ignore = "Own FP16 test window on an HDR display, HEVC/AV1 NVENC and generated audio only"]
+fn native_hdr_window_record_replay_and_png() -> Result<()> {
+    window_round_trip(None, true)
+}
+
+fn window_round_trip(look: Option<crate::filters::Look>, hdr: bool) -> Result<()> {
+    let filtered = look == Some(crate::filters::Look::MONO);
+    let native_hdr = hdr && look.is_none();
+    let ffmpeg =
+        PathBuf::from(std::env::var_os("VECTORPANEL_TEST_FFMPEG").context("Supply ffmpeg.exe")?);
+    check_ffmpeg(&ffmpeg)?;
+    let dir = tempfile::tempdir_in(std::path::absolute("target")?)?;
+    let (target, pattern) = if native_hdr {
+        window::synthetic_hdr_target()?
+    } else {
+        window::synthetic_test_target()?
+    };
+    let mut opts = Options {
+        window_only: true,
+        window: Some(target),
+        window_filter: look,
+        hdr,
+        hdr_screenshots: hdr,
+        codec: if hdr { Codec::Hevc } else { Codec::H264 },
+        cursor: false,
+        bitrate: 5,
+        ffmpeg: Some(ffmpeg.clone()),
+        folder: dir.path().to_owned(),
+        seconds: 15,
+        ..Default::default()
+    };
+    let saved = serde_json::to_string(&opts)?;
+    assert!(!saved.contains("Synthetic colour bars"));
+    assert!(Options::decode(saved.as_bytes()).snapshot().is_err());
+    let png = crate::screenshot::save(dir.path(), opts.snapshot()?)?;
+    let decoded = image::open(png)?;
+    if hdr {
+        assert_eq!(decoded.color(), image::ColorType::Rgb16);
+    }
+    if native_hdr {
+        let image = decoded.as_rgb16().unwrap();
+        for (x, expected) in [(image.width() / 8, 0.727), (image.width() * 7 / 8, 0.486)] {
+            let sample = f32::from(image.get_pixel(x, image.height() / 2)[0]) / 65535.;
+            println!("Native scRGB to PQ sample {sample:.3}, expected {expected:.3}");
+            ensure!(
+                (sample - expected).abs() < 0.008,
+                "Incorrect PQ luminance at x={x}."
+            );
+        }
+    }
+    let shot = decoded.into_rgb8();
+    let (w, h) = shot.dimensions();
+    assert!(w >= 320 && h >= 192 && (w * 3).abs_diff(h * 5) <= 5);
+    if filtered {
+        assert!(shot.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+        assert!(shot.get_pixel(w / 2, h / 4)[0] > shot.get_pixel(w / 2, h * 3 / 4)[0]);
+    } else if hdr {
+        let r = shot.get_pixel(w / 2, h / 4);
+        let b = shot.get_pixel(w / 2, 3 * h / 4);
+        assert!(r[0] > r[2] && b[2] > b[0]);
+    } else {
+        assert!(shot.get_pixel(w / 2, h / 4)[0] > 130 && shot.get_pixel(w / 2, 3 * h / 4)[2] > 130);
+    }
+    println!("Window PNG {w} x {h}, monochrome {filtered}, HDR {hdr}");
+    for mode in [Mode::Record, Mode::Replay] {
+        if hdr && mode == Mode::Replay {
+            opts.codec = Codec::Av1;
+        }
+        // Pattern supplies synthetic sound, while the selected window supplies pixels.
+        opts.mic.enabled = mode == Mode::Replay;
+        let mut session = Session::launch(opts.clone(), mode, Source::Pattern)?;
+        wait(&mut session, if mode == Mode::Replay { 4 } else { 2 })?;
+        if mode == Mode::Replay {
+            session.save();
+            wait(&mut session, 3)?;
+        }
+        session.stop();
+        let limit = Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Some(result) = session.finished() {
+                result?;
+                break;
+            }
+            ensure!(Instant::now() < limit, "Window capture did not stop.");
+            thread::sleep(Duration::from_millis(30));
+        }
+        let mut output = None;
+        for event in session.events.try_iter() {
+            match event {
+                Event::Saved(file) => output = Some(file),
+                Event::SaveFailed(err) => bail!("{err}"),
+                _ => {}
+            }
+        }
+        let file = output.context("No video was saved.")?;
+        let mut decode = Command::new(&ffmpeg);
+        decode
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                if hdr { "info" } else { "error" },
+                "-xerror",
+                "-i",
+            ])
+            .arg(&file)
+            .args([
+                "-map",
+                "0:v:0",
+                "-vf",
+                "scale=10:6",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+        if opts.mic.enabled {
+            decode.args(["-map", "0:a:0", "-f", "null", "-"]);
+        }
+        let frame = decode.output()?;
+        ensure!(
+            frame.status.success(),
+            "{}",
+            String::from_utf8_lossy(&frame.stderr)
+        );
+        let (frames, remainder) = frame.stdout.as_chunks::<180>();
+        if hdr {
+            let info = String::from_utf8_lossy(&frame.stderr);
+            let stream = info
+                .lines()
+                .find(|l| l.contains("Video:"))
+                .context("No window video in clip")?;
+            ensure!(
+                stream.contains("yuv420p10le(tv, bt2020nc/bt2020/smpte2084"),
+                "Incorrect HDR metadata {stream}"
+            );
+            println!("{stream}");
+        }
+        if native_hdr {
+            // Verify the decoded limited-range 10-bit luma, including
+            // highlights well beyond SDR white on both capture paths.
+            let sample = Command::new(&ffmpeg)
+                .args(["-nostdin", "-loglevel", "error", "-i"])
+                .arg(&file)
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-frames:v",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p10le",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()?;
+            ensure!(sample.status.success(), "Native HDR verification failed.");
+            for (x, expected) in [(w / 8, 701u16), (w * 7 / 8, 490)] {
+                let at = (2 * ((h / 2) * w + x)) as usize;
+                let level = u16::from_le_bytes(
+                    sample
+                        .stdout
+                        .get(at..at + 2)
+                        .context("Short native HDR frame")?
+                        .try_into()?,
+                );
+                println!("Native {mode:?} luma {level}, expected {expected}");
+                ensure!(
+                    level.abs_diff(expected) <= 10,
+                    "Incorrect native HDR luma {level}."
+                );
+            }
+        }
+        assert!(remainder.is_empty());
+        println!("{mode:?} decoded {} window frames", frames.len());
+        assert!(frames.len() >= 20);
+        assert!(
+            frames
+                .iter()
+                .filter(|rgb| if filtered {
+                    rgb[45] > rgb[135].saturating_add(12)
+                        && rgb[135] > 3
+                        && rgb
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .all(|p| p[0].abs_diff(p[1]) <= 4 && p[1].abs_diff(p[2]) <= 4)
+                } else if hdr {
+                    rgb[45] > rgb[47] && rgb[137] > rgb[135]
+                } else {
+                    rgb[45] > 120 && rgb[137] > 120
+                })
+                .count()
+                >= 20
+        );
+    }
+    let mut closing = Session::launch(opts.clone(), Mode::Record, Source::Pattern)?;
+    wait(&mut closing, 2)?;
+    drop(pattern);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(result) = closing.finished() {
+            let reason = result.unwrap_err().to_string();
+            ensure!(
+                reason.contains("Window capture stopped"),
+                "Unexpected shutdown reason. {reason}"
+            );
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Recording continued after the target closed"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    ensure!(
+        closing
+            .events
+            .try_iter()
+            .any(|e| matches!(e,Event::Saved(ref p) if p.is_file())),
+        "The window closed before FFmpeg could finalize the existing recording."
+    );
+    assert!(opts.snapshot().is_err());
+    assert!(Session::launch(opts, Mode::Record, Source::Pattern).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_preferences_and_extended_quality_round_trip() {
+    let mut options: Options =
+        serde_json::from_str(r#"{"nvenc":false,"seconds":120,"fps":60}"#).unwrap();
+    assert_eq!(options.codec, Codec::H264);
+    assert!(!options.duplication && !options.mic.enabled && options.display.is_none());
+    assert_eq!(options.system_gain, 100);
+    assert_eq!(options.max_height, 0);
+    options.folder = std::env::current_dir().unwrap();
+    options.fps = 240;
+    options.seconds = 1200;
+    options.max_height = 2160;
+    options.bitrate = 250;
+    options.codec = Codec::Av1;
+    assert!(options.validate_values().is_err());
+    options.nvenc = true;
+    assert!(options.validate_values().is_ok());
+    assert_eq!(options.buffer_mb(), 37750);
+    options.mic.enabled = true;
+    assert!(options.buffer_mb() > 37750);
+    let saved: Options = serde_json::from_slice(&serde_json::to_vec(&options).unwrap()).unwrap();
+    assert_eq!(saved.codec, Codec::Av1);
+    assert_eq!(saved.seconds, 1200);
+    options.seconds = 1260;
+    assert!(options.validate_values().is_err());
+}
+
+#[test]
+fn invalid_quality_and_insecure_paths_do_not_start_a_capture() {
+    let mut options = Options {
+        folder: std::env::current_dir().unwrap(),
+        ..Default::default()
+    };
+    assert!(options.validate_values().is_ok());
+    options.seconds = u32::MAX;
+    assert!(options.validate_values().is_err());
+    options.seconds = 60;
+    options.fps = 0;
+    assert!(options.validate_values().is_err());
+    for path in [
+        r"..\ffmpeg.exe",
+        r"\\nas\videos\ffmpeg.exe",
+        r"C:\folder\..\ffmpeg.exe",
+        r"D:\fake.cmd",
+    ] {
+        assert!(check_ffmpeg(Path::new(path)).is_err());
+    }
+}
+
+#[test]
+fn segment_window_and_recording_names_are_bounded() {
+    let options = Options::default();
+    assert_eq!(options.buffer_mb(), 95);
+    let dir = std::env::current_dir().unwrap();
+    let clip = output(&dir, "Recording").unwrap();
+    assert_eq!(clip.parent(), Some(dir.as_path()));
+    assert_eq!(clip.extension().unwrap(), "mkv");
+    assert_ne!(clip, output(&dir, "Recording").unwrap());
+}
+
+fn wait(session: &mut Session, seconds: u64) -> Result<()> {
+    let limit = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < limit {
+        if let Some(result) = session.finished() {
+            result?;
+            bail!("Capture ended too soon.");
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Uses an explicitly provided local FFmpeg and synthetic video only"]
+fn synthetic_record_and_replay() -> Result<()> {
+    synthetic(false)
+}
+
+#[test]
+#[ignore = "Uses only a local FFmpeg and generated video and audio"]
+fn synthetic_audio_and_replay() -> Result<()> {
+    synthetic(true)
+}
+
+fn synthetic(audio: bool) -> Result<()> {
+    let ffmpeg = PathBuf::from(
+        std::env::var_os("VECTORPANEL_TEST_FFMPEG").context("Supply a full path to ffmpeg.exe")?,
+    );
+    let base = std::env::current_dir()?.join("target");
+    let dir = tempfile::Builder::new()
+        .prefix("synthetic capture ")
+        .tempdir_in(base)?;
+    let mut options = Options {
+        ffmpeg: Some(ffmpeg.clone()),
+        folder: dir.path().to_owned(),
+        seconds: 15,
+        nvenc: std::env::var_os("VECTORPANEL_TEST_NVENC").is_some(),
+        duplication: std::env::var_os("VECTORPANEL_TEST_GRAPH").is_some(),
+        bitrate: 5,
+        system_audio: audio,
+        ..Default::default()
+    };
+    options.mic.enabled = std::env::var_os("VECTORPANEL_TEST_MIC").is_some();
+    options.separate_mic = std::env::var_os("VECTORPANEL_TEST_SPLIT").is_some();
+    if let Ok(fps) = std::env::var("VECTORPANEL_TEST_FPS") {
+        options.fps = fps.parse()?;
+    }
+    options.codec = match std::env::var("VECTORPANEL_TEST_CODEC").as_deref() {
+        Ok("av1") => Codec::Av1,
+        Ok("hevc") => Codec::Hevc,
+        Ok("h264") | Err(_) => Codec::H264,
+        Ok(name) => bail!("Unknown test codec {name}"),
+    };
+    println!(
+        "Synthetic {:?} at {} FPS, playback {audio}, mic {}",
+        options.codec, options.fps, options.mic.enabled
+    );
+    for mode in [Mode::Record, Mode::Replay] {
+        let mut session = Session::launch(options.clone(), mode, Source::Pattern)?;
+        if mode == Mode::Replay {
+            wait(&mut session, u64::from(options.seconds + replay::SPARE + 2))?;
+            session.save();
+            wait(&mut session, 3)?;
+        } else {
+            wait(&mut session, 2)?;
+        }
+        session.stop();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(result) = session.finished() {
+                result?;
+                break;
+            }
+            ensure!(Instant::now() < deadline, "Timed out waiting for stop.");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mut saved = None;
+        for event in session.events.try_iter() {
+            match event {
+                Event::SaveFailed(e) => bail!("{e}"),
+                Event::Saved(file) => saved = Some(file),
+                _ => (),
+            }
+        }
+        let file = saved.context("No clip saved")?;
+        let decode = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(&file)
+            .args(["-progress", "pipe:1", "-f", "null", "-"])
+            .output()?;
+        ensure!(
+            decode.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+        let progress = String::from_utf8_lossy(&decode.stdout);
+        let frames = progress
+            .lines()
+            .filter_map(|l| l.strip_prefix("frame=")?.trim().parse::<u32>().ok())
+            .next_back()
+            .context("No video frames")?;
+        println!("{mode:?} decoded {frames} synthetic frames");
+        if options.separate_tracks() {
+            let decoded = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-i"])
+                .arg(&file)
+                .args([
+                    "-map", "0:a:1", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+                ])
+                .output()?;
+            ensure!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            ensure!(
+                decoded.stdout.iter().any(|b| *b != 0),
+                "No microphone signal on track two."
+            );
+            let mic_frames = decoded.stdout.len() / 4;
+            ensure!(
+                (mic_frames as f64 / 48000. - f64::from(frames) / f64::from(options.fps)).abs()
+                    < 0.15
+            );
+            println!("{mode:?} decoded second microphone track of {mic_frames} stereo frames");
+        }
+        if audio || options.mic.enabled {
+            let decoded = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-i"])
+                .arg(&file)
+                .args([
+                    "-map", "0:a:0", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+                ])
+                .output()?;
+            ensure!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let audio_frames = decoded.stdout.len() / 4;
+            ensure!(
+                decoded.stdout.iter().any(|b| *b != 0),
+                "No generated tone was decoded."
+            );
+            let drift =
+                (audio_frames as f64 / 48000. - f64::from(frames) / f64::from(options.fps)).abs();
+            println!(
+                "{mode:?} decoded {audio_frames} stereo frames, {drift:.3}s duration difference"
+            );
+            ensure!(drift < 0.15, "Video/audio duration mismatch.");
+        }
+        match mode {
+            Mode::Record => ensure!(frames >= options.fps, "Too few frames"),
+            Mode::Replay => ensure!(
+                frames.abs_diff(options.seconds * options.fps) <= 1,
+                "Expected 15 seconds of replay"
+            ),
+        }
+        ensure!(
+            fs::read_dir(dir.path())?.all(|e| e.is_ok_and(|f| f.path().is_file())),
+            "A buffer remains after stop"
+        );
+    }
+    Ok(())
+}

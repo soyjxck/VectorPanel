@@ -103,6 +103,12 @@ fn match_text(filter: &str, text: &str) -> bool {
 }
 
 impl Programs {
+    pub(super) fn overlay_programs(&mut self, ctx: &Context) -> &[Program] {
+        self.start();
+        self.poll(ctx);
+        &self.local
+    }
+
     pub(super) fn set_sources(&mut self, sources: &Sources) {
         if self.sources != *sources {
             self.sources = *sources;
@@ -691,11 +697,11 @@ pub(super) fn search(ui: &mut Ui, query: &mut String, hint: &str, width: f32) {
     }
 }
 
-fn row_height(narrow: bool) -> f32 {
+pub(super) fn row_height(narrow: bool) -> f32 {
     if narrow { 54. } else { 60. }
 }
 
-fn program_row(
+pub(super) fn program_row(
     ui: &mut Ui,
     name: &str,
     detail: &str,

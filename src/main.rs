@@ -3,32 +3,44 @@
 mod app_install;
 mod app_release;
 mod art;
+mod automation;
 mod backups;
+mod capture;
 mod catalog;
 mod color;
 mod desktop;
 mod display;
 mod drivers;
+mod filters;
 mod game_modes;
+mod game_overlay;
 mod game_settings;
 mod hardware;
 mod installer;
+mod layout;
 mod library;
+mod overlay_key;
+mod performance;
 mod preferences;
 mod profiles;
 mod running;
 mod scaling;
+mod screenshot;
 mod startup;
 mod supersampling;
 mod tray;
 mod ui;
 mod updater;
+mod video;
 
 use eframe::egui;
 
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
 
 fn main() -> eframe::Result {
+    if let Some(code) = automation::command() {
+        std::process::exit(code);
+    }
     // A UAC helper must not start game observation, update checks or the UI.
     if let Some(exit_code) = scaling::handle_command() {
         std::process::exit(exit_code);

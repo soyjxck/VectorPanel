@@ -9,7 +9,7 @@ pub(super) struct Background {
     tray: Option<Tray>,
     pub error: Option<String>,
     start_hidden: bool,
-    hidden: bool,
+    pub(super) hidden: bool,
     minimized: bool,
     pub exit_requested: bool,
     last_driver: Option<String>,
@@ -44,7 +44,7 @@ impl Background {
         }
     }
 
-    fn restore(&mut self, ctx: &Context) {
+    pub(super) fn restore(&mut self, ctx: &Context) {
         self.start_hidden = false;
         self.hidden = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -90,14 +90,42 @@ fn disposition(close: bool, exit: bool, hide: bool, confirm: bool) -> Decision {
 impl App {
     pub(super) fn schedule_background_checks(&self) {
         if let Some(tray) = &self.background.tray {
-            let busy = self.driver.task().is_some() || self.updates.busy() || self.quitting;
+            crate::tray::metrics::publish(|| self.performance.assistant_stats());
+            crate::tray::publish_capture(
+                self.capture.mode(),
+                self.capture.ready_to_save(),
+                self.performance.overlay_active(),
+                self.capture.mic_enabled(),
+                self.modal_open(),
+            );
+            tray.set_activity(
+                self.capture_label()
+                    .or_else(|| self.filters.active().then_some("Game filter preview")),
+            );
+            let busy = self.driver.task().is_some()
+                || self.updates.busy()
+                || self.quitting
+                || self.capture_active()
+                || self.filters.active()
+                || self.gallery.exporting()
+                || self.performance.tuning_busy()
+                || self.driver.app.game_overlay
+                || self.capture.following()
+                || self.performance.follows_games()
+                || self.performance.overlay_active();
             let automatic = self.driver.automatic || self.driver.automatic_app;
-            tray.schedule(self.background.hidden, busy, automatic);
+            // egui's immediate viewport shares its event processing with the
+            // root. Keep it responsive when the root is in the tray.
+            tray.schedule(self.background.hidden, busy, automatic, self.overlay.busy());
         }
     }
 
-    fn modal_open(&self) -> bool {
-        self.dsr.previewing()
+    pub(super) fn modal_open(&self) -> bool {
+        self.capture_review.is_some()
+            || self.dsr.previewing()
+            || self.layout_pending()
+            || self.performance.confirming()
+            || self.video.confirming()
             || self.dsr.scaling_pending()
             || self.displays.preview.is_some()
             || self.displays.color.previewing()
@@ -119,6 +147,19 @@ impl App {
             Action::Settings => self.go(Page::Preferences),
             Action::Updates => self.go(Page::Updates),
             Action::Drivers => self.go(Page::Drivers),
+            Action::Capture => self.go(Page::Capture),
+            Action::ReviewRecord
+            | Action::ReviewReplay
+            | Action::ReviewSave
+            | Action::ReviewStop => {
+                self.go(Page::Capture);
+                self.capture_review = Some(action);
+            }
+            Action::Filters => {
+                self.capture_tab = super::capture::Tab::Filters;
+                self.go(Page::Capture);
+            }
+            Action::Overlay => self.overlay.toggle(),
             Action::Exit => self.background.exit_requested = true,
             Action::Open | Action::Unavailable => {}
         }
@@ -130,7 +171,8 @@ impl App {
                 self.background.tray = None;
                 self.background.error = Some("Windows could not restore the tray icon. Closing the window now exits VectorPanel.".into());
             }
-            if action != Action::Exit || self.modal_open() {
+            if !matches!(action, Action::Exit | Action::Overlay) || self.modal_open() {
+                self.overlay.close();
                 self.background.restore(ctx);
             }
             self.navigate_from_tray(action);
@@ -206,6 +248,7 @@ impl App {
             (view.close_requested(), view.minimized.unwrap_or(false))
         });
         let modal = self.modal_open();
+        let capture_active = self.capture_active();
         let bg = &mut self.background;
         let just_minimized = minimized && !bg.minimized;
         bg.minimized = minimized;
@@ -225,7 +268,11 @@ impl App {
             close,
             exit,
             hide,
-            !self.editor.changes.is_empty() || downloading,
+            !self.editor.changes.is_empty()
+                || downloading
+                || capture_active
+                || self.gallery.exporting()
+                || self.overlay.saving(),
         ) {
             Decision::Hide => {
                 if close {

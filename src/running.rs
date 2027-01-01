@@ -15,7 +15,10 @@ use windows_sys::Win32::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
-        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW,
+        },
     },
 };
 
@@ -45,7 +48,7 @@ impl Observer {
 }
 
 // Lexical normalisation only. Don't follow links or touch a network path.
-fn key(path: &str) -> Option<String> {
+pub(crate) fn key(path: &str) -> Option<String> {
     let lower = path.replace('/', "\\").to_lowercase();
     let unc;
     let stripped = if let Some(rest) = lower.strip_prefix(r"\\?\unc\") {
@@ -119,14 +122,27 @@ impl Rules {
 }
 
 fn image_path(pid: u32, buffer: &mut [u16]) -> Option<String> {
-    // SAFETY: request only limited query access, own the returned handle, and
-    // supply the writable buffer length in UTF-16 code units.
+    let process = open_process(pid, 0)?;
+    query_image(&process, buffer)
+}
+
+pub(crate) fn track_image(pid: u32) -> Option<(OwnedHandle, String)> {
+    let handle = open_process(pid, PROCESS_SYNCHRONIZE)?;
+    let path = query_image(&handle, &mut vec![0; 32768])?;
+    Some((handle, key(&path)?))
+}
+
+fn open_process(pid: u32, extra_access: u32) -> Option<OwnedHandle> {
+    // SAFETY: non-inheritable handle, owned on success.
     unsafe {
-        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if raw.is_null() {
-            return None;
-        }
-        let process = OwnedHandle::from_raw_handle(raw);
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | extra_access, 0, pid);
+        (!raw.is_null()).then(|| OwnedHandle::from_raw_handle(raw))
+    }
+}
+
+fn query_image(process: &OwnedHandle, buffer: &mut [u16]) -> Option<String> {
+    // SAFETY: the caller owns the handle. Length is in writable UTF-16 units.
+    unsafe {
         let mut len = buffer.len() as u32;
         if QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut len)
             == 0

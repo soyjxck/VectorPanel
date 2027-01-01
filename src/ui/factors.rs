@@ -1,5 +1,8 @@
 //! Read access and each protected write are separate, explicit requests.
 //! The editor holds only a snapshot. It never retains an elevated handle.
+mod reload;
+mod restart;
+
 use super::theme::*;
 use crate::{
     display::Lease,
@@ -9,6 +12,16 @@ use crate::{
 use anyhow::{Context as _, Result};
 use eframe::egui::*;
 use std::{thread, time::Duration};
+
+const RESTART_BLOCKED: &str = "vectorpanel.gpu-restart-blocked";
+
+pub(super) fn set_restart_blocked(ctx: &Context, blocked: bool) {
+    ctx.data_mut(|data| data.insert_temp(Id::new(RESTART_BLOCKED), blocked));
+}
+
+fn restart_blocked(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(Id::new(RESTART_BLOCKED))) != Some(false)
+}
 
 #[derive(Default)]
 enum Access {
@@ -23,6 +36,15 @@ enum Access {
 enum Operation {
     Read,
     Apply,
+    Check,
+    Restart,
+}
+
+#[derive(Debug)]
+enum Reply {
+    Snapshot(State),
+    Saved(State, reload::Report, Option<Box<restart::Offer>>),
+    Checked(reload::Report),
 }
 
 #[derive(Default)]
@@ -31,17 +53,24 @@ enum Activity {
     Idle,
     Review {
         consent: bool,
+        refresh: bool,
+    },
+    ReviewRestart {
+        consent: bool,
     },
     Pending {
         operation: Operation,
-        task: thread::JoinHandle<Result<State>>,
+        task: thread::JoinHandle<Result<Reply>>,
     },
 }
 
 impl Activity {
     fn begin_review(&mut self) {
         if matches!(self, Self::Idle) {
-            *self = Self::Review { consent: false };
+            *self = Self::Review {
+                consent: false,
+                refresh: false,
+            };
         }
     }
 }
@@ -49,6 +78,9 @@ impl Activity {
 #[derive(Default)]
 pub struct Panel {
     access: Access,
+    target: Option<reload::Target>,
+    report: Option<reload::Report>,
+    restart: Option<Box<restart::Offer>>,
     current: Option<State>,
     draft: Option<State>,
     backups: Vec<Backup>,
@@ -82,6 +114,7 @@ fn summary(s: &State) -> String {
 }
 impl Panel {
     fn load(&mut self, out: &Output) {
+        self.target = Some(reload::Target::new(out));
         let result = out
             .edid
             .as_deref()
@@ -101,6 +134,7 @@ impl Panel {
     }
 
     fn set_snapshot(&mut self, state: State) {
+        self.restart = None;
         self.backups = scaling::backups(&state).unwrap_or_else(|e| {
             self.notice = Some((
                 format!("Could not list local backups. {e:#}"),
@@ -167,7 +201,7 @@ impl Panel {
         &mut self,
         ctx: &Context,
         operation: Operation,
-        run: impl FnOnce() -> Result<State> + Send + 'static,
+        run: impl FnOnce() -> Result<Reply> + Send + 'static,
     ) {
         if self.reviewing() || cfg!(feature = "ui-smoke-test") {
             return;
@@ -204,7 +238,9 @@ impl Panel {
                 ui.horizontal(|ui| {
                     if primary(ui, "Read as administrator").clicked() {
                         let id = id.clone();
-                        self.start(ui.ctx(), Operation::Read, move || scaling::read_once(&id));
+                        self.start(ui.ctx(), Operation::Read, move || {
+                            scaling::read_once(&id).map(Reply::Snapshot)
+                        });
                     }
                     if flat(ui, "Retry standard access").clicked() {
                         *self = Self::default();
@@ -248,6 +284,36 @@ impl Panel {
             self.show_access(ui, out);
             return;
         };
+        if let Some(report) = &self.report {
+            status(
+                ui,
+                &report.message,
+                if report.warning {
+                    Tone::Warning
+                } else {
+                    Tone::Info
+                },
+            );
+        }
+        if self.restart.is_some() && current == draft {
+            ui.horizontal_wrapped(|ui| {
+                let blocked = restart_blocked(ui.ctx());
+                if ui
+                    .add_enabled_ui(!blocked, |ui| regular(ui, "Review GPU restart…"))
+                    .inner
+                    .clicked()
+                    && matches!(self.activity, Activity::Idle)
+                {
+                    self.activity = Activity::ReviewRestart { consent: false };
+                }
+                ui.label(note(if blocked {
+                    "Finish active tasks and save or discard edits first."
+                } else {
+                    "Optional. This interrupts all applications using the GPU."
+                }));
+            });
+        }
+        let mut check = false;
         let mut next = draft.clone();
         let mut capture = false;
         let mut clear = false;
@@ -264,7 +330,12 @@ impl Panel {
                         .clicked();
                 });
             });
-            ui.label(heading(format!("Snapshot   ·   {}", summary(current)), 14.).color(palette(ui).dim));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(heading(format!("Snapshot   ·   {}", summary(current)), 14.).color(palette(ui).dim));
+                check = flat(ui, "Check Windows modes")
+                    .on_hover_text("Compare this snapshot with a fresh list of Windows resolutions. No settings change.")
+                    .clicked();
+            });
             ui.label(note(
                 "These settings affect the whole display. VectorPanel backs up your \
                     current configuration before each write.",
@@ -363,6 +434,8 @@ impl Panel {
             self.draft = None;
             self.backups.clear();
             self.notice = None;
+            self.report = None;
+            self.restart = None;
             self.activity = Activity::Idle;
             return;
         }
@@ -376,33 +449,46 @@ impl Panel {
                 Err(e) => self.notice = Some((format!("{e:#}"), Tone::Error)),
             }
         }
+        if check && let Some(target) = self.target.clone() {
+            let state = current.clone();
+            self.start(ui.ctx(), Operation::Check, move || {
+                Ok(Reply::Checked(target.check(&state)))
+            });
+        }
     }
-    pub fn confirm(&mut self, ctx: &Context) {
+    /// Return the re-enumerated monitor for the parent resolution picker.
+    pub fn confirm(&mut self, ctx: &Context) -> Option<Output> {
         match std::mem::take(&mut self.activity) {
             Activity::Idle => {}
-            Activity::Review { consent } => self.review(ctx, consent),
-            Activity::Pending { operation, task } if task.is_finished() => {
+            Activity::Review { consent, refresh } => self.review(ctx, consent, refresh),
+            Activity::ReviewRestart { consent } => self.review_restart(ctx, consent),
+            Activity::Pending { task, .. } if task.is_finished() => {
                 let result = task.join().unwrap_or_else(|_| {
                     Err(anyhow::anyhow!(
                         "The request ended unexpectedly. Refresh to check the settings."
                     ))
                 });
+                ctx.request_repaint();
                 match result {
-                    Ok(state) => {
-                        let message = match operation {
-                            Operation::Read => {
-                                "Snapshot loaded. Each change needs separate approval."
-                            }
-                            Operation::Apply => {
-                                "Settings saved and verified. Refresh modes. If unchanged, power the display off and on, then refresh again."
-                            }
-                        };
-                        self.notice = Some((message.into(), Tone::Success));
+                    Ok(Reply::Snapshot(state)) => {
+                        self.notice = Some((
+                            "Snapshot loaded. Each change needs separate approval.".into(),
+                            Tone::Success,
+                        ));
                         self.set_snapshot(state);
                     }
+                    Ok(Reply::Saved(state, report, offer)) => {
+                        self.notice = Some((
+                            "Scaling settings saved and read back.".into(),
+                            Tone::Success,
+                        ));
+                        self.set_snapshot(state);
+                        self.restart = offer;
+                        return self.record_check(report);
+                    }
+                    Ok(Reply::Checked(report)) => return self.record_check(report),
                     Err(e) => self.notice = Some((format!("{e:#}"), Tone::Error)),
                 }
-                ctx.request_repaint();
             }
             pending @ Activity::Pending { operation, .. } => {
                 self.activity = pending;
@@ -415,6 +501,8 @@ impl Panel {
                             match operation {
                                 Operation::Read => "Reading driver settings…",
                                 Operation::Apply => "Applying driver settings…",
+                                Operation::Check => "Checking Windows modes…",
+                                Operation::Restart => "Checking the GPU restart request…",
                             },
                             20.,
                         ));
@@ -423,18 +511,30 @@ impl Panel {
                         Operation::Read => "Approve or cancel the administrator prompt in Windows.",
                         Operation::Apply => {
                             "Check for the Windows permission prompt and the final \
-                             confirmation from VectorPanel. You can cancel either prompt."
+                             confirmation from VectorPanel. You can cancel either prompt. \
+                             After saving, VectorPanel checks the Windows mode list."
                         }
+                        Operation::Check => "Reading the available resolutions for this display.",
+                        Operation::Restart => "Check Windows for permission prompts. After the GPU restart, VectorPanel checks the monitor’s available modes.",
                     }));
                 });
             }
         }
+        None
     }
 
-    fn review(&mut self, ctx: &Context, mut consent: bool) {
+    fn record_check(&mut self, mut report: reload::Report) -> Option<Output> {
+        self.restart = self.restart.take().filter(|offer| offer.pending(&report));
+        let output = report.output.take();
+        self.report = Some(report);
+        output.map(|out| *out)
+    }
+
+    fn review(&mut self, ctx: &Context, mut consent: bool, mut refresh: bool) {
         let (Some(before), Some(after)) = (&self.current, &self.draft) else {
             return;
         };
+        let change_modes = reload::sizes_changed(&before.factors(), &after.factors());
         let mut apply = false;
         let mut cancel = false;
         let dismissed = modal(ctx, "review-scaling", |ui| {
@@ -466,7 +566,20 @@ impl Panel {
                     state.bg_stroke = Stroke::new(1_f32, border);
                 }
                 ui.checkbox(&mut consent, "Allow one SYSTEM operation for this change");
+                if change_modes {
+                    ui.checkbox(&mut refresh, "Try a live refresh if Windows modes differ");
+                }
             });
+            if change_modes {
+                ui.label(note(
+                    "This optional step reapplies the current Windows display configuration \
+                     once. All displays may briefly go black. NVIDIA may keep the old modes.",
+                ));
+            } else {
+                ui.label(note(
+                    "Windows resolutions cannot confirm live smoothness or the DSR type.",
+                ));
+            }
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 right(ui, |ui| {
@@ -481,22 +594,100 @@ impl Panel {
         if dismissed || cancel {
             return;
         }
-        if apply && consent {
+        if apply
+            && consent
+            && let Some(target) = self.target.clone()
+        {
             let before = before.clone();
             let after = after.clone();
+            self.restart = None;
             self.start(ctx, Operation::Apply, move || {
                 let _lease = Lease::acquire()?;
+                let route = if change_modes && refresh {
+                    restart::Offer::capture(&target, &before, &after)
+                } else {
+                    None
+                };
                 scaling::apply(&before, &after)?;
-                Ok(after)
+                // A failure to publish modes cannot undo a verified write.
+                let report = target.after_save(&after, change_modes && refresh);
+                let offer =
+                    route.filter(|offer| report.refresh_attempted && offer.pending(&report));
+                Ok(Reply::Saved(after, report, offer))
             });
         } else {
-            self.activity = Activity::Review { consent };
+            self.activity = Activity::Review { consent, refresh };
+        }
+    }
+
+    fn review_restart(&mut self, ctx: &Context, mut consent: bool) {
+        let (Some(offer), Some(current), Some(target)) =
+            (&self.restart, &self.current, &self.target)
+        else {
+            return;
+        };
+        if Some(current) != self.draft.as_ref() {
+            return;
+        }
+        let blocked = restart_blocked(ctx);
+        let mut approve = false;
+        let mut cancel = false;
+        let dismissed = modal(ctx, "review-gpu-restart", |ui| {
+            ui.label(heading("Restart this graphics adapter?", 21.));
+            ui.label(heading(&offer.adapter, 15.));
+            ui.label(note(format!(
+                "{}   ·   {}",
+                offer.display,
+                summary(current)
+            )));
+            ui.label(note(offer.instance()).size(11.));
+            status(
+                ui,
+                "Save your work and close games and GPU applications. All displays on this GPU may go black. Applications, including VectorPanel, may close or lose unsaved work.",
+                Tone::Warning,
+            );
+            ui.label(note("VectorPanel checks the saved settings again, then asks Windows PnPUtil to restart this device once. Protected reads may need a separate administrator prompt. Windows may still require a manual reboot."));
+            ui.label(note("If VectorPanel closes, reopen it and check Windows modes. A GPU restart may not load the new factors."));
+            if blocked {
+                status(
+                    ui,
+                    "Finish active tasks before restarting the GPU.",
+                    Tone::Warning,
+                );
+            }
+            ui.checkbox(&mut consent, "I saved my work and approve one GPU restart");
+            ui.horizontal(|ui| {
+                right(ui, |ui| {
+                    approve = ui
+                        .add_enabled_ui(consent && !blocked, |ui| primary(ui, "Restart GPU"))
+                        .inner
+                        .clicked();
+                    cancel = regular(ui, "Cancel").clicked();
+                });
+            });
+        });
+        if dismissed || cancel {
+            return;
+        }
+        if approve
+            && consent
+            && !blocked
+            && let Some(offer) = self.restart.take()
+        {
+            let target = target.clone();
+            let state = current.clone();
+            let guard = ctx.clone();
+            self.start(ctx, Operation::Restart, move || {
+                offer.run(&guard, target, state).map(Reply::Checked)
+            });
+        } else {
+            self.activity = Activity::ReviewRestart { consent };
         }
     }
 }
 
 // The factor is an area ratio. The dimensions below are estimates until
-// the restarted driver actually advertises a corresponding Windows mode.
+// the driver actually advertises a corresponding Windows mode.
 fn dl_controls(ui: &mut Ui, out: &Output, dl: &mut DlFactors) -> bool {
     ui.add_space(6.);
     rule(ui);
@@ -508,17 +699,11 @@ fn dl_controls(ui: &mut Ui, out: &Output, dl: &mut DlFactors) -> bool {
         });
     });
     let mut changed = false;
-    let factors = [
-        ("1.78×", &mut dl.x178, 4u64, 3u64),
-        ("2.25×", &mut dl.x225, 3, 2),
-    ];
+    let factors = [("1.78×", &mut dl.x178, 1.78), ("2.25×", &mut dl.x225, 2.25)];
     ui.columns(2, |columns| {
-        for (column, (text, selection, n, d)) in columns.iter_mut().zip(factors) {
-            let scaled = |side: u32| (u64::from(side) * n + d / 2) / d;
-            let (width, height) = (scaled(out.native.0), scaled(out.native.1));
-            let listed = out.modes.iter().find(|m| {
-                u64::from(m.width).abs_diff(width) <= 2 && u64::from(m.height).abs_diff(height) <= 2
-            });
+        for (column, (text, selection, factor)) in columns.iter_mut().zip(factors) {
+            let (width, height) = reload::dimensions(out.native, factor);
+            let listed = reload::listed(&out.modes, (width, height));
             Frame::new()
                 .fill(palette(column).tile)
                 .corner_radius(18)
@@ -601,6 +786,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn approvals_are_separate_and_off_by_default() {
+        let mut activity = Activity::Idle;
+        activity.begin_review();
+        assert!(matches!(
+            activity,
+            Activity::Review {
+                consent: false,
+                refresh: false
+            }
+        ));
+    }
+
     #[cfg(feature = "ui-smoke-test")]
     #[test]
     fn each_review_begins_without_consent() {
@@ -609,14 +807,23 @@ mod tests {
         assert!(panel.next_smoke_panel());
         assert!(matches!(
             panel.activity,
-            Activity::Review { consent: false }
+            Activity::Review {
+                consent: false,
+                refresh: false
+            }
         ));
-        panel.activity = Activity::Review { consent: true };
+        panel.activity = Activity::Review {
+            consent: true,
+            refresh: true,
+        };
         assert!(!panel.next_smoke_panel());
         assert!(panel.next_smoke_panel());
         assert!(matches!(
             panel.activity,
-            Activity::Review { consent: false }
+            Activity::Review {
+                consent: false,
+                refresh: false
+            }
         ));
     }
 }

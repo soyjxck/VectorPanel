@@ -545,7 +545,15 @@ impl Panel {
 
     pub fn confirm(&mut self, ctx: &Context) {
         let Some(t) = &self.trial else {
-            self.driver.confirm(ctx);
+            if let Some(out) = self.driver.confirm(ctx)
+                && self
+                    .outputs
+                    .get(self.selected)
+                    .is_some_and(|old| old.key == out.key && old.edid == out.edid)
+            {
+                self.outputs[self.selected] = out;
+                self.reset_choice(false);
+            }
             return;
         };
         let seconds = t

@@ -47,6 +47,14 @@ impl App {
                 "Review".to_owned()
             } else if self.page == Page::Preferences {
                 self.preferences.smoke_name()
+            } else if self.page == Page::Capture {
+                self.overlay.smoke_name().unwrap_or_else(|| {
+                    if self.capture_tab == capture::Tab::Video && self.capture.options.window_only {
+                        "CaptureWindow".into()
+                    } else {
+                        format!("Capture{:?}", self.capture_tab)
+                    }
+                })
             } else if self.page == Page::Presets {
                 self.presets.smoke_name().into()
             } else if self.page == Page::Settings
@@ -143,7 +151,23 @@ impl App {
                 }
                 Page::Displays if self.displays.tab == 3 && self.dsr.next_smoke_tab() => {}
                 Page::Displays if self.displays.tab < 4 => self.displays.tab += 1,
-                Page::Displays => {
+                Page::Displays => self.go(Page::Layout),
+                Page::Layout => self.go(Page::Video),
+                Page::Video => self.go(Page::Performance),
+                Page::Performance => {
+                    self.capture.options.window_only = false;
+                    self.go(Page::Capture);
+                }
+                Page::Capture
+                    if self.capture_tab == capture::Tab::Video
+                        && !self.capture.options.window_only =>
+                {
+                    // Exercise the unbound window mode without enumerating windows.
+                    self.capture.options.window_only = true;
+                }
+                Page::Capture if self.capture_tab.next() => {}
+                Page::Capture if self.overlay.next_smoke_view() => {}
+                Page::Capture => {
                     self.programs.preset = crate::catalog::by_name("Cyberpunk 2077");
                     self.go(Page::Presets);
                 }

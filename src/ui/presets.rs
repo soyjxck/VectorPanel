@@ -3,7 +3,7 @@ use super::{programs::search, theme::*};
 use crate::{
     catalog::{self, Game, Setting},
     display,
-    game_settings::{Config, Review},
+    game_settings::{self, Config, Review},
     updater::Updater,
 };
 use eframe::egui::*;
@@ -72,6 +72,7 @@ pub struct Panel {
     game: Option<&'static Game>,
     search: String,
     installed_only: bool,
+    editing_only: bool,
     gpu: String,
     mode: String,
     choice: Choice,
@@ -88,6 +89,82 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(super) fn proposed(args: &serde_json::Value) -> anyhow::Result<Self> {
+        use anyhow::{Context as _, bail, ensure};
+        let game = catalog::games()
+            .iter()
+            .find(|g| args["game"] == g.id)
+            .context("Choose an exact catalogue game ID.")?;
+        ensure!(
+            game_settings::supports(&game.id),
+            "File editing is unavailable for this game."
+        );
+        let choice = match (
+            args.get("gpu"),
+            args.get("resolution"),
+            args.get("community"),
+        ) {
+            (Some(gpu), Some(resolution), None) => {
+                let mode = resolution.as_str().context("Invalid resolution")?;
+                let index = game
+                    .nvidia
+                    .as_ref()
+                    .and_then(|n| {
+                        n.results
+                            .iter()
+                            .position(|r| gpu == &r.gpu && r.modes.contains_key(mode))
+                    })
+                    .context("This GPU and resolution pair is unavailable.")?;
+                Choice::Nvidia(index, mode.into())
+            }
+            (None, None, Some(name)) => Choice::Community(
+                game.profiles
+                    .iter()
+                    .position(|p| name == &p.name)
+                    .context("Unknown community preset.")?,
+            ),
+            _ => bail!("Choose either a GPU and resolution or one community preset."),
+        };
+        let mut panel = Self {
+            game: Some(game),
+            choice,
+            ..Default::default()
+        };
+        panel.reload();
+        let config = panel
+            .config
+            .as_ref()
+            .context("Close the game and verify that its local settings are readable.")?;
+        if let Some(only) = args.get("labels") {
+            let labels = only
+                .as_array()
+                .context("Specify a list of setting names.")?;
+            ensure!(
+                (1..=100).contains(&labels.len()),
+                "Specify between 1 and 100 labels."
+            );
+            for label in labels {
+                ensure!(
+                    panel
+                        .rows
+                        .iter()
+                        .zip(&panel.checked)
+                        .any(|(row, allowed)| *allowed && label == &row.label),
+                    "Each selected label must match an editable difference in game_settings."
+                );
+            }
+            for (row, checked) in panel.rows.iter().zip(&mut panel.checked) {
+                *checked &= labels.iter().any(|label| label == &row.label);
+            }
+        }
+        panel.review = Some(config.review(&panel.rows, &panel.checked)?);
+        Ok(panel)
+    }
+
+    pub(super) fn review_result(&self) -> Option<&(String, Tone)> {
+        self.message.as_ref()
+    }
+
     pub fn open(&mut self, selected: Option<&'static Game>, driver: &Updater) {
         let gpu = driver
             .gpus
@@ -105,6 +182,7 @@ impl Panel {
         if let Some(game) = selected {
             self.search.clear();
             self.installed_only = false;
+            self.editing_only = false;
             self.select(game);
         } else if changed {
             if let Some(game) = self.game {
@@ -259,6 +337,9 @@ impl Panel {
             ui.add_space(3.);
             search(ui, &mut self.search, "Find a game", ui.available_width());
             ui.checkbox(&mut self.installed_only, "Installed only");
+            let supported = catalog::games().iter().filter(|g| game_settings::supports(&g.id)).count();
+            ui.checkbox(&mut self.editing_only, format!("File editing ({supported})"))
+                .on_hover_text("Show games with file editing support. Changes require a matching local settings file and recognized values.");
             let q = self.search.to_lowercase();
             let mut found = false;
             scroll(ui, "catalog-games", |ui| {
@@ -267,6 +348,7 @@ impl Panel {
                 for g in games {
                     let local = installed.contains(g.id.as_str());
                     if (self.installed_only && !local)
+                        || (self.editing_only && !game_settings::supports(&g.id))
                         || (!q.is_empty()
                             && !g.title.to_lowercase().contains(&q)
                             && !g.executables.iter().any(|e| e.to_lowercase().contains(&q))
@@ -310,7 +392,11 @@ impl Panel {
                     });
                     let response = response
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(&g.title);
+                        .on_hover_text(format!("{}\n{}", g.title, if game_settings::supports(&g.id) {
+                            "Supports file editing"
+                        } else {
+                            "Manual setup"
+                        }));
                     if response.clicked() && !active {
                         self.select(g);
                     }
@@ -852,7 +938,7 @@ mod tests {
         };
         let game = catalog::games()
             .iter()
-            .find(|g| g.nvidia.is_none())
+            .find(|g| g.nvidia.is_none() && !game_settings::supports(&g.id))
             .unwrap();
         panel.select(game);
         assert_eq!(panel.choice, Choice::Community(0));

@@ -15,6 +15,7 @@ use windows_sys::w;
 const CATALOG: &str = "https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=3";
 const LOOKUP: &str =
     "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php";
+const HISTORY_LIMIT: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Branch {
@@ -24,12 +25,23 @@ pub enum Branch {
 
 #[derive(Debug, Clone)]
 pub struct Release {
+    pub gpu: String,
     pub version: String,
     pub date: String,
     pub url: String,
     pub details_url: Option<String>,
     pub size: String,
     pub branch: Branch,
+}
+
+impl Release {
+    pub fn matches_file(&self, path: &std::path::Path) -> bool {
+        crate::installer::valid_url(&self.url, &self.version)
+            && crate::installer::filename(&self.url).is_ok_and(|name| {
+                name.contains("-nsd-") == (self.branch == Branch::Studio)
+                    && path.file_name().is_some_and(|n| n == name.as_str())
+            })
+    }
 }
 
 /// Compare the public NVIDIA driver numbers (e.g. 621.47).
@@ -148,8 +160,8 @@ fn metadata(client: &Client, url: &str) -> Result<String> {
     Ok(body)
 }
 
-/// Blocking metadata lookup, intended for a worker thread.
-pub fn check(gpu_name: &str, branch: Branch) -> Result<Release> {
+/// Recent compatible releases, newest first. Run on a worker thread.
+pub fn check(gpu_name: &str, branch: Branch) -> Result<Vec<Release>> {
     let os = windows_id()?;
     let client = Client::builder()
         .user_agent(concat!("VectorPanel/", env!("CARGO_PKG_VERSION")))
@@ -163,17 +175,46 @@ pub fn check(gpu_name: &str, branch: Branch) -> Result<Release> {
     let studio = u8::from(branch == Branch::Studio);
     let url = format!(
         "{LOOKUP}?func=DriverManualLookup&psid={series}&pfid={product}&osID={os}\
-         &languageCode=1033&upCRD={studio}&dch=1&qnf=0&numberOfResults=1"
+         &languageCode=1033&upCRD={studio}&dch=1&qnf=0&numberOfResults={HISTORY_LIMIT}"
     );
     let raw = metadata(&client, &url).context("Could not reach NVIDIA's driver service")?;
     let data: Value = serde_json::from_str(&raw).context("Invalid NVIDIA driver response")?;
-    parse_release(&data, gpu_name, branch, os)
+    parse_releases(&data, gpu_name, branch, os)
 }
 
-fn parse_release(data: &Value, gpu: &str, branch: Branch, os: u32) -> Result<Release> {
-    let info = &data["IDS"][0]["downloadInfo"];
+fn parse_releases(data: &Value, gpu: &str, branch: Branch, os: u32) -> Result<Vec<Release>> {
+    // Top-level Success is the result count. Each entry has its own success flag.
+    let entries = data["IDS"].as_array().context("Missing NVIDIA releases")?;
     ensure!(
-        data["Success"] == "1" && info["Success"] == "1",
+        !entries.is_empty()
+            && entries.len() <= HISTORY_LIMIT
+            && data["Success"].as_str().and_then(|s| s.parse().ok()) == Some(entries.len()),
+        "NVIDIA returned no matching release for {gpu}"
+    );
+    let mut releases = Vec::new();
+    let mut first_error = None;
+    for entry in entries {
+        match parse_release(&entry["downloadInfo"], gpu, branch, os) {
+            Ok(release) => releases.push(release),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if releases.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
+    }
+    // Only versions validated against the installer filename reach this point.
+    releases.sort_by(|a, b| compare(&b.version, &a.version).unwrap());
+    releases.dedup_by(|a, b| compare(&a.version, &b.version) == Some(Ordering::Equal));
+    Ok(releases)
+}
+
+fn parse_release(info: &Value, gpu: &str, branch: Branch, os: u32) -> Result<Release> {
+    ensure!(
+        info["Success"] == "1",
         "NVIDIA returned no matching release for {gpu}"
     );
     // NVIDIA currently reports IsWHQL=0 even on signed, stable Studio packages.
@@ -249,6 +290,7 @@ fn parse_release(data: &Value, gpu: &str, branch: Branch, os: u32) -> Result<Rel
         .map(|date| date.format("%-d %b %Y").to_string())
         .unwrap_or_else(|| "Unknown".into());
     Ok(Release {
+        gpu: gpu.to_owned(),
         version: version.into(),
         date,
         url: url.into(),
@@ -314,17 +356,20 @@ mod tests {
     #[test]
     fn only_matching_official_package_is_accepted() {
         let data = example();
-        let result = parse_release(&data, GPU, Branch::GameReady, 135).unwrap();
+        let releases = parse_releases(&data, GPU, Branch::GameReady, 135).unwrap();
+        assert_eq!(releases.len(), 1);
+        let result = &releases[0];
         assert_eq!(result.date, "1 Dec 2026");
         assert_eq!(
             result.details_url.as_deref(),
             Some("https://www.nvidia.com/en-us/drivers/details/288950/")
         );
-        assert!(parse_release(&data, GPU, Branch::Studio, 135).is_err());
-        assert!(parse_release(&data, GPU, Branch::GameReady, 57).is_err());
-        assert!(parse_release(&data, "GeForce RTX 4090 D", Branch::GameReady, 135).is_err());
-        assert!(parse_release(&Value::Null, GPU, Branch::GameReady, 135).is_err());
+        assert!(parse_releases(&data, GPU, Branch::Studio, 135).is_err());
+        assert!(parse_releases(&data, GPU, Branch::GameReady, 57).is_err());
+        assert!(parse_releases(&data, "GeForce RTX 4090 D", Branch::GameReady, 135).is_err());
+        assert!(parse_releases(&Value::Null, GPU, Branch::GameReady, 135).is_err());
         for (key, value) in [
+            ("Success", "0"),
             ("IsBeta", "1"),
             ("IsFeaturePreview", "1"),
             ("IsActive", "0"),
@@ -334,10 +379,64 @@ mod tests {
             let mut invalid = example();
             invalid["IDS"][0]["downloadInfo"][key] = json!(value);
             assert!(
-                parse_release(&invalid, GPU, Branch::GameReady, 135).is_err(),
+                parse_releases(&invalid, GPU, Branch::GameReady, 135).is_err(),
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn history_validates_every_row_before_sorting_and_deduplicating() {
+        let entry = |version: &str| {
+            let mut row = example()["IDS"][0].clone();
+            let info = &mut row["downloadInfo"];
+            info["Version"] = json!(version);
+            info["DownloadURL"] = json!(
+                info["DownloadURL"]
+                    .as_str()
+                    .unwrap()
+                    .replace("621.47", version)
+            );
+            row
+        };
+        let mut rows = vec![
+            entry("621.09"),
+            entry("621.10"),
+            entry("621.09"),
+            entry("1000.01"),
+        ];
+        for (key, value) in [
+            ("series", json!([])),
+            ("IsCRD", json!("1")),
+            ("OSList", json!([])),
+            ("Version", json!("629.00")),
+            ("IsActive", json!("0")),
+            ("Success", json!("0")),
+        ] {
+            let mut invalid = entry("622.99");
+            invalid["downloadInfo"][key] = value;
+            rows.insert(0, invalid);
+        }
+        let mut data = json!({"Success": rows.len().to_string(), "IDS": rows});
+        let releases = parse_releases(&data, GPU, Branch::GameReady, 135).unwrap();
+        assert_eq!(
+            releases
+                .iter()
+                .map(|r| r.version.as_str())
+                .collect::<Vec<_>>(),
+            ["1000.01", "621.10", "621.09"]
+        );
+        data["Success"] = json!("0");
+        assert!(parse_releases(&data, GPU, Branch::GameReady, 135).is_err());
+        assert!(
+            parse_releases(
+                &json!({"Success":"0","IDS":[]}),
+                GPU,
+                Branch::GameReady,
+                135
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -345,7 +444,7 @@ mod tests {
         let mut data = example();
         let name = "NVIDIA GeForce RTX 4090 Laptop GPU";
         data["IDS"][0]["downloadInfo"]["series"][0]["products"][0]["productName"] = json!(name);
-        assert!(parse_release(&data, name, Branch::GameReady, 135).is_err());
+        assert!(parse_releases(&data, name, Branch::GameReady, 135).is_err());
         let info = &mut data["IDS"][0]["downloadInfo"];
         info["Name"] = json!("NVIDIA%20Studio%20Driver");
         info["IsCRD"] = json!("1");
@@ -354,9 +453,9 @@ mod tests {
             .unwrap()
             .replace("desktop", "notebook");
         info["DownloadURL"] = json!(url);
-        assert!(parse_release(&data, name, Branch::Studio, 135).is_err());
+        assert!(parse_releases(&data, name, Branch::Studio, 135).is_err());
         data["IDS"][0]["downloadInfo"]["DownloadURL"] = json!(url.replace("-dch-", "-nsd-dch-"));
-        assert!(parse_release(&data, name, Branch::Studio, 135).is_ok());
+        assert!(parse_releases(&data, name, Branch::Studio, 135).is_ok());
     }
 
     #[test]
@@ -367,11 +466,21 @@ mod tests {
             (GPU, Branch::Studio),
             ("NVIDIA GeForce RTX 4090 Laptop GPU", Branch::GameReady),
         ] {
-            let release = check(name, branch)?;
-            assert_eq!(release.branch, branch);
-            assert!(compare(&release.version, "0.00").is_some());
-            assert!(release.details_url.is_some());
-            println!("{name} {release:?}");
+            let releases = check(name, branch)?;
+            assert!(!releases.is_empty());
+            for release in &releases {
+                assert_eq!(release.gpu, name);
+                assert_eq!(release.branch, branch);
+                assert!(compare(&release.version, "0.00").is_some());
+                assert!(release.details_url.is_some());
+            }
+            assert!(
+                releases
+                    .windows(2)
+                    .all(|pair| compare(&pair[0].version, &pair[1].version)
+                        == Some(Ordering::Greater))
+            );
+            println!("{name} {branch:?} returned {} releases", releases.len());
         }
         Ok(())
     }

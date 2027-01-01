@@ -171,18 +171,15 @@ fn altered_or_missing_backups_cannot_be_restored() -> Result<()> {
 }
 
 #[test]
-#[ignore = "reads four installed games and previews catalog changes in memory only"]
+#[ignore = "reads installed games and previews catalog changes in memory only"]
 fn live_catalog_previews() -> Result<()> {
-    for id in [
-        "cyberpunk-2077",
-        "red-dead-redemption-2",
-        "grand-theft-auto-v-legacy",
-        "fallout-4",
-    ] {
-        let game = catalog::games()
-            .iter()
-            .find(|g| g.id == id)
-            .context("Game missing")?;
+    let mut checked = 0;
+    for game in catalog::games().iter().filter(|game| supports(&game.id)) {
+        let id = game.id.as_str();
+        if !target(id)?.context("Adapter missing")?.path.try_exists()? {
+            continue;
+        }
+        checked += 1;
         let original = Config::open(id, &[])?.context("Adapter missing")?;
         let (mut profiles, mut options, mut mapped, mut changed) = (0, 0, 0, 0);
         let mut preview = |settings: &[Setting]| -> Result<()> {
@@ -232,5 +229,6 @@ fn live_catalog_previews() -> Result<()> {
             "{id} · {profiles} selections · {mapped}/{options} mapped · {changed} proposed differences"
         );
     }
+    ensure!(checked > 0, "No supported game settings files found.");
     Ok(())
 }

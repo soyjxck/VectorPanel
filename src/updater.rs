@@ -14,7 +14,7 @@ use crate::{
     drivers::{self, Branch, Release},
     hardware, installer,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
@@ -58,7 +58,7 @@ pub enum Task {
 }
 
 enum Event {
-    Release(Release),
+    Releases(Vec<Release>),
     Progress(u64, Option<u64>),
     Ready(PathBuf),
     Launched,
@@ -80,7 +80,10 @@ pub struct Updater {
     pub automatic_app: bool,
     pub light_mode: bool,
     pub app: crate::preferences::Options,
+    /// Always the newest compatible release, including for tray notifications.
     pub release: Option<Release>,
+    previous: Vec<Release>,
+    release_index: usize,
     pub checked: Option<String>,
     pub package: Option<PathBuf>,
     pub progress: (u64, Option<u64>),
@@ -121,6 +124,8 @@ impl Updater {
             light_mode: prefs.light_mode,
             app: prefs.app,
             release: None,
+            previous: Vec::new(),
+            release_index: 0,
             checked: None,
             package: None,
             progress: (0, None),
@@ -199,12 +204,61 @@ impl Updater {
         Ok(())
     }
 
+    pub fn releases(&self) -> impl Iterator<Item = &Release> {
+        self.release.iter().chain(&self.previous)
+    }
+
+    fn matches_target(&self, release: &Release) -> bool {
+        self.branch == release.branch
+            && self
+                .gpus
+                .get(self.selected)
+                .is_some_and(|gpu| gpu.name == release.gpu)
+    }
+
+    pub fn selected_release(&self) -> Option<&Release> {
+        self.releases()
+            .nth(self.release_index)
+            .filter(|r| self.matches_target(r))
+    }
+
+    pub fn rollback_index(&self) -> Option<usize> {
+        let installed = self.version.as_deref()?;
+        self.releases().position(|r| {
+            self.matches_target(r)
+                && drivers::compare(&r.version, installed).is_some_and(|o| o.is_lt())
+        })
+    }
+
+    pub fn select_release(&mut self, index: usize) {
+        if self.job.is_some()
+            || index == self.release_index
+            || !self
+                .releases()
+                .nth(index)
+                .is_some_and(|r| self.matches_target(r))
+        {
+            return;
+        }
+        self.release_index = index;
+        self.error = None;
+        self.progress = (0, None);
+        self.refresh_package();
+    }
+
+    fn allow_legacy(&self) -> bool {
+        // Historical packages and downgrades need a tracked download receipt.
+        self.app.download_folder.is_none()
+            && self.release_index == 0
+            && self.latest_comparison().is_some_and(|order| !order.is_lt())
+    }
+
     pub fn refresh_package(&mut self) {
-        self.package = self.release.as_ref().and_then(|release| {
+        self.package = self.selected_release().and_then(|release| {
             installer::cached_package(
                 &self.download_dir().ok()?,
                 &release.url,
-                self.app.download_folder.is_none(),
+                self.allow_legacy(),
             )
         });
         self.message = None;
@@ -214,19 +268,25 @@ impl Updater {
         self.job.as_ref().map(|j| j.kind)
     }
 
-    pub fn update_available(&self) -> bool {
+    pub fn latest_comparison(&self) -> Option<std::cmp::Ordering> {
         self.release
             .as_ref()
+            .filter(|r| self.matches_target(r))
             .zip(self.version.as_deref())
             .and_then(|(r, current)| drivers::compare(&r.version, current))
-            .is_some_and(|order| order.is_gt())
+    }
+
+    pub fn update_available(&self) -> bool {
+        self.latest_comparison().is_some_and(|order| order.is_gt())
     }
 
     fn check_due(&self, now: Instant) -> bool {
         // Preserve a pending download or installer decision. A cached copy of
         // the installed version found on startup needn't block future checks.
         let pending = self.package.is_some()
-            && (self.message.is_some() || self.version.is_none() || self.update_available());
+            && (self.message.is_some()
+                || self.release_index != 0
+                || self.latest_comparison().is_none_or(|order| order.is_gt()));
         self.automatic
             && self.job.is_none()
             && !pending
@@ -283,8 +343,12 @@ impl Updater {
         self.last_check = Some(Instant::now());
         self.error = None;
         self.release = None;
+        self.previous.clear();
+        self.release_index = 0;
         self.checked = None;
         self.package = None;
+        self.message = None;
+        self.progress = (0, None);
         self.detect();
         let Some(gpu) = self.gpus.get(self.selected) else {
             return;
@@ -292,11 +356,13 @@ impl Updater {
         let gpu = gpu.name.clone();
         let branch = self.branch;
         self.start(Task::Lookup, move |_, _| {
-            Ok(Event::Release(drivers::check(&gpu, branch)?))
+            drivers::check(&gpu, branch).map(Event::Releases)
         });
     }
     pub fn download(&mut self) {
-        if let Some(release) = self.release.as_ref() {
+        if self.job.is_none()
+            && let Some(release) = self.selected_release()
+        {
             let url = release.url.clone();
             let dir = self.download_dir();
             self.progress = (0, None);
@@ -309,13 +375,59 @@ impl Updater {
         }
     }
 
-    pub fn launch(&mut self) {
-        if let Some(path) = self.package.clone() {
-            self.start(Task::Launch, move |_, _| {
-                installer::launch(&path)?;
-                Ok(Event::Launched)
-            });
+    fn reviewed_package(&self, rollback_confirmed: bool) -> Result<(Release, PathBuf, String)> {
+        let release = self
+            .selected_release()
+            .context("Check for compatible drivers again.")?;
+        let installed = self
+            .version
+            .as_ref()
+            .context("Cannot verify the installed driver.")?;
+        let order = drivers::compare(&release.version, installed)
+            .context("Cannot compare driver versions. Check for updates again.")?;
+        ensure!(
+            order.is_lt() == rollback_confirmed,
+            "Review the selected driver version again."
+        );
+        let path = self
+            .package
+            .as_ref()
+            .context("Download the selected installer first.")?;
+        ensure!(
+            release.matches_file(path),
+            "The installer does not match the selected release."
+        );
+        Ok((release.clone(), path.clone(), installed.clone()))
+    }
+
+    pub fn launch(&mut self, rollback_confirmed: bool) {
+        if self.job.is_some() {
+            return;
         }
+        let (release, path, installed) = match self.reviewed_package(rollback_confirmed) {
+            Ok(reviewed) => reviewed,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        };
+        let dir = self.download_dir();
+        let legacy = self.allow_legacy();
+        self.start(Task::Launch, move |_, _| {
+            ensure!(
+                hardware::driver_version()? == installed
+                    && hardware::adapters()?
+                        .iter()
+                        .any(|gpu| gpu.name == release.gpu),
+                "The installed driver or GPU changed. Check for updates again."
+            );
+            ensure!(
+                installer::cached_package(&dir?, &release.url, legacy).as_ref() == Some(&path),
+                "The selected installer changed. Check for updates and download it again."
+            );
+            installer::launch(&path)?;
+            Ok(Event::Launched)
+        });
     }
     pub fn poll(&mut self) {
         while let Some(job) = &self.job {
@@ -331,15 +443,33 @@ impl Updater {
                     self.progress = (n, total);
                     continue;
                 }
-                Event::Release(r) => {
+                Event::Releases(releases) => {
+                    if releases.is_empty() || !releases.iter().all(|r| self.matches_target(r)) {
+                        self.error = Some(
+                            "No matching drivers. Check the GPU and channel, then try again."
+                                .into(),
+                        );
+                        self.job = None;
+                        return;
+                    }
+                    let mut releases = releases.into_iter();
                     self.checked = Some(Local::now().format("%d %b %Y at %H:%M").to_string());
-                    self.release = Some(r);
+                    self.release = releases.next();
+                    self.previous = releases.collect();
+                    self.release_index = 0;
                     self.refresh_package();
                 }
                 Event::Ready(path) => {
-                    self.package = Some(path);
-                    self.message =
-                        Some("Signature verified. Open the installer when ready.".into());
+                    if let Some(release) = self.selected_release().filter(|r| r.matches_file(&path))
+                    {
+                        self.message = Some(format!(
+                            "NVIDIA signature verified for driver {}. Open setup when ready.",
+                            release.version
+                        ));
+                        self.package = Some(path);
+                    } else {
+                        self.error = Some("The downloaded installer does not match your selection. Check for updates again.".into());
+                    }
                 }
                 Event::Launched => {
                     self.message = Some(
@@ -357,6 +487,127 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn release(version: &str) -> Release {
+        Release {
+            gpu: "GeForce RTX 4090".into(),
+            version: version.into(),
+            branch: Branch::GameReady,
+            date: String::new(),
+            url: format!(
+                "https://us.download.nvidia.com/Windows/{version}/{version}-desktop-win10-win11-64bit-international-dch-whql.exe"
+            ),
+            details_url: None,
+            size: String::new(),
+        }
+    }
+
+    fn with_history() -> Updater {
+        let mut updater = Updater::from_preferences(Preferences::default());
+        updater.gpus.push(hardware::Gpu {
+            name: release("621.47").gpu,
+            memory: 0,
+        });
+        updater.version = Some("621.40".into());
+        updater.release = Some(release("621.47"));
+        updater.previous = vec![release("621.40"), release("620.10")];
+        // Isolate cache lookups from the user's real download directory.
+        updater.app.download_folder =
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+        updater
+    }
+
+    #[test]
+    fn rollback_uses_the_nearest_strictly_older_driver_if_available() {
+        let mut u = with_history();
+        assert_eq!(u.rollback_index(), Some(2));
+        u.version = Some("621.45".into());
+        assert_eq!(u.rollback_index(), Some(1));
+        u.version = Some("622.00".into());
+        assert_eq!(u.rollback_index(), Some(0));
+        for version in [Some("620.10"), Some("600.00"), Some("unknown"), None] {
+            u.version = version.map(String::from);
+            assert_eq!(u.rollback_index(), None);
+        }
+        u.version = Some("621.47".into());
+        u.previous.clear();
+        assert_eq!(u.rollback_index(), None);
+    }
+
+    #[test]
+    fn switching_release_clears_pending_work_and_preserves_latest_notifications() {
+        let mut u = with_history();
+        u.package = Some("old.exe".into());
+        u.message = Some("Signature verified".into());
+        u.error = Some("Failed download".into());
+        u.progress = (100, Some(100));
+        u.select_release(2);
+        assert!(u.package.is_none() && u.message.is_none() && u.error.is_none());
+        assert_eq!(u.progress, (0, None));
+        assert_eq!(u.selected_release().unwrap().version, "620.10");
+        assert_eq!(u.release.as_ref().unwrap().version, "621.47");
+        assert!(u.update_available());
+        u.version = Some("621.47".into());
+        assert!(!u.update_available());
+        u.package = Some("pending.exe".into());
+        assert!(!u.check_due(Instant::now()));
+        u.select_release(99);
+        assert_eq!(u.selected_release().unwrap().version, "620.10");
+        u.select_release(0);
+        assert_eq!(u.selected_release().unwrap().version, "621.47");
+        assert!(u.package.is_none());
+    }
+
+    #[test]
+    fn rollback_needs_specific_consent_and_an_exact_installer_for_this_gpu_and_channel() {
+        let mut u = with_history();
+        u.select_release(2);
+        u.app.download_folder = None;
+        assert!(!u.allow_legacy());
+        let name = installer::filename(&u.selected_release().unwrap().url).unwrap();
+        u.package = Some(name.clone().into());
+        assert!(u.reviewed_package(false).is_err());
+        assert!(u.reviewed_package(true).is_ok());
+        for wrong in [
+            name.replace("620.10", "621.47"),
+            name.replace("desktop", "notebook"),
+            name.replace("-dch-", "-nsd-dch-"),
+        ] {
+            u.package = Some(wrong.into());
+            assert!(u.reviewed_package(true).is_err());
+        }
+        u.package = Some(name.into());
+        u.branch = Branch::Studio;
+        assert!(u.reviewed_package(true).is_err());
+        u.branch = Branch::GameReady;
+        u.gpus[0].name.push_str(" D");
+        assert!(u.reviewed_package(true).is_err());
+        u.gpus[0].name = release("620.10").gpu;
+        u.version = None;
+        assert!(u.reviewed_package(true).is_err());
+        u.version = Some("620.10".into());
+        assert!(u.reviewed_package(true).is_err());
+        assert!(u.reviewed_package(false).is_ok());
+    }
+
+    #[test]
+    fn a_running_job_locks_selection_and_rejects_a_stale_download() {
+        let mut u = with_history();
+        let (tx, events) = mpsc::channel();
+        u.job = Some(Job {
+            kind: Task::Download,
+            cancel: Arc::new(AtomicBool::new(false)),
+            events,
+        });
+        u.select_release(2);
+        assert_eq!(u.selected_release().unwrap().version, "621.47");
+        tx.send(Event::Ready(
+            installer::filename(&release("620.10").url).unwrap().into(),
+        ))
+        .unwrap();
+        u.poll();
+        assert!(u.error.is_some() && u.package.is_none() && u.task().is_none());
+    }
 
     #[test]
     fn legacy_preferences_keep_driver_choices_and_default_to_dark() {
@@ -424,7 +675,8 @@ mod tests {
 
     #[test]
     fn periodic_checks_wait_for_driver_jobs_and_pending_installers() {
-        let mut updater = Updater::from_preferences(Preferences::default());
+        let mut updater = with_history();
+        updater.version = None;
         let now = Instant::now();
         for kind in [Task::Lookup, Task::Download, Task::Launch] {
             updater.job = Some(Job {
@@ -436,14 +688,6 @@ mod tests {
         }
         updater.job = None;
         updater.package = Some("installer.exe".into());
-        updater.release = Some(Release {
-            version: "621.47".into(),
-            branch: Branch::GameReady,
-            date: String::new(),
-            url: String::new(),
-            details_url: None,
-            size: String::new(),
-        });
         assert!(!updater.check_due(now));
         updater.version = Some("620.17".into());
         assert!(updater.update_available());

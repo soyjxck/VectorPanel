@@ -242,5 +242,7 @@ pub fn demo_state() -> State {
     .unwrap()
 }
 
+#[cfg(all(test, target_os = "windows", target_arch = "x86_64"))]
+mod readback;
 #[cfg(test)]
 mod tests;

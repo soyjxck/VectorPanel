@@ -6,6 +6,12 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
+    pub alt_z: bool,
+    pub game_overlay: bool,
+    pub overlay_games: crate::game_overlay::policy::Catalog,
+    pub capture_indicator: bool,
+    pub capture_notifications: bool,
+    pub hide_overlay_in_captures: bool,
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
     pub start_in_tray: bool,
@@ -13,12 +19,21 @@ pub struct Options {
     pub notify_driver: bool,
     pub notify_downloads: bool,
     pub download_folder: Option<PathBuf>,
+    pub rustcap: Option<PathBuf>,
+    pub rustburner: Option<PathBuf>,
+    pub assistant_model: String,
     pub sources: Sources,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            alt_z: false,
+            game_overlay: false,
+            overlay_games: Default::default(),
+            capture_indicator: false,
+            capture_notifications: true,
+            hide_overlay_in_captures: false,
             close_to_tray: true,
             minimize_to_tray: false,
             start_in_tray: false,
@@ -26,6 +41,9 @@ impl Default for Options {
             notify_driver: true,
             notify_downloads: true,
             download_folder: None,
+            rustcap: None,
+            rustburner: None,
+            assistant_model: String::new(),
             sources: Sources::default(),
         }
     }
@@ -40,8 +58,10 @@ mod tests {
         let options: Options =
             serde_json::from_str(r#"{"minimize_to_tray":true,"notify_app":false}"#).unwrap();
         assert!(options.minimize_to_tray && options.close_to_tray);
+        assert!(!options.game_overlay);
         assert!(!options.notify_app && options.notify_driver && !options.start_in_tray);
         let options = Options {
+            game_overlay: true,
             download_folder: Some(PathBuf::from(r"D:\Drivers\Écran")),
             ..options
         };

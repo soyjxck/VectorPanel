@@ -1,5 +1,6 @@
 //! A hidden top-level window receives Explorer's tray callbacks, including
 //! TaskbarCreated broadcasts. Its message pump remains live while egui is hidden.
+pub(crate) mod metrics;
 use anyhow::{Context, Result, bail, ensure};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sha2::{Digest, Sha256};
@@ -26,6 +27,9 @@ use windows_sys::{
 const ICON: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
 const SCHEDULE: u32 = WM_APP + 3;
+const QUERY_CAPTURE: u32 = WM_APP + 4;
+const QUERY_HUD: u32 = WM_APP + 5;
+static CAPTURE_STATUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const RETRY: usize = 1;
 const REFRESH: usize = 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -39,14 +43,33 @@ pub enum Action {
     Drivers,
     Exit,
     Unavailable,
+    Capture,
+    Overlay,
+    Filters,
+    ReviewRecord,
+    ReviewReplay,
+    ReviewSave,
+    ReviewStop,
 }
 
 impl Action {
     // Other processes may request navigation, never an exit or an installation.
     fn navigation(id: usize) -> Option<Self> {
-        [Self::Open, Self::Updates, Self::Settings, Self::Drivers]
-            .into_iter()
-            .find(|action| *action as usize == id)
+        [
+            Self::Open,
+            Self::Updates,
+            Self::Settings,
+            Self::Drivers,
+            Self::Capture,
+            Self::Overlay,
+            Self::Filters,
+            Self::ReviewRecord,
+            Self::ReviewReplay,
+            Self::ReviewSave,
+            Self::ReviewStop,
+        ]
+        .into_iter()
+        .find(|action| *action as usize == id)
     }
 }
 
@@ -84,28 +107,63 @@ fn class_name() -> Result<Vec<u16>> {
 }
 
 pub fn open_existing(action: Action) -> bool {
-    let Ok(class) = class_name() else {
-        return false;
-    };
     if Action::navigation(action as usize).is_none() {
         return false;
     }
+    send_to_tray(ACTIVATE, action as usize) == Some(1)
+}
+
+pub fn publish_capture(
+    mode: Option<crate::capture::Mode>,
+    ready: bool,
+    hud: bool,
+    mic: bool,
+    busy: bool,
+) {
+    use crate::capture::Mode;
+    let mode = match mode {
+        None => 0,
+        Some(Mode::Record) => 1,
+        Some(Mode::Replay) => 2,
+    };
+    let flags = mode
+        | (u32::from(ready) << 2)
+        | (u32::from(hud) << 3)
+        | (u32::from(mic) << 4)
+        | (u32::from(busy) << 5);
+    CAPTURE_STATUS.store(flags, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn capture_status() -> Option<serde_json::Value> {
+    let flags = send_to_tray(QUERY_CAPTURE, 0)?.checked_sub(1)?;
+    Some(serde_json::json!({
+        "running":true,
+        "mode":match flags & 3 {1=>"record",2=>"replay",_=>"idle"},
+        "replay_ready":flags & 4!=0,
+        "hud_enabled":flags & 8!=0,
+        "microphone_enabled":flags & 16!=0,
+        "review_blocked":flags & 32!=0,
+    }))
+}
+
+fn send_to_tray(message: u32, value: usize) -> Option<usize> {
+    let class = class_name().ok()?;
     let mut acknowledged = 0;
     // SAFETY: the class name is NUL-terminated, and the only payload is a
-    // navigation ID. Never wait indefinitely on an unresponsive app.
+    // numeric request. Never wait indefinitely on an unresponsive app.
     unsafe {
         let window = FindWindowW(class.as_ptr(), null());
-        !window.is_null()
+        (!window.is_null()
             && SendMessageTimeoutW(
                 window,
-                ACTIVATE,
-                action as usize,
+                message,
+                value,
                 0,
                 SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
                 1500,
                 &mut acknowledged,
-            ) != 0
-            && acknowledged == 1
+            ) != 0)
+            .then_some(acknowledged)
     }
 }
 
@@ -117,6 +175,7 @@ enum Event {
 pub struct Tray {
     hwnd: isize,
     interval: Cell<usize>,
+    activity: Cell<Option<&'static str>>,
     events: Receiver<Event>,
     balloon: Cell<Action>,
     shutdown: Sender<()>,
@@ -143,6 +202,7 @@ impl Tray {
         Ok(Self {
             hwnd,
             interval: Cell::new(0),
+            activity: Cell::new(None),
             events,
             balloon: Cell::new(Action::Updates),
             shutdown,
@@ -152,8 +212,9 @@ impl Tray {
 
     // Hidden Win32 windows don't receive winit's ordinary redraw requests.
     // Schedule no work when automatic checks are off and no jobs are pending.
-    pub fn schedule(&self, hidden: bool, busy: bool, automatic: bool) {
+    pub fn schedule(&self, hidden: bool, busy: bool, automatic: bool, interactive: bool) {
         let delay = match (hidden, busy, automatic) {
+            (true, _, _) if interactive => 33,
             (true, true, _) => 500,
             (true, false, true) => 60_000,
             _ => 0,
@@ -162,6 +223,21 @@ impl Tray {
             // SAFETY: this is an integer-only timer request to our tray window.
             if unsafe { PostMessageW(self.hwnd as HWND, SCHEDULE, delay, 0) } != 0 {
                 self.interval.set(delay);
+            }
+        }
+    }
+
+    pub fn set_activity(&self, label: Option<&'static str>) {
+        if self.activity.get() != label {
+            let mut data = icon_data(self.hwnd as HWND);
+            data.uFlags = NIF_TIP | NIF_SHOWTIP;
+            data.szTip = label.map_or_else(
+                || wide("VectorPanel"),
+                |s| wide(&format!("VectorPanel · {s}")),
+            );
+            // SAFETY: the shell copies the bounded text before returning.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+                self.activity.set(label);
             }
         }
     }
@@ -405,13 +481,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         PostQuitMessage(0);
                     }
                 }
-                SCHEDULE if matches!(wp, 0 | 500 | 60_000) => {
+                SCHEDULE if matches!(wp, 0 | 33 | 500 | 60_000) => {
                     KillTimer(hwnd, REFRESH);
                     if wp != 0 && SetTimer(hwnd, REFRESH, wp as u32, None) == 0 {
                         owner.emit(Event::Action(Action::Unavailable));
                     }
                 }
                 WM_TIMER if wp == REFRESH => owner.wake(),
+                QUERY_CAPTURE => {
+                    return 1 + CAPTURE_STATUS.load(std::sync::atomic::Ordering::Relaxed) as isize;
+                }
+                QUERY_HUD => return metrics::query(wp),
                 ACTIVATE => {
                     if let Some(action) = Action::navigation(wp) {
                         owner.emit(Event::Action(action));
@@ -457,7 +537,20 @@ fn menu(hwnd: HWND) -> Option<Action> {
             w!("Open VectorPanel"),
         );
         SetMenuDefaultItem(menu, Action::Open as u32, 0);
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            Action::Overlay as usize,
+            w!("Open overlay"),
+        );
         AppendMenuW(menu, MF_STRING, Action::Updates as usize, w!("Updates"));
+        AppendMenuW(menu, MF_STRING, Action::Capture as usize, w!("Capture"));
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            Action::Filters as usize,
+            w!("Game filters"),
+        );
         AppendMenuW(menu, MF_STRING, Action::Settings as usize, w!("Settings"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, Action::Exit as usize, w!("Exit"));
@@ -499,6 +592,7 @@ mod tests {
         assert_eq!(Action::navigation(1), Some(Action::Open));
         assert_eq!(Action::navigation(2), Some(Action::Updates));
         assert_eq!(Action::navigation(3), Some(Action::Settings));
+        assert_eq!(Action::navigation(9), Some(Action::Filters));
         for id in [
             0,
             Action::Exit as usize,

@@ -7,6 +7,8 @@ use super::{
 use crate::{drivers::Branch, startup, tray::Action};
 use eframe::egui::*;
 
+mod overlay;
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 enum Tab {
     #[default]
@@ -14,13 +16,15 @@ enum Tab {
     Updates,
     Downloads,
     Detection,
+    Automation,
 }
 
-const TABS: [(Tab, &str); 4] = [
+const TABS: [(Tab, &str); 5] = [
     (Tab::General, "General"),
     (Tab::Updates, "Updates & notifications"),
     (Tab::Downloads, "Downloads"),
     (Tab::Detection, "Game detection"),
+    (Tab::Automation, "Automation"),
 ];
 
 #[derive(Default)]
@@ -31,6 +35,8 @@ pub(super) struct Settings {
     startup_error: Option<String>,
     save_error: Option<String>,
     test_sent: Option<std::time::Instant>,
+    copied: Option<std::time::Instant>,
+    game_rules: overlay::Rules,
 }
 
 impl Settings {
@@ -117,6 +123,7 @@ impl App {
                 match tab {
                     Tab::General => self.general_settings(ui, &mut changed),
                     Tab::Updates => self.update_settings(ui, &mut changed),
+                    Tab::Automation => self.automation_settings(ui),
                     Tab::Downloads => {
                         section(ui, '\u{e896}', "NVIDIA installers", |ui| {
                             self.preferences.downloads.show(ui, &mut self.driver);
@@ -147,6 +154,60 @@ impl App {
         }
     }
 
+    fn automation_settings(&mut self, ui: &mut Ui) {
+        section(ui, '\u{e8bd}', "Assistant", |ui| self.assistant_panel(ui));
+        section(ui, '\u{e9d9}', "Companion apps", |ui| {
+            self.companion_controls(ui)
+        });
+        section(ui, '\u{e714}', "Broadcast", |ui| self.obs.show(ui));
+        let Ok(exe) = std::env::current_exe() else {
+            status(
+                ui,
+                "Windows could not locate this copy of VectorPanel.",
+                Tone::Error,
+            );
+            return;
+        };
+        section(ui, '\u{e943}', "MCP server", |ui| {
+            ui.label(note("Connect an assistant to local GPU readings, displays, driver profiles and game presets. It can see installed game names and request online update checks."));
+            ui.label(note("Your MCP client starts VectorPanel over standard input and output. No network listener or Windows service is needed."));
+            ui.add_space(5.);
+            ui.horizontal_wrapped(|ui| {
+                for (label, args) in [
+                    ("Copy read-only setup", vec!["mcp"]),
+                    ("Copy setup with review", vec!["mcp", "--review"]),
+                ] {
+                    if regular(ui, label).clicked() {
+                        let config=serde_json::json!({"mcpServers":{"vectorpanel":{"command":exe,"args":args}}});
+                        ui.ctx().copy_text(serde_json::to_string_pretty(&config).unwrap());
+                        self.preferences.copied=Some(std::time::Instant::now());
+                    }
+                }
+                if self.preferences.copied.is_some_and(|at|at.elapsed().as_secs()<4) {
+                    ui.label(heading("Copied", 13.).color(palette(ui).green));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(4));
+                }
+            });
+            ui.label(note("With review enabled, an assistant can propose game and driver changes, backups, restores and recording actions. You review capture requests in this window. The capture_status tool reports the active mode without exposing media."));
+        });
+        section(ui, '\u{e756}', "Command line", |ui| {
+            ui.label(note(
+                "Use PowerShell to list commands or take a GPU sample.",
+            ));
+            let quoted = exe.display().to_string().replace('\'', "''");
+            for tool in ["tools", "gpu_metrics", "hud_metrics", "capture_status"] {
+                let command = format!("& '{quoted}' cli {tool} | Out-String");
+                ui.horizontal(|ui| {
+                    if flat(ui, "Copy").clicked() {
+                        ui.ctx().copy_text(command.clone());
+                    }
+                    ui.add(Label::new(note(&command)).truncate())
+                        .on_hover_text(command);
+                });
+            }
+        });
+    }
+
     fn general_settings(&mut self, ui: &mut Ui, changed: &mut bool) {
         let ready = self.background.available();
         section(ui, '\u{e790}', "Appearance", |ui| {
@@ -158,6 +219,57 @@ impl App {
                     *changed = true;
                 }
             });
+        });
+        section(ui, '\u{e7c8}', "In-game overlay", |ui| {
+            ui.horizontal(|ui| {
+                let mut enabled = self.driver.app.alt_z;
+                if toggle(ui, &mut enabled, "Open overlay with Alt+Z").changed() {
+                    self.shortcuts.register(ui.ctx(), enabled);
+                    self.driver.app.alt_z = enabled && self.shortcuts.registered();
+                    *changed = true;
+                }
+                right(ui, |ui| {
+                    if regular(ui, "Open overlay").clicked() {
+                        self.overlay.toggle();
+                    }
+                });
+            });
+            if let Some(error) = self.shortcuts.registration_error() {
+                status(ui, error, Tone::Warning);
+            }
+            ui.label(note("The desktop menu works in windowed and borderless games. You can also open it from the tray."));
+            if toggle(
+                ui,
+                &mut self.driver.app.game_overlay,
+                "Enable native in-game rendering",
+            )
+            .changed()
+            {
+                self.preferences.game_rules = Default::default();
+                *changed = true;
+            }
+            ui.label(note("The game must include VectorPanel’s Direct3D 11 renderer. Other games use the desktop menu in windowed or borderless mode."));
+            if self.driver.app.game_overlay || !self.driver.app.overlay_games.entries().is_empty() {
+                if self.driver.app.game_overlay {
+                    ui.label(note(self.overlay.game_status()));
+                }
+                *changed |= self.preferences.game_rules.show(
+                    ui,
+                    &mut self.programs,
+                    &mut self.driver.app.overlay_games,
+                );
+                ui.label(note("Choosing a game here only grants permission. VectorPanel won’t install files or load code into a game."));
+            }
+            if self.driver.app.game_overlay {
+                ui.label(note("Enable Alt+Z above. While the game menu is open, Alt+1 through Alt+6 control capture and stats. Capture uses your chosen window or entire display and enabled audio."));
+            }
+            *changed |= toggle(
+                ui,
+                &mut self.driver.app.capture_indicator,
+                "Show a recording and replay timer over games",
+            )
+            .changed();
+            *changed |= self.overlay.capture_preferences(ui, &mut self.driver.app);
         });
         section(ui, '\u{e7e8}', "Windows startup", |ui| {
             let mut sign_in = self.preferences.at_login;

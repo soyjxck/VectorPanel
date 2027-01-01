@@ -1,13 +1,18 @@
 //! Write only local, known game configuration files. The catalog can supply
 //! menu choices but never a path, an XML selector or a program to run.
+mod bethesda;
 mod cyberpunk;
+#[cfg(test)]
+mod expanded_tests;
 mod fallout;
+mod ini;
 mod rockstar;
 #[cfg(test)]
 mod tests;
+mod unreal;
 
 use crate::{catalog::Setting, running, updater};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -49,8 +54,17 @@ struct Target {
     path: PathBuf,
     processes: &'static [&'static str],
 }
-fn target(id: &str) -> Result<Option<Target>> {
-    let (folder, relative, processes): (_, _, &'static [&'static str]) = match id {
+
+type Location = (windows::core::GUID, &'static str, &'static [&'static str]);
+
+// Keep discovery independent of the filesystem. Only opening a specific game
+// resolves a known folder and reads the one file allowed for that title.
+pub fn supports(id: &str) -> bool {
+    location(id).is_some()
+}
+
+fn location(id: &str) -> Option<Location> {
+    Some(match id {
         "cyberpunk-2077" => (
             FOLDERID_LocalAppData,
             r"CD Projekt Red\Cyberpunk 2077\UserSettings.json",
@@ -71,7 +85,23 @@ fn target(id: &str) -> Result<Option<Target>> {
             r"My Games\Fallout4\Fallout4Prefs.ini",
             &["Fallout4.exe", "Fallout4Launcher.exe"],
         ),
-        _ => return Ok(None),
+        "skyrim-special-edition" => (
+            FOLDERID_Documents,
+            r"My Games\Skyrim Special Edition\SkyrimPrefs.ini",
+            &["SkyrimSE.exe", "SkyrimSELauncher.exe", "skse64_loader.exe"],
+        ),
+        "starfield" => (
+            FOLDERID_Documents,
+            r"My Games\Starfield\StarfieldPrefs.ini",
+            &["Starfield.exe", "sfse_loader.exe"],
+        ),
+        _ => unreal::game(id)?.location,
+    })
+}
+
+fn target(id: &str) -> Result<Option<Target>> {
+    let Some((folder, relative, processes)) = location(id) else {
+        return Ok(None);
     };
     // SAFETY: copy the shell-owned, NUL-terminated string before freeing it.
     let root = unsafe {
@@ -95,7 +125,10 @@ fn plan(id: &str, text: &str, choices: &[(&str, &str)]) -> Result<Vec<Option<Map
         "cyberpunk-2077" => cyberpunk::plan(id, text, choices),
         "red-dead-redemption-2" | "grand-theft-auto-v-legacy" => rockstar::plan(id, text, choices),
         "fallout-4" => fallout::plan(id, text, choices),
-        _ => bail!("This title is view only."),
+        "skyrim-special-edition" | "starfield" => bethesda::plan(id, text, choices),
+        _ => unreal::game(id)
+            .context("This title is view only.")?
+            .plan(text, choices),
     }?;
     ensure!(mappings.len() == choices.len(), "Incomplete mapping");
     Ok(mappings)

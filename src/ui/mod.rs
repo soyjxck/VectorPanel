@@ -1,23 +1,42 @@
 mod app_settings;
+mod assistant;
+mod audio_options;
+pub(crate) mod automation;
 mod background;
+mod capture;
 mod color;
+mod companions;
 mod desktop;
 mod displays;
 mod downloads;
-mod draft;
+pub(crate) mod draft;
 mod drivers;
 mod dsr;
 mod editor;
+mod encoder_check;
 mod factors;
+mod filters;
+mod foreground;
+mod gallery;
+mod hdr_options;
+mod highlights;
 mod history;
 mod icons;
+mod layout;
 mod links;
+mod obs;
+mod overlay;
+mod performance;
 mod presets;
 mod programs;
+mod replay_camera;
+mod shortcuts;
 #[cfg(feature = "ui-smoke-test")]
 mod smoke;
 mod theme;
 mod updates;
+mod video;
+mod video_options;
 use crate::updater::{Task, Updater};
 use eframe::egui::*;
 use std::time::Duration;
@@ -33,6 +52,18 @@ enum Page {
     Backups,
     Updates,
     Preferences,
+    Layout,
+    Video,
+    Performance,
+    Capture,
+}
+
+fn logo(p: &Painter, center: Pos2) {
+    for (dir, ink) in [(-1., Color32::from_rgb(79, 128, 0)), (1., ACCENT)] {
+        let face = [(-5., 12.), (5., 12.), (17., -12.), (7., -12.)]
+            .map(|(x, y)| center + vec2(dir * x, y));
+        p.add(Shape::convex_polygon(face.to_vec(), ink, Stroke::NONE));
+    }
 }
 
 pub struct App {
@@ -41,6 +72,22 @@ pub struct App {
     updates: updates::Updates,
     background: background::Background,
     preferences: app_settings::Settings,
+    capture: capture::State,
+    capture_review: Option<crate::tray::Action>,
+    capture_tab: capture::Tab,
+    gallery: gallery::State,
+    foreground: foreground::Game,
+    filters: filters::State,
+    replay_camera: replay_camera::State,
+    highlights: highlights::State,
+    shortcuts: shortcuts::State,
+    layout: layout::State,
+    performance: performance::State,
+    video: video::Panel,
+    overlay: overlay::State,
+    obs: obs::Panel,
+    assistant: assistant::Panel,
+    companion_error: Option<String>,
     editor: editor::Editor,
     programs: programs::Programs,
     presets: presets::Panel,
@@ -71,6 +118,22 @@ impl App {
             page: Page::Drivers,
             background: background::Background::new(cc, at_login && driver.app.start_in_tray),
             preferences: Default::default(),
+            capture: Default::default(),
+            capture_review: None,
+            capture_tab: Default::default(),
+            gallery: Default::default(),
+            foreground: Default::default(),
+            filters: Default::default(),
+            replay_camera: Default::default(),
+            highlights: Default::default(),
+            shortcuts: shortcuts::State::new(cc, driver.app.alt_z),
+            layout: Default::default(),
+            performance: performance::State::load(),
+            video: Default::default(),
+            overlay: Default::default(),
+            obs: Default::default(),
+            assistant: Default::default(),
+            companion_error: None,
             driver,
             updates: updates::Updates::default(),
             editor: Default::default(),
@@ -92,7 +155,7 @@ impl App {
         app
     }
     fn go(&mut self, page: Page) {
-        if self.page == page || self.dsr.scaling_pending() {
+        if self.page == page || self.dsr.scaling_pending() || self.layout_pending() {
             return;
         }
         if page == Page::Presets {
@@ -117,6 +180,7 @@ impl App {
             Page::Settings if self.editor.changes.is_empty() => self.editor.reload(),
             Page::Programs => self.programs.start(),
             Page::Displays => self.displays.refresh(),
+            Page::Layout => self.layout.refresh(),
             Page::Backups => self.history.refresh(),
             Page::Preferences => self.preferences.refresh(),
             _ => {}
@@ -124,7 +188,6 @@ impl App {
     }
 
     fn navigation(&mut self, ctx: &Context, gap: i8) {
-        let compact = ctx.content_rect().height() < 690.;
         let width = 106.;
         SidePanel::left("nav")
             .resizable(false)
@@ -143,11 +206,7 @@ impl App {
                 p.rect_filled(rail, 24, c.surface);
                 // Draw the two faces of the folded V directly at display DPI.
                 let center = rail.center_top() + vec2(0., 32.);
-                for (dir, ink) in [(-1., Color32::from_rgb(79, 128, 0)), (1., ACCENT)] {
-                    let face = [(-5., 12.), (5., 12.), (17., -12.), (7., -12.)]
-                        .map(|(x, y)| center + vec2(dir * x, y));
-                    p.add(Shape::convex_polygon(face.to_vec(), ink, Stroke::NONE));
-                }
+                logo(p, center);
                 let bottom = rail.center_bottom();
                 let update_rect = Rect::from_center_size(bottom - vec2(0., 39.), vec2(92., 62.));
                 let update = ui.interact(update_rect, ui.id().with("updates"), Sense::click());
@@ -179,22 +238,27 @@ impl App {
                 if update.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.go(Page::Updates);
                 }
-                ui.spacing_mut().item_spacing.y = 2.;
-                ui.add_space(65.);
-                for (page, title, glyph) in [
+                let pages = [
                     (Page::Drivers, "Drivers", '\u{e896}'),
                     (Page::Settings, "3D settings", '\u{e9e9}'),
                     (Page::Programs, "Games & apps", '\u{e7fc}'),
-                    (Page::Presets, "Game presets", '\u{e9d9}'),
+                    (Page::Presets, "Game presets", '\u{e8fd}'),
                     (Page::Displays, "Displays", '\u{e7f4}'),
+                    (Page::Layout, "Layout", '\u{e8a9}'),
+                    (Page::Video, "RTX Video", '\u{e714}'),
+                    (Page::Performance, "Performance", '\u{e9d9}'),
+                    (Page::Capture, "Capture", '\u{e7c8}'),
                     (Page::Backups, "Backups", '\u{e81c}'),
                     (Page::Preferences, "Settings", '\u{e713}'),
-                ] {
+                ];
+                let step = ((rail.height() - 130.) / pages.len() as f32).min(68.);
+                let compact = step < 48.;
+                ui.spacing_mut().item_spacing.y = 2.;
+                ui.add_space(56.);
+                for (page, title, glyph) in pages {
                     let selected = self.page == page;
-                    let (bounds, response) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), if compact { 60. } else { 66. }),
-                        Sense::click(),
-                    );
+                    let (bounds, response) = ui
+                        .allocate_exact_size(vec2(ui.available_width(), step - 2.), Sense::click());
                     let rect = bounds.shrink2(vec2(7., 0.));
                     response.widget_info(|| {
                         WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title)
@@ -219,25 +283,31 @@ impl App {
                         c.dim
                     };
                     p.text(
-                        rect.center() - vec2(0., 10.),
+                        rect.center() - vec2(0., if compact { 8. } else { 10. }),
                         Align2::CENTER_CENTER,
                         glyph,
-                        symbols(20.),
+                        symbols(if compact { 15. } else { 18. }),
                         ink,
                     );
                     p.text(
-                        rect.center() + vec2(0., 14.),
+                        rect.center() + vec2(0., if compact { 9. } else { 11. }),
                         Align2::CENTER_CENTER,
                         title,
-                        bold(12.),
+                        bold(if compact { 11.5 } else { 12. }),
                         ink,
                     );
                     if page == Page::Displays
                         && (self.dsr.manager.active.is_some() || self.dsr.manager.error.is_some())
                         || page == Page::Settings && !self.editor.changes.is_empty()
                         || page == Page::Drivers && self.driver.task() == Some(Task::Download)
+                        || page == Page::Capture && self.capture_active()
                     {
-                        p.circle_filled(rect.center() + vec2(18., -19.), 3., c.amber);
+                        let ink = if page == Page::Capture {
+                            Color32::from_rgb(246, 75, 65)
+                        } else {
+                            c.amber
+                        };
+                        p.circle_filled(rect.center() + vec2(18., -12.), 3., ink);
                     }
                     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         self.go(page);
@@ -249,8 +319,17 @@ impl App {
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.set_height(34.);
+            let narrow_capture = self.capture_active() && ui.available_width() < 910.;
             ui.label(heading("VectorPanel", 19.));
             ui.add_space(8.);
+            if let Some(active) = self.capture_label()
+                && ui
+                    .button(heading(active, 13.).color(palette(ui).amber))
+                    .on_hover_text("Open capture controls")
+                    .clicked()
+            {
+                self.go(Page::Capture);
+            }
             let c = palette(ui);
             let u = &mut self.driver;
             if let Some(gpu) = u.gpus.get(u.selected) {
@@ -261,7 +340,7 @@ impl App {
                     ui.add_enabled_ui(u.task().is_none(), |ui| {
                         ComboBox::from_id_salt("driver-adapter")
                             .selected_text(heading(gpu.short_name(), 14.))
-                            .width(265.)
+                            .width(if narrow_capture { 180. } else { 265. })
                             .truncate()
                             .show_ui(ui, |ui| {
                                 for (idx, gpu) in u.gpus.iter().enumerate() {
@@ -299,17 +378,21 @@ impl App {
                     u.selected = choice;
                     u.check();
                 }
-                ui.add_space(4.);
-                let (bar, _) = ui.allocate_exact_size(vec2(1., 16.), Sense::hover());
-                ui.painter().rect_filled(bar, 0, c.soft);
-                ui.add_space(4.);
+                if !narrow_capture {
+                    ui.add_space(4.);
+                    let (bar, _) = ui.allocate_exact_size(vec2(1., 16.), Sense::hover());
+                    ui.painter().rect_filled(bar, 0, c.soft);
+                    ui.add_space(4.);
+                }
             }
-            if let Some(version) = &u.version {
-                dot(ui, Tone::Success);
-                ui.label(note(format!("Driver  {version}")).size(13.5).color(c.dim));
-            } else {
-                dot(ui, Tone::Warning);
-                ui.label(note("Driver unavailable"));
+            if !narrow_capture {
+                if let Some(version) = &u.version {
+                    dot(ui, Tone::Success);
+                    ui.label(note(format!("Driver  {version}")).size(13.5).color(c.dim));
+                } else {
+                    dot(ui, Tone::Warning);
+                    ui.label(note("Driver unavailable"));
+                }
             }
             if self.page != Page::Preferences
                 && let Some(light) = right(ui, theme::appearance)
@@ -333,7 +416,7 @@ impl App {
         }
         let downloading = self.driver.task() == Some(Task::Download) || self.updates.downloading();
         if self.quitting {
-            if !downloading {
+            if !downloading && !self.gallery.exporting() && !self.overlay.saving() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -348,6 +431,12 @@ impl App {
             ui.label(heading("Close VectorPanel?", 22.));
             if downloading {
                 ui.label("Closing cancels the download.");
+            }
+            if self.capture_active() {
+                ui.label("Closing stops capture and discards any unsaved replay.");
+            }
+            if self.gallery.exporting() || self.overlay.saving() {
+                ui.label("VectorPanel will finish saving your media before closing.");
             }
             if !self.editor.changes.is_empty() {
                 ui.label("Pending profile edits will be discarded.");
@@ -375,6 +464,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         if self.dsr.poll()
             && self.page == Page::Displays
@@ -385,6 +478,43 @@ impl eframe::App for App {
             self.displays.refresh();
         }
         self.poll_background(ctx);
+        self.capture_tick(ctx);
+        self.follow_foreground(ctx);
+        self.filters.tick(
+            ctx,
+            &self.capture.options,
+            self.quitting || self.updates.restarting() || self.driver.task() == Some(Task::Launch),
+        );
+        if self.highlights.tick(
+            ctx,
+            self.capture.mode() == Some(crate::capture::Mode::Replay),
+            self.capture.ready_to_save(),
+        ) && let Err(error) = self.capture.save_replay()
+        {
+            self.background.notify(
+                "Highlight unavailable",
+                &error,
+                crate::tray::Action::Capture,
+            );
+        }
+        self.overlay.poll_game(ctx, &self.driver.app);
+        self.performance_tick(ctx);
+        factors::set_restart_blocked(
+            ctx,
+            self.capture_active()
+                || self.gallery.exporting()
+                || self.overlay.saving()
+                || self.overlay.colour_preview()
+                || self.performance.tuning_busy()
+                || self.install
+                || self.driver.task().is_some()
+                || self.updates.busy()
+                || self.updates.confirm
+                || self.quitting
+                || self.want_close
+                || self.dsr.manager.active.is_some()
+                || !self.editor.changes.is_empty(),
+        );
         if !self.quitting
             && !self.want_close
             && !self.install
@@ -450,6 +580,12 @@ impl eframe::App for App {
                     }
                     Page::Presets => self.presets.show(ui, self.programs.installed(ctx)),
                     Page::Preferences => self.show_app_settings(ui),
+                    Page::Layout => self.layout_page(ui),
+                    Page::Video => self.video_page(ui),
+                    Page::Performance => self.performance_page(ui),
+                    #[cfg(feature = "ui-smoke-test")]
+                    Page::Capture if self.overlay.smoke_name().is_some() => self.smoke_overlay(ui),
+                    Page::Capture => self.capture_page(ui),
                     Page::Displays => self.displays.show(ui, &mut self.dsr),
                     Page::Backups => {
                         if self.history.show(ui, &mut self.editor) {
@@ -464,7 +600,10 @@ impl eframe::App for App {
                     }
                 }
             });
-        if self.dsr.previewing() {
+        self.layout_tick(ctx);
+        if let Some(action) = self.capture_review {
+            self.review_capture(ctx, action);
+        } else if self.dsr.previewing() {
             self.dsr.confirm(ctx);
             if !self.dsr.previewing() && self.page == Page::Displays {
                 self.displays.refresh();
@@ -485,7 +624,15 @@ impl eframe::App for App {
                 self.programs.refresh_profiles();
             }
         } else if self.install {
-            drivers::confirm(ctx, &mut self.driver, &mut self.install);
+            if self.capture_active()
+                || self.performance.tuning_busy()
+                || self.dsr.manager.active.is_some()
+            {
+                self.install = false;
+                self.driver.message=Some("Stop capture, finish GPU tuning and end active game display rules before launching the driver installer.".into());
+            } else {
+                drivers::confirm(ctx, &mut self.driver, &mut self.install);
+            }
         } else if self.updates.confirm && !self.want_close && !self.quitting {
             self.updates.confirm_restart(ctx, self.update_blocker());
         }
@@ -493,6 +640,16 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
+        self.overlay_tick(ctx);
+        if !self.overlay.gallery_open()
+            && (self.background.hidden
+                || self.page != Page::Capture
+                || self.capture_tab != capture::Tab::Gallery)
+        {
+            self.gallery.pause();
+        }
+        self.overlay
+            .sync_capture_visibility(self.driver.app.hide_overlay_in_captures);
         self.close_guard(ctx);
         self.schedule_background_checks();
         #[cfg(feature = "ui-smoke-test")]

@@ -31,7 +31,7 @@ pub fn show(ui: &mut Ui) {
         for (name, detail, uri) in [
             (
                 "NVIDIA Control Panel",
-                "Surround, PhysX, DSR factors, desktop scaling, GPU selection and video colour.",
+                "Surround, PhysX, desktop scaling, GPU selection and video colour.",
                 r"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel",
             ),
             (

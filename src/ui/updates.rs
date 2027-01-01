@@ -9,6 +9,7 @@ use crate::{
 use chrono::Local;
 use eframe::egui::*;
 use std::{
+    cmp::Ordering,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -50,7 +51,17 @@ impl App {
     pub(super) fn update_blocker(&self) -> Option<&'static str> {
         if !self.editor.changes.is_empty() || self.editor.review {
             Some("Apply or discard pending profile changes before restarting.")
-        } else if self.dsr.scaling_pending()
+        } else if self.overlay.saving() {
+            Some("Wait for the screenshot to finish saving before restarting.")
+        } else if self.gallery.exporting() {
+            Some("Wait for the clip export to finish before restarting.")
+        } else if self.capture_active() {
+            Some("Stop recording or replay before restarting VectorPanel.")
+        } else if self.performance.tuning_busy() {
+            Some("Finish GPU tuning or fan boost before restarting VectorPanel.")
+        } else if self.overlay.colour_preview()
+            || self.layout_pending()
+            || self.dsr.scaling_pending()
             || self.dsr.previewing()
             || self.displays.preview.is_some()
             || self.displays.color.previewing()
@@ -322,13 +333,12 @@ impl Updates {
                         None if driver.error.is_some() => {
                             badge(ui, "Needs attention", Tone::Warning)
                         }
-                        None if driver.update_available() => {
-                            badge(ui, "Update available", Tone::Success)
-                        }
-                        None if driver.checked.is_some() && driver.version.is_some() => {
-                            badge(ui, "Up to date", Tone::Success)
-                        }
-                        _ => {}
+                        None => match driver.latest_comparison() {
+                            Some(Ordering::Greater) => badge(ui, "Update available", Tone::Success),
+                            Some(Ordering::Less) => badge(ui, "Newer installed", Tone::Success),
+                            Some(Ordering::Equal) => badge(ui, "Up to date", Tone::Success),
+                            None => {}
+                        },
                     }
                     right(ui, |ui| {
                         if regular(ui, "View drivers").clicked() {
@@ -347,12 +357,24 @@ impl Updates {
                     "{channel}     ·     Installed  {}",
                     driver.version.as_deref().unwrap_or("Unknown")
                 );
-                if driver.update_available()
-                    && let Some(r) = &driver.release
-                {
-                    detail.push_str(&format!("     ·     Available  {}", r.version));
+                if let Some(r) = &driver.release {
+                    detail.push_str(&format!("     ·     Latest  {}", r.version));
                 }
                 ui.label(note(detail).size(14.).color(palette(ui).dim));
+                if let Some(r) = driver.selected_release()
+                    && driver
+                        .release
+                        .as_ref()
+                        .is_some_and(|latest| latest.version != r.version)
+                    && let Some(installed) = driver.version.as_deref()
+                    && crate::drivers::compare(&r.version, installed)
+                        .is_some_and(|order| order.is_lt())
+                {
+                    ui.label(
+                        note(format!("Rollback to {} selected on Drivers.", r.version))
+                            .color(palette(ui).amber),
+                    );
+                }
                 if let Some(error) = &driver.error {
                     status(ui, error, Tone::Error);
                 }

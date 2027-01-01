@@ -1,6 +1,9 @@
 # Build the normal interactive executable even if a smoke build ran last.
+[CmdletBinding()]
+param([string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'))
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$dist = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 Push-Location -LiteralPath $root
 try {
     $manifest = Get-Content -LiteralPath Cargo.toml -Raw
@@ -8,7 +11,6 @@ try {
         throw "Could not determine the package version"
     }
     $version = $Matches[1]
-    $dist = Join-Path $root 'dist'
     $archive = Join-Path $dist "VectorPanel-$version-windows-x64.zip"
     if (Test-Path -LiteralPath "$archive.sig") {
         throw 'A signed package already exists for this version. Bump the version or archive the signed pair before rebuilding.'
@@ -29,13 +31,14 @@ try {
         Copy-Item -LiteralPath $item -Destination $folder -Force
         Join-Path $folder (Split-Path -Leaf $item)
     }
+    & (Join-Path $PSScriptRoot 'portable-readme.ps1') -Destination (Join-Path $folder 'README.md')
     Compress-Archive -LiteralPath $files -DestinationPath $archive -CompressionLevel Optimal -Force
-    # Ship only the Rust project and its reproducible build inputs. Local
+    # Ship the Rust project, native renderer source and build inputs. Local
     # captures and driver files are never part of the source distribution.
     $source = Join-Path $dist "VectorPanel-$version-source.zip"
     $inputs = @(
         '.gitignore', 'Cargo.toml', 'Cargo.lock', 'build.rs',
-        'LICENSE', 'README.md', 'THIRD_PARTY.md', 'assets', 'src', 'tools'
+        'LICENSE', 'README.md', 'THIRD_PARTY.md', 'assets', 'docs', 'extras', 'src', 'tests', 'tools'
     )
     Compress-Archive -LiteralPath $inputs -DestinationPath $source -CompressionLevel Optimal -Force
     Get-Item -LiteralPath $archive,$source | Select-Object FullName, Length

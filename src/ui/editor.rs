@@ -57,7 +57,7 @@ impl Editor {
             self.reload();
         }
     }
-    fn backup(&self, driver: &str, automatic: bool) -> anyhow::Result<()> {
+    pub(super) fn backup(&self, driver: &str, automatic: bool) -> anyhow::Result<()> {
         let Some(snapshot) = &self.current else {
             anyhow::bail!("Load a profile to back up its settings.")
         };
@@ -511,7 +511,7 @@ fn describe(spec: &Spec, value: u32) -> String {
     format!("Custom (0x{value:08X})")
 }
 
-fn current_text(spec: &Spec, s: &Setting) -> String {
+pub(super) fn current_text(spec: &Spec, s: &Setting) -> String {
     if s.implicit {
         "Driver default".into()
     } else {
