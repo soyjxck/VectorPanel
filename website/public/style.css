@@ -60,6 +60,9 @@ nav {gap:clamp(22px,2.8vw,46px)}
 nav a {position:relative;gap:5px;color:var(--sub);font-size:15px;font-weight:480;letter-spacing:-.006em}
 nav a:hover,.theme:hover {color:var(--ink)}
 nav .small {opacity:.78}
+.sponsor-link {gap:7px;color:var(--ink)}
+.sponsor-link .icon {width:17px;height:17px;color:var(--accent)}
+.sponsor-link:hover .icon {fill:currentColor}
 .actions {gap:20px}
 .icon-btn {display:grid;place-items:center;width:40px;height:40px;border-radius:50%;color:var(--sub)}
 .icon-btn:hover {background:var(--line)}
@@ -157,6 +160,15 @@ summary:hover::after,[open] summary::after {color:var(--accent)}
 .answers p {padding:0 5% 24px 0;font-size:16px;text-wrap:pretty}
 .answers a {text-decoration:underline;text-underline-offset:3px}
 code {font:500 .88em var(--mono)}
+#sponsor {background:var(--surface);border-top:1px solid var(--line)}
+.support,.support-links,.support-links a {display:flex;align-items:center}
+.support {justify-content:space-between;gap:36px;padding-block:clamp(48px,5.5vw,82px)}
+.support h2 {font-size:clamp(32px,3.1vw,46px)}
+.support p {max-width:510px;margin-top:15px;font-size:17px;text-wrap:pretty}
+.support-links {gap:14px;flex:none}
+.support-links a {gap:10px;padding:14px 18px;background:var(--paper);font-size:16px;font-weight:560;line-height:1.25;border:1px solid color-mix(in srgb,var(--line),var(--ink) 12%);border-radius:10px}
+.support-links .small {margin-left:5px;color:var(--sub)}
+.support-links a:hover {transform:translateY(-2px);border-color:var(--accent)}
 footer {border-top:1px solid var(--line);padding:48px 0}
 .foot-row {gap:28px;flex-wrap:wrap;font-size:15px;color:var(--sub)}
 .foot-row .brand {margin-right:auto;color:var(--ink);font-size:21px}
@@ -183,6 +195,7 @@ footer p {font-size:14px;margin-top:18px;color:var(--faint)}
 @media (max-width:1100px) {
   :root {--gutter:5vw}
   .nav {height:72px}
+  nav {gap:18px}
   .actions {gap:10px}
   .foot-row {gap:18px}
   .switches button {padding:22px 0;flex-direction:column;gap:9px}
@@ -196,13 +209,14 @@ footer p {font-size:14px;margin-top:18px;color:var(--faint)}
   .two-col {grid-template-columns: .8fr 1.2fr;gap:6%}
 }
 @media (max-width:900px) {
+  .support {align-items:flex-start;flex-direction:column;gap:24px}
   .foot-row .brand {width:100%}
   .brand {font-size:21px;gap:8px}
   .brand svg {width:30px}
   .repo {padding:9px;gap:0;border:0}
   .repo .icon {width:22px;height:22px}
   .repo span,.repo .small {display:none}
-  nav {gap:19px}
+  nav {gap:15px}
   .switches button+button::before {height:65%;bottom:17.5%}
   .intro p {font-size:17px}
   .hardware {left:42%;width:72vw}
@@ -258,6 +272,10 @@ footer p {font-size:14px;margin-top:18px;color:var(--faint)}
   .foot-row {font-size:14px;gap:20px}
   .foot-row .brand {width:100%;margin-bottom:6px}
   .ribbons {top:-60px;height:64vw}
+}
+@media (max-width:560px) {
+  .support-links {flex-direction:column;align-items:stretch;width:100%;gap:10px}
+  .support-links .small {margin-left:auto}
 }
 @media (max-width:520px) {
   .switches button {font-size:13px;letter-spacing:0}

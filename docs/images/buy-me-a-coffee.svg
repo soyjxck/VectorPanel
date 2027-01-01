@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="158" height="36" viewBox="0 0 158 36" role="img" aria-label="Buy Me a Coffee">
+  <rect x=".5" y=".5" width="157" height="35" rx="9" fill="#191c20" stroke="#44484d"/>
+  <path d="M13 12h18l-1-4H14zm1 2h16l-2 14H16Z" fill="#ffdd04"/>
+  <path d="M15 17q7 2 14 0m-13 6q6 1.6 12 0" fill="none" stroke="#191c20" stroke-width="2"/>
+  <text x="41" y="23" fill="#fafbfc" font-family="Arial,Helvetica,sans-serif" font-size="13" font-weight="bold">Buy Me a Coffee</text>
+</svg>

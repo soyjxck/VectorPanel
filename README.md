@@ -10,6 +10,12 @@
 </p>
 
 <p align="center">
+  <a href="https://ko-fi.com/soyjack"><img src="docs/images/ko-fi.svg" height="36" alt="Support VectorPanel on Ko-fi"></a>
+  &nbsp;
+  <a href="https://buymeacoffee.com/soyjack"><img src="docs/images/buy-me-a-coffee.svg" height="36" alt="Buy Me a Coffee"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/soyjxck/vectorpanel/releases/latest"><strong>Download for Windows x64</strong></a>
   &nbsp; · &nbsp; <a href="https://soyjxck.github.io/vectorpanel/">Website</a>
   &nbsp; · &nbsp; <a href="#getting-started">Quick start</a>

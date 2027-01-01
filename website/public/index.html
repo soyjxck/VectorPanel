@@ -49,6 +49,7 @@
       <path d="M150 0h62l-75 150H75z" fill="currentColor"/>
     </symbol>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="heart" viewBox="0 0 24 24"><path d="M12 21 3.7 12.7a5.7 5.7 0 0 1 8.3-7.8 5.7 5.7 0 0 1 8.3 7.8Z"/></symbol>
     <symbol id="right" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
     <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 1h10.4v10.4H1zm11.6 0H23v10.4H12.6zM1 12.6h10.4V23H1zm11.6 0H23V23H12.6z"/></symbol>
     <symbol id="github" viewBox="0 0 24 24">
@@ -82,6 +83,7 @@
         <a href="#games">Game presets</a>
         <a href="#faq">FAQ</a>
         <a href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md">Docs <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+        <a class="sponsor-link" href="#sponsor"><svg class="icon" aria-hidden="true"><use href="#heart"/></svg>Sponsor</a>
       </nav>
       <div class="actions">
         <button type="button" class="icon-btn theme" aria-label="Switch to light theme" title="Switch to light theme" hidden>
@@ -269,6 +271,31 @@
           <details><summary>Can I control OBS Studio from the overlay?</summary><p>Yes. Connect to OBS Studio’s local WebSocket server under Settings → Automation. Open Broadcast in the overlay to select a scene, start or stop a recording, or control a stream. Check your destination in OBS before going live.</p></details>
           <details><summary>Can I automate profile changes?</summary><p>The local CLI and MCP server can read GPU metrics, inspect profiles and preview changes. Enable review mode to send proposed edits to VectorPanel for your approval. <a href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#local-cli-and-mcp">See command examples</a>.</p></details>
           <details><summary>Where does my data go?</summary><p>Profiles, backups and recordings stay on your PC. Update checks contact GitHub or NVIDIA. Driver searches send your GPU model, operating system, release channel and language to NVIDIA.</p></details>
+        </div>
+      </div>
+    </section>
+    <section id="sponsor" aria-labelledby="sponsor-title">
+      <div class="wrap support">
+        <div>
+          <h2 id="sponsor-title">Support VectorPanel.</h2>
+          <p>VectorPanel is free and open source. If you find it useful, you can help fund development and testing.</p>
+        </div>
+        <div class="support-links">
+          <a href="https://ko-fi.com/soyjack">
+            <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M16 6h2a4.5 4.5 0 0 1 0 9h-3" fill="none" stroke="currentColor" stroke-width="2.5"/>
+              <path d="M1 5h16v9q0 5-5 5H6q-5 0-5-5Z" fill="currentColor"/>
+              <path d="M9 16c-1-1-5-3.6-5-6a2.7 2.7 0 0 1 5-1.3 2.7 2.7 0 0 1 5 1.3c0 2.4-4 5-5 6" fill="#ff5268"/>
+            </svg>Support on Ko-fi
+            <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg>
+          </a>
+          <a href="https://buymeacoffee.com/soyjack">
+            <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" stroke="#171714" stroke-width="1.2" stroke-linejoin="round">
+              <path d="M3 6h18l-1-4H4zm1 1h16l-2 15H6Z" fill="#ffdd04"/>
+              <path d="M5 10q7 2 14 0m-13 7q6 1.6 12 0" fill="none" stroke-width="2"/>
+            </svg>Buy Me a Coffee
+            <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg>
+          </a>
         </div>
       </div>
     </section>
