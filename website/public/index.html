@@ -30,15 +30,17 @@
     document.documentElement.dataset.theme = currentTheme();
   </script>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="overlay.css">
   <noscript>
     <style>
-      .switches {display:none}
+      .switches,.demo-controls,.simulation,#demo-note,.demo-heading .eyebrow {display:none!important}
       .descriptions article[hidden] {display:block!important;margin-top:36px}
       .descriptions {margin-top:48px}
     </style>
   </noscript>
   <script src="assets/games.js" defer></script>
   <script src="site.js" defer></script>
+  <script src="overlay.js" defer></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="symbols">
@@ -58,6 +60,14 @@
     <symbol id="adjust" viewBox="0 0 24 24"><path d="M2 6h4m5 0h11M2 12h12m5 0h3M2 18h6m5 0h9"/><circle cx="8.5" cy="6" r="2.35"/><circle cx="16.5" cy="12" r="2.35"/><circle cx="10.5" cy="18" r="2.35"/></symbol>
     <symbol id="graph" viewBox="0 0 24 24"><path d="M2 13h5l3-10 4 18 3-10h5"/></symbol>
     <symbol id="record" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="4.6" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="display" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 3 21 12 6 21z" fill="currentColor"/></symbol>
+    <symbol id="stop" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="currentColor" rx="2"/></symbol>
+    <symbol id="replay" viewBox="0 0 24 24"><path d="M2 3v6h6M3 8a10 10 0 1 1-.5 7M12 7v5l4 3"/></symbol>
+    <symbol id="save" viewBox="0 0 24 24"><path d="M3 3h14l4 4v14H3zM7 3v7h9V3M7 21v-7h10v7"/></symbol>
+    <symbol id="camera" viewBox="0 0 24 24"><path d="M2 6h5l2-3h6l2 3h5v15H2Z"/><circle cx="12" cy="13" r="4.5"/></symbol>
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8"/></symbol>
     <symbol id="expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
     <symbol id="cross" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
     <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
@@ -68,6 +78,7 @@
       <a class="brand" href="#top" aria-label="VectorPanel home"><svg aria-hidden="true"><use href="#mark"/></svg>VectorPanel</a>
       <nav id="links" aria-label="Main">
         <a href="#tour">App tour</a>
+        <a href="#overlay">Overlay</a>
         <a href="#games">Game presets</a>
         <a href="#faq">FAQ</a>
         <a href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md">Docs <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
@@ -111,31 +122,114 @@
           </a>
         </div>
         <div class="switches" aria-label="App features" role="group">
-          <button type="button" data-for="drivers" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#chip"/></svg><span>Drivers<small>Game Ready &amp; Studio</small></span></button>
-          <button type="button" data-for="profiles" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#adjust"/></svg><span>Game profiles<small>3D settings &amp; DLSS</small></span></button>
-          <button type="button" data-for="performance" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#graph"/></svg><span>Performance<small>Live GPU metrics</small></span></button>
-          <button type="button" data-for="capture" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#record"/></svg><span>Capture<small>Alt+Z &amp; Instant Replay</small></span></button>
+          <button type="button" data-for="drivers" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#chip"/></svg>Drivers</button>
+          <button type="button" data-for="profiles" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#adjust"/></svg>3D settings</button>
+          <button type="button" data-for="presets" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#layers"/></svg>Game presets</button>
+          <button type="button" data-for="displays" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#display"/></svg>Displays</button>
+          <button type="button" data-for="performance" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#graph"/></svg>Performance</button>
+          <button type="button" data-for="capture" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#record"/></svg>Capture</button>
         </div>
         <div class="descriptions" aria-live="polite">
           <article id="drivers">
             <h2>Pick the right driver.</h2>
-            <p>Compare Game Ready and Studio releases for your GPU. Update or roll back to an earlier version. VectorPanel checks NVIDIA’s signature before setup.</p>
+            <p>Compare Game Ready and Studio releases for your GPU. Browse up to 20 compatible versions, reinstall the current driver or roll back after a problematic update.</p>
+            <p>VectorPanel can check for updates daily. You choose when to download and install, and the app checks NVIDIA’s signature before setup.</p>
             <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#drivers">Driver guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
           </article>
           <article id="profiles" hidden>
             <h2>Tune each game.</h2>
-            <p>Set a global frame limit, then lift it for a competitive game. Choose a DLSS model for supported titles and review every change before you apply it.</p>
+            <p>Set a global frame limit, then lift it for a competitive game. Adjust latency, texture filtering and G-SYNC per program. On compatible RTX hardware, choose DLSS models and rendering scales for supported titles.</p>
+            <p>Review pending changes together. VectorPanel saves a backup before applying them and reads the settings back from the driver.</p>
             <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#3d-settings">Profile guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          </article>
+          <article id="presets" hidden>
+            <h2>Compare before you apply.</h2>
+            <p>Open a game from your library to compare its settings with recommendations for your GPU and resolution. Move the slider towards performance or quality and show only the differences.</p>
+            <p>For games with direct editing, select the changes you want. VectorPanel backs up the original configuration file before saving.</p>
+            <a class="inline" href="#games">Check your game <svg class="icon small" aria-hidden="true"><use href="#right"/></svg></a>
+          </article>
+          <article id="displays" hidden>
+            <h2>Set up every screen.</h2>
+            <p>Arrange monitors, pick the primary display and preview changes to resolution, refresh rate, GPU scaling and Adaptive Sync. You have 15 seconds to confirm before VectorPanel tries to restore the previous settings.</p>
+            <p>Save a DSR or DLDSR resolution for a game. VectorPanel can switch when it launches and restore your desktop when it closes.</p>
+            <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#display-layout-and-custom-resolutions">Display guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
           </article>
           <article id="performance" hidden>
             <h2>See what your GPU is doing.</h2>
-            <p>Follow temperature, power and memory use as you play. Add PresentMon to see frame times and FPS lows in a click-through overlay.</p>
+            <p>Follow temperature, power, clocks and memory use in a click-through overlay. Save a layout per game or move the readings to a second monitor.</p>
+            <p>Add PresentMon to track frame times and 1% lows. Export session reports to compare runs, or check which DLSS features the driver reports as active.</p>
             <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#performance">Performance guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
           </article>
           <article id="capture" hidden>
             <h2>Keep the last play.</h2>
-            <p>Record a full session and run Instant Replay together with FFmpeg. Enable Alt+Z in Settings → General to open the overlay and Alt+F10 in Capture → Shortcuts to save a clip.</p>
+            <p>Record a game window or an entire display. With FFmpeg and compatible hardware, choose H.264, HEVC or AV1 through NVENC. Save your microphone on a separate track for editing.</p>
+            <p>Run Instant Replay alongside a full recording on the same encoder. Keep the last 15 or 30 seconds, or choose a buffer from 1 to 20 minutes.</p>
             <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#recording-and-instant-replay">Capture guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          </article>
+        </div>
+      </div>
+    </section>
+    <section id="overlay" tabindex="-1" aria-labelledby="overlay-heading">
+      <div class="wrap">
+        <div class="demo-heading">
+          <div>
+            <span class="eyebrow">Interactive demo</span>
+            <h2 id="overlay-heading">The <em>Alt+Z</em> overlay.</h2>
+          </div>
+          <div class="demo-controls">
+            <button type="button" id="demo-play"><svg class="icon" aria-hidden="true"><use href="#play"/></svg><span>Play demo</span></button>
+            <button type="button" id="demo-reset" aria-label="Reset demo" title="Reset demo"><svg class="icon" aria-hidden="true"><use href="#replay"/></svg></button>
+          </div>
+        </div>
+        <noscript><a href="assets/overlay.webp"><img src="assets/overlay.webp" alt="Full Alt+Z menu with capture and performance controls" width="1370" height="938" style="width:100%;height:auto"></a></noscript>
+        <div class="simulation" role="group" aria-label="Interactive overlay simulation" aria-describedby="demo-note">
+          <img class="race" src="assets/alpine-race.webp" alt="A silver coupe on a mountain road at sunset" loading="lazy" width="1672" height="941">
+          <div class="demo-hud" aria-label="Sample performance readings" role="group">
+            <div class="hud-title">GeForce RTX 4090
+              <svg aria-hidden="true" viewBox="0 0 120 20"><polyline points="0,12 4,10 8,14 12,10 16,11 20,10 24,4 28,11 32,10 36,12 40,8 44,12 48,12 52,8 56,9 60,7 64,12 68,11 72,13 76,8 80,13 84,12 88,8 92,10 96,8 100,10 104,11 108,13 112,8 116,12 120,10"/></svg>
+            </div>
+            <div>FPS<b id="demo-fps">144.0</b></div>
+            <div>Frame time<b id="demo-frame">6.94 ms</b></div>
+            <div>1% low<b>112.4 FPS</b></div>
+            <div>GPU usage<b id="demo-load">96%</b></div>
+            <div>Temperature<b>65 °C</b></div>
+            <div>Board power<b id="demo-power">263 W</b></div>
+          </div>
+          <div class="demo-timer" hidden></div>
+          <div class="demo-menu" id="demo-menu" role="group" aria-label="VectorPanel quick menu">
+            <div class="demo-brand">
+              <svg aria-hidden="true"><use href="#mark"/></svg>VectorPanel
+              <button type="button" id="demo-close" aria-label="Close overlay menu"><svg class="icon" aria-hidden="true"><use href="#cross"/></svg></button>
+            </div>
+            <button type="button" data-action="shot"><svg class="icon" aria-hidden="true"><use href="#camera"/></svg>Screenshot<small>Save PNG</small></button>
+            <button type="button" data-action="record"><svg class="icon" aria-hidden="true"><use href="#record"/></svg><span>Record</span><small>Start</small></button>
+            <button type="button" data-action="replay"><svg class="icon" aria-hidden="true"><use href="#replay"/></svg><span>Instant replay</span><small>Off</small></button>
+            <button type="button" data-action="save" disabled><svg class="icon" aria-hidden="true"><use href="#save"/></svg>Save replay<small>Save clip</small></button>
+            <button type="button" data-action="stats" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#graph"/></svg>Statistics<small>On</small></button>
+            <button type="button" data-action="mic" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#mic"/></svg>Microphone<small>Off</small></button>
+          </div>
+          <button type="button" id="demo-open" aria-controls="demo-menu" hidden><svg aria-hidden="true"><use href="#mark"/></svg>Open menu <kbd>Alt+Z</kbd></button>
+          <div class="demo-notice" role="status"></div>
+        </div>
+        <div class="demo-caption">
+          <p id="demo-note">Try the controls or play the demo. Readings are simulated. Nothing on your device is recorded.</p>
+          <a class="inline" id="full-menu" href="assets/overlay.webp" aria-haspopup="dialog">View full menu <svg class="icon small" aria-hidden="true"><use href="#expand"/></svg></a>
+        </div>
+        <div class="overlay-features">
+          <article>
+            <h3>Open the menu in a game</h3>
+            <p>Enable Alt+Z under Settings → General. Pick a window or display in Capture, then open the menu over a windowed or borderless game. The menu takes focus and can pause play.</p>
+            <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#altz-overlay">Set up the overlay <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          </article>
+          <article>
+            <h3>Catch a highlight</h3>
+            <p>Set up FFmpeg and start Instant Replay. Enable Alt+F10 in Capture → Shortcuts to save a clip, or set up automatic saves for events like a Counter-Strike 2 multikill or a Dota 2 assist.</p>
+            <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/game-highlights.md">Supported games and events <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          </article>
+          <article>
+            <h3>Edit the clip in Gallery</h3>
+            <p>Scrub the timeline, switch audio tracks and trim an MKV at keyframes without re-encoding. Export a precise SDR cut as MP4 or turn up to 30 seconds into a GIF. The original stays intact.</p>
+            <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#gallery-and-highlights">Explore Gallery <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
           </article>
         </div>
       </div>
@@ -171,6 +265,9 @@
           <details><summary>Does it install driver updates automatically?</summary><p>You choose when to download and install each update. You can turn off automatic checks in Settings under Updates &amp; notifications.</p></details>
           <details><summary>Which games support the overlay?</summary><p>Use windowed or borderless mode, including in DirectX 12 and Vulkan games. Exclusive fullscreen may hide the overlay. Opening the menu takes focus and can pause a game.</p></details>
           <details><summary>What do I need to record gameplay?</summary><p>Download <a href="https://ffmpeg.org/download.html#build-windows">FFmpeg for Windows</a> and select its executable under Capture → Recording. SDR screenshots work without FFmpeg. Frame timing uses a separate tool, <a href="https://github.com/GameTechDev/PresentMon/releases/tag/v2.5.1">PresentMon 2.5.1 x64</a>.</p></details>
+          <details><summary>Can I preview filters without recording them?</summary><p>Yes. In <a href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#game-filters">Game filters</a>, select your game window and adjust colour, sharpness or grain. Start a live preview and leave Apply to captures off to keep the original look in clips. Save up to three looks per game.</p></details>
+          <details><summary>Can I control OBS Studio from the overlay?</summary><p>Yes. Connect to OBS Studio’s local WebSocket server under Settings → Automation. Open Broadcast in the overlay to select a scene, start or stop a recording, or control a stream. Check your destination in OBS before going live.</p></details>
+          <details><summary>Can I automate profile changes?</summary><p>The local CLI and MCP server can read GPU metrics, inspect profiles and preview changes. Enable review mode to send proposed edits to VectorPanel for your approval. <a href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#local-cli-and-mcp">See command examples</a>.</p></details>
           <details><summary>Where does my data go?</summary><p>Profiles, backups and recordings stay on your PC. Update checks contact GitHub or NVIDIA. Driver searches send your GPU model, operating system, release channel and language to NVIDIA.</p></details>
         </div>
       </div>

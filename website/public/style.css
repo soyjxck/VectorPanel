@@ -96,12 +96,10 @@ p {font-size:18px;line-height:1.55;letter-spacing:-.004em;color:var(--sub)}
 #tour {position:relative;isolation:isolate;scroll-margin-top:32px}
 .features {padding-bottom:clamp(80px,8vw,122px)}
 .preview {width:min(88%,986px);margin-inline:auto}
-.switches {display:grid;grid-template-columns:repeat(4,1fr);margin:clamp(44px,5.2vw,76px) 0 50px;position:relative;border-block:1px solid var(--line)}
-.switches button {display:flex;align-items:center;gap:18px;text-align:left;padding:32px 12px 32px 12%;position:relative;color:var(--sub);line-height:1.35;font-weight:540;letter-spacing:-.014em;font-size:clamp(17px,1.4vw,21px)}
-.switches button:first-child {padding-left:0}
+.switches {display:grid;grid-template-columns:repeat(6,1fr);margin:clamp(40px,4.6vw,68px) 0 50px;position:relative;border-block:1px solid var(--line)}
+.switches button {display:flex;align-items:center;justify-content:center;gap:11px;padding:29px 0;position:relative;color:var(--sub);line-height:1.35;font-weight:540;letter-spacing:-.014em;font-size:clamp(15px,1.2vw,18px)}
 .switches button+button::before {position:absolute;content:"";left:0;width:1px;height:42%;background:var(--line)}
-.switches .icon {width:30px;height:30px;stroke-width:1.42}
-.switches small {display:block;color:var(--faint);font-weight:400;font-size:14px;letter-spacing:0;margin-top:5px}
+.switches .icon {width:24px;height:24px;stroke-width:1.5}
 .switches button[aria-pressed=true],.switches button:hover {color:var(--ink)}
 .switches button[aria-pressed=true] svg,.switches button:hover svg {color:var(--accent)}
 .switches button[aria-pressed=true]::after {content:"";position:absolute;left:0;right:0;height:2px;top:-1px;background:var(--accent)}
@@ -113,7 +111,8 @@ h2+p {margin-top:23px;max-width:465px}
 .inline svg {color:var(--accent)}
 .descriptions {text-align:center}
 .descriptions h2 {font-size:clamp(35px,3.7vw,54px)}
-.descriptions p {margin-inline:auto;max-width:620px;text-wrap:pretty}
+.descriptions p {margin-inline:auto;max-width:700px;text-wrap:pretty}
+.descriptions p+p {margin-top:12px}
 .descriptions .inline {margin-inline:auto}
 .screen {position:relative;width:100%;display:block;overflow:hidden;cursor:zoom-in;border-radius:14px;background:#0b0c0d;
   box-shadow:0 0 0 1px #ffffff30,0 0 0 9px #20231feb,0 0 0 10px #ffffff26,0 24px 64px -12px #000b}
@@ -131,9 +130,9 @@ h2+p {margin-top:23px;max-width:465px}
 :root:has(dialog[open]) {overflow:hidden}
 
 .two-col {display:grid;grid-template-columns:.87fr 1.13fr;gap:8%;align-items:start;padding-block:clamp(80px,8vw,120px)}
-#games {background:var(--surface);border-block:1px solid var(--line)}
+#games {border-bottom:1px solid var(--line)}
 #games .two-col {align-items:center}
-.catalogue {background:var(--paper);border-radius:18px;border:1px solid var(--line);padding:23px 26px;box-shadow:0 12px 48px #0000000a}
+.catalogue {background:var(--surface);border-radius:18px;border:1px solid var(--line);padding:23px 26px;box-shadow:0 12px 48px #0000000a}
 .search,.filters,.filters label,#results li,summary {display:flex;align-items:center}
 .search {border-bottom:1px solid var(--line);gap:13px;padding-bottom:17px}
 .search:focus-within {border-color:var(--accent)}
@@ -186,9 +185,7 @@ footer p {font-size:14px;margin-top:18px;color:var(--faint)}
   .nav {height:72px}
   .actions {gap:10px}
   .foot-row {gap:18px}
-  .switches button {padding:26px 5px 26px 8%;gap:13px}
-  .switches .icon {width:26px;height:26px}
-  .switches small {font-size:13px}
+  .switches button {padding:22px 0;flex-direction:column;gap:9px}
   .intro {padding-block:68px 78px}
   h1 {font-size:6.8vw}
   .intro p {max-width:43vw}
@@ -206,10 +203,7 @@ footer p {font-size:14px;margin-top:18px;color:var(--faint)}
   .repo .icon {width:22px;height:22px}
   .repo span,.repo .small {display:none}
   nav {gap:19px}
-  .switches button {display:block;padding:23px 4px 23px 14%;font-size:17px}
-  .switches button svg {margin-bottom:10px}
   .switches button+button::before {height:65%;bottom:17.5%}
-  .switches small {font-size:12px}
   .intro p {font-size:17px}
   .hardware {left:42%;width:72vw}
   .buttons {gap:18px;margin-top:27px}
@@ -247,11 +241,12 @@ footer p {font-size:14px;margin-top:18px;color:var(--faint)}
   .screen {border-radius:9px}
   .enlarge {opacity:1;width:30px;height:30px;inset:auto 8px 8px auto}
   .enlarge svg {width:15px;height:15px}
-  .switches {margin:44px 0 36px}
-  .switches button,.switches button:first-child {padding:21px 0;text-align:center;line-height:1.2;font-size:14px}
-  .switches button .icon {margin:0 auto 10px;width:23px;height:23px}
+  .switches {margin:44px 0 36px;grid-template-columns:repeat(3,minmax(0,1fr))}
+  .switches button {padding:16px 0;line-height:1.2;font-size:14px}
+  .switches button:nth-child(n+4) {border-top:1px solid var(--line)}
+  .switches button:nth-child(4)::before {display:none}
+  .switches button .icon {width:23px;height:23px}
   .switches button+button::before {height:42%;bottom:29%}
-  .switches small {display:none}
   .two-col {grid-template-columns:1fr;padding-block:65px;gap:34px}
   h2 {font-size:clamp(36px,8vw,46px)}
   h2+p {margin-top:16px}
@@ -265,7 +260,7 @@ footer p {font-size:14px;margin-top:18px;color:var(--faint)}
   .ribbons {top:-60px;height:64vw}
 }
 @media (max-width:520px) {
-  .switches button,.switches button:first-child {font-size:12px;letter-spacing:0;min-width:0}
+  .switches button {font-size:13px;letter-spacing:0}
   .switches {margin-inline:-8px}
   .intro {padding-top:42px;padding-bottom:73vw}
   h1 {font-size:12.1vw}
@@ -285,7 +280,7 @@ footer p {font-size:14px;margin-top:18px;color:var(--faint)}
 @media (max-width:365px) {
   .brand {font-size:19px}
   .brand svg {width:27px}
-  .switches button,.switches button:first-child {font-size:11px}
+  .switches button {font-size:12px}
   .actions {gap:0}
   .foot-row .download {margin-right:0}
   .foot-row {gap:11px;font-size:13px}

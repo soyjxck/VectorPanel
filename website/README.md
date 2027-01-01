@@ -4,6 +4,12 @@ Open [public/index.html](public/index.html) in a browser to preview the site. Al
 
 The site follows the system theme until a visitor chooses one in the header. Use `?theme=dark` or `?theme=light` to preview a theme without changing the saved choice. Each feature in the tour uses a pair of matching app screenshots.
 
+## Overlay demo
+
+Open [the demo](public/index.html#overlay) and select **Play demo** or use the controls directly. The guided sequence starts replay, starts a recording, saves a clip and stops recording while replay continues. **Reset demo** clears the session. Alt+Z works while focus is inside the demo if the browser receives the shortcut.
+
+The demo uses a generated racing still and simulated statistics. It has no screen, audio or hardware access. **View full menu** shows the app’s actual menu from the `MenuHome` smoke test in the current theme. Refresh both screenshots if the desktop menu changes.
+
 ## Publish on GitHub Pages
 
 1. In [Settings → Pages](https://github.com/soyjxck/vectorpanel/settings/pages), set **Build and deployment → Source** to **GitHub Actions**.

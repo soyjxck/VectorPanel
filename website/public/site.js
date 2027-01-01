@@ -70,15 +70,22 @@ const viewer = $('#viewer');
 const screenDescriptions = {
   drivers: screenImage.alt,
   profiles: '3D settings with a frame limit, VSync and power management options',
+  presets: 'Cyberpunk 2077’s Balanced community preset compared with the suggested settings, with five changes selected',
+  displays: 'Display layout showing GPU scaling options and aspect ratio selected at 3840 × 2160, 120 Hz',
   performance: 'Overlay setup showing frame times, GPU usage and temperature options',
   capture: 'Capture settings with automatic highlights for Counter-Strike 2, Dota 2 and game logs',
+  overlay: 'VectorPanel’s full Alt+Z menu with capture, statistics, game filters, Gallery, OBS and Assistant controls',
 };
-function showScreen(key) {
+function screenshotPath(key) {
   const name = root.dataset.theme === 'light' ? key + '-light' : key;
+  return 'assets/' + name + '.webp';
+}
+function showScreen(key) {
   screenImage.alt = screenDescriptions[key];
-  screenImage.src = 'assets/' + name + '.webp';
+  screenImage.src = screenshotPath(key);
   $('.screen').href = screenImage.src;
-  if (viewer.open) viewer.querySelector('img').src = screenImage.src;
+  $('#full-menu').href = screenshotPath('overlay');
+  if (viewer.open) viewer.querySelector('img').src = screenshotPath(viewer.dataset.screen);
 }
 paintTheme();
 
@@ -109,15 +116,19 @@ tour.addEventListener('keydown', event => {
   next.focus();
   selectFeature(next);
 });
-$('.screen').addEventListener('click', event => {
+function openScreenshot(event) {
   if (event.ctrlKey || event.metaKey || !viewer.showModal) return;
   event.preventDefault();
+  const key = event.currentTarget.id === 'full-menu' ? 'overlay' : tour.querySelector('[aria-pressed=true]').dataset.for;
+  viewer.dataset.screen = key;
   const image = viewer.querySelector('img');
-  image.src = screenImage.src;
-  image.alt = screenImage.alt;
+  image.src = event.currentTarget.href;
+  image.alt = screenDescriptions[key];
   viewer.showModal();
   viewer.querySelector('.pan').scrollTo(0, 0);
-});
+}
+$('.screen').addEventListener('click', openScreenshot);
+$('#full-menu').addEventListener('click', openScreenshot);
 viewer.addEventListener('click', event => {
   if (event.target === viewer) viewer.close();
 });
