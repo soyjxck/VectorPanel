@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/soyjxck/vectorpanel/releases/latest"><strong>Download for Windows x64</strong></a>
+  &nbsp; · &nbsp; <a href="https://soyjxck.github.io/vectorpanel/">Website</a>
   &nbsp; · &nbsp; <a href="#getting-started">Quick start</a>
   &nbsp; · &nbsp; <a href="docs/guide.md">User guide</a>
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a>

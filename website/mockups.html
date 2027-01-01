@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VectorPanel · Website mockups</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; font: 14px/1.45 var(--font-sans,system-ui,sans-serif); color:var(--foreground,CanvasText) }
+    main { max-width: 1280px; margin:auto }
+    .options, .choices, button, figcaption { display:flex; align-items:center }
+    .options { justify-content:space-between; gap:6px; margin:6px 0 17px }
+    .choices { gap:2px; padding:3px; border:1px solid var(--border,#81818150); border-radius:10px }
+    button { color:inherit; font:inherit; font-weight:500; font-size:12px; gap:6px; background:none; border:none; border-radius:6px; padding:6px 11px; cursor:pointer }
+    button[aria-pressed=true] { background:var(--secondary,#91919129); color:var(--secondary-foreground,inherit) }
+    button svg { width:15px; height:15px; stroke:currentColor; stroke-width:1.6; fill:none; stroke-linecap:round }
+    .grid { display:grid; grid-template-columns:1fr; gap:24px }
+    figure { margin:0; min-width:0 }
+    figcaption { font-weight:550; gap:10px; margin-bottom:9px; letter-spacing:-.012em }
+    figcaption span { font:12px var(--font-mono,monospace); color:var(--muted-foreground,#808080) }
+    .viewport { position:relative; border-radius:var(--radius,12px); overflow:hidden; outline:1px solid var(--border,#8181814a); aspect-ratio:1280 / 820; }
+    iframe { position:absolute; top:0; left:0; border:0; transform-origin:0 0; width:1280px; height:820px; }
+    [data-device=phone] .grid { grid-template-columns:1fr 1fr; gap:16px; max-width:796px; margin:auto }
+    [data-device=phone] .viewport { aspect-ratio:390 / 844; border-radius:20px }
+    [data-device=phone] iframe { width:390px; height:844px }
+    .tip { color:var(--muted-foreground,#777); font-size:12px }
+    @media(max-width:540px) {
+      [data-device=phone] .grid { grid-template-columns:1fr; max-width:390px }
+      .tip { font-size:11px; max-width:124px }
+      button { padding:5px 8px }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="options">
+      <div class="choices" role="group" aria-label="Screen size">
+        <button type="button" data-mode="desktop" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></svg>Desktop</button>
+        <button type="button" data-mode="phone" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="1.5" width="13" height="21" rx="3"/><path d="M11 19h2"/></svg>Phone</button>
+      </div>
+      <span class="tip">Scroll inside each preview</span>
+    </div>
+    <div class="grid">
+      <figure>
+        <figcaption><span>01</span>Hardware</figcaption>
+        <div class="viewport"><iframe title="Hardware, dark theme" src="public/index.html?theme=dark"></iframe></div>
+      </figure>
+      <figure>
+        <figcaption><span>02</span>Interface</figcaption>
+        <div class="viewport"><iframe title="Interface, light theme" src="public/index.html?theme=light"></iframe></div>
+      </figure>
+    </div>
+  </main>
+  <script>
+    const devices = document.querySelectorAll('[data-mode]');
+    const observer = new ResizeObserver(entries => {
+      for (const {target, contentRect} of entries) {
+        const frame = target.querySelector('iframe');
+        frame.style.transform = 'scale(' + contentRect.width / frame.offsetWidth + ')';
+      }
+    });
+    document.querySelectorAll('.viewport').forEach(v => observer.observe(v));
+    function choose(device) {
+      document.body.dataset.device = device;
+      devices.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === device)));
+    }
+    devices.forEach(b => b.addEventListener('click', () => choose(b.dataset.mode)));
+    choose(innerWidth < 540 ? 'phone' : 'desktop');
+  </script>
+</body>
+</html>

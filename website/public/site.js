@@ -1,0 +1,150 @@
+const $ = (selector) => document.querySelector(selector);
+const root = document.documentElement;
+const themeButton = $('.theme');
+const menuButton = $('.menu');
+
+// A family of curves behind the light theme's product screenshot.
+function drawRibbons() {
+  const svg = $('.ribbons svg');
+  if (svg.childElementCount) return;
+  for (let i = 0; i < 72; i++) {
+    const t = i / 71;
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    const lift = t * t * 285;
+    path.setAttribute('d', `M-40 ${210 + lift}
+      C 150 ${178 + 460*t} 265 ${660 - lift} 660 ${382 + lift/3}
+      S 1195 ${15 + 550*t} 1480 ${203 + lift}`);
+    path.setAttribute('stroke', `hsla(${82 + 12*t}, 83%, ${35 + 20*t}%, ${0.24 + 0.22*t})`);
+    svg.append(path);
+  }
+}
+function paintTheme() {
+  const light = root.dataset.theme === 'light';
+  themeButton.title = light ? 'Switch to dark theme' : 'Switch to light theme';
+  themeButton.setAttribute('aria-label', themeButton.title);
+  $('meta[name=theme-color]').content = light ? '#fafbf8' : '#08090a';
+  if (light) drawRibbons();
+}
+themeButton.hidden = false;
+themeButton.addEventListener('click', () => {
+  root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+  paintTheme();
+  try { localStorage.setItem('vp-theme', root.dataset.theme); } catch {}
+  const url = new URL(location.href);
+  if (url.searchParams.has('theme') && url.protocol === 'https:') {
+    url.searchParams.set('theme', root.dataset.theme);
+    history.replaceState(null, '', url);
+  }
+});
+paintTheme();
+
+menuButton.hidden = false;
+const menuOpen = () => menuButton.getAttribute('aria-expanded') === 'true';
+function setMenu(open) {
+  menuButton.setAttribute('aria-expanded', String(open));
+  menuButton.querySelector('path').setAttribute('d', open ? 'M4 4l16 16M20 4 4 20' : 'M2 7h20M2 16h20');
+}
+menuButton.addEventListener('click', event => {
+  setMenu(!menuOpen());
+  if (menuOpen() && !event.detail) $('#links a').focus({preventScroll:true});
+});
+document.addEventListener('click', event => {
+  if (menuOpen() && !menuButton.contains(event.target)) setMenu(false);
+});
+document.addEventListener('keydown', event => {
+  if (menuOpen() && event.key === 'Escape') {
+    setMenu(false);
+    menuButton.focus();
+  }
+});
+document.addEventListener('focusin', event => {
+  if (menuOpen() && !event.target.closest('header')) setMenu(false);
+});
+
+const tour = $('.switches');
+const screenImage = $('#screen');
+const viewer = $('#viewer');
+const screenDescriptions = {
+  drivers: screenImage.alt,
+  profiles: '3D settings with a frame limit, VSync and power management options',
+  performance: 'Overlay setup showing frame times, GPU usage and temperature options',
+  capture: 'Capture settings with automatic highlights for Counter-Strike 2, Dota 2 and game logs',
+};
+function selectFeature(control) {
+  const key = control.dataset.for;
+  for (const button of tour.children) {
+    button.setAttribute('aria-pressed', String(button === control));
+    document.getElementById(button.dataset.for).hidden = button !== control;
+  }
+  screenImage.alt = screenDescriptions[key];
+  screenImage.src = 'assets/' + key + '.webp';
+  $('.screen').href = screenImage.src;
+
+  // A visitor can reach the controls while the screenshot is still below the fold.
+  const shot = screenImage.getBoundingClientRect();
+  if (root.dataset.theme === 'dark' && shot.top > innerHeight * 0.6) {
+    tour.scrollIntoView({block: 'start'});
+  } else if (root.dataset.theme === 'light' && (shot.bottom < innerHeight * 0.25 ||
+             $('.descriptions').getBoundingClientRect().top > innerHeight * 0.8)) {
+    tour.scrollIntoView({block: 'center'});
+  }
+}
+tour.addEventListener('click', event => {
+  const control = event.target.closest('button');
+  if (control) selectFeature(control);
+});
+tour.addEventListener('keydown', event => {
+  const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const controls = Array.from(tour.children);
+  const next = controls[(controls.indexOf(event.target) + step + controls.length) % controls.length];
+  next.focus();
+  selectFeature(next);
+});
+$('.screen').addEventListener('click', event => {
+  if (event.ctrlKey || event.metaKey || !viewer.showModal) return;
+  event.preventDefault();
+  const image = viewer.querySelector('img');
+  image.src = screenImage.src;
+  image.alt = screenImage.alt;
+  viewer.showModal();
+  viewer.querySelector('.pan').scrollTo(0, 0);
+});
+viewer.addEventListener('click', event => {
+  if (event.target === viewer) viewer.close();
+});
+
+if (window.vectorPanelGames?.length) {
+  const query = $('#query');
+  const editable = $('#editable');
+  const results = $('#results');
+  query.placeholder = 'Search ' + window.vectorPanelGames.length + ' games';
+  const normalize = text => text.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]/g, '');
+  function showGames() {
+    const needle = normalize(query.value);
+    const matches = window.vectorPanelGames.filter(game =>
+      (!editable.checked || game.editable) && normalize(game.title).includes(needle));
+    $('#result-count').textContent = matches.length + (matches.length === 1 ? ' game' : ' games');
+    results.replaceChildren(...matches.map(game => {
+      const item = document.createElement('li');
+      const label = document.createElement('small');
+      label.textContent = game.editable ? 'Direct editing' : 'Guide';
+      if (game.editable) label.className = 'direct';
+      item.append(game.title, label);
+      return item;
+    }));
+    if (!matches.length) {
+      const empty = document.createElement('li');
+      empty.textContent = editable.checked
+        ? 'No matches. Try another title or include guides.'
+        : 'No matches. Try a shorter title.';
+      results.append(empty);
+    }
+    results.scrollTop = 0;
+  }
+  $('.catalogue').hidden = false;
+  query.addEventListener('input', showGames);
+  editable.addEventListener('change', showGames);
+  showGames();
+}

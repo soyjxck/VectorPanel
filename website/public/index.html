@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#08090a">
+  <title>VectorPanel — Open-source GeForce control for Windows</title>
+  <meta name="description" content="Update NVIDIA drivers, tune individual games and record gameplay with a free, open-source control panel for Windows 10 and 11. No account required.">
+  <meta property="og:title" content="VectorPanel — GeForce, on your terms.">
+  <meta property="og:description" content="A free, open-source Windows control panel for NVIDIA GeForce graphics cards.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://soyjxck.github.io/vectorpanel/">
+  <meta property="og:site_name" content="VectorPanel">
+  <meta property="og:image" content="https://soyjxck.github.io/vectorpanel/assets/drivers.webp">
+  <meta property="og:image:alt" content="VectorPanel showing Game Ready and Studio driver options">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="canonical" href="https://soyjxck.github.io/vectorpanel/">
+  <link rel="icon" href="assets/vectorpanel.svg" type="image/svg+xml">
+  <script>
+    const themeParam = new URLSearchParams(location.search).get('theme');
+    try {
+      const preferred = themeParam ?? localStorage.getItem('vp-theme');
+      if (preferred === 'light') document.documentElement.dataset.theme = 'light';
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+  <noscript>
+    <style>
+      .switches {display:none}
+      .descriptions article[hidden] {display:block!important;margin-top:36px}
+      .preview {align-self:start}
+      .features {padding-top:36px;border-top:1px solid var(--line)}
+    </style>
+  </noscript>
+  <script src="assets/games.js" defer></script>
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="symbols">
+    <symbol id="mark" viewBox="0 0 212 150">
+      <path d="M0 0h62l75 150H75z" fill="#599500"/>
+      <path d="M150 0h62l-75 150H75z" fill="currentColor"/>
+    </symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 1h10.4v10.4H1zm11.6 0H23v10.4H12.6zM1 12.6h10.4V23H1zm11.6 0H23V23H12.6z"/></symbol>
+    <symbol id="github" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M12 .75a11.5 11.5 0 0 0-3.635 22.41c.575.105.785-.25.785-.554 0-.273-.01-1.18-.016-2.142-3.196.694-3.871-1.357-3.871-1.357-.524-1.328-1.276-1.682-1.276-1.682-1.044-.714.08-.699.08-.699 1.154.081 1.76 1.184 1.76 1.184 1.026 1.758 2.692 1.25 3.347.956.104-.743.402-1.25.73-1.539-2.55-.29-5.234-1.275-5.234-5.682 0-1.256.448-2.28 1.183-3.086-.119-.29-.513-1.459.112-3.042 0 0 .965-.309 3.163 1.18a11.05 11.05 0 0 1 5.757 0c2.196-1.49 3.16-1.18 3.16-1.18.626 1.583.232 2.752.114 3.042.736.806 1.182 1.83 1.182 3.086 0 4.418-2.688 5.389-5.249 5.673.414.356.78 1.055.78 2.129 0 1.54-.015 2.78-.015 3.159 0 .307.207.665.791.553A11.5 11.5 0 0 0 12 .75Z"/>
+    </symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></symbol>
+    <symbol id="chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx=".6"/><path d="M9 2v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 19v3m6-3v3"/></symbol>
+    <symbol id="adjust" viewBox="0 0 24 24"><path d="M2 6h4m5 0h11M2 12h12m5 0h3M2 18h6m5 0h9"/><circle cx="8.5" cy="6" r="2.35"/><circle cx="16.5" cy="12" r="2.35"/><circle cx="10.5" cy="18" r="2.35"/></symbol>
+    <symbol id="graph" viewBox="0 0 24 24"><path d="M2 13h5l3-10 4 18 3-10h5"/></symbol>
+    <symbol id="record" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="4.6" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
+    <symbol id="cross" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  </svg>
+  <a href="#main" class="skip">Skip to content</a>
+  <header id="top">
+    <div class="wrap nav">
+      <a class="brand" href="#top" aria-label="VectorPanel home"><svg aria-hidden="true"><use href="#mark"/></svg>VectorPanel</a>
+      <nav id="links" aria-label="Main">
+        <a href="#tour">App tour</a>
+        <a href="#games">Game presets</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md">Docs <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+      </nav>
+      <div class="actions">
+        <button type="button" class="icon-btn theme" aria-label="Switch to light theme" title="Switch to light theme" hidden>
+          <svg class="icon night" aria-hidden="true"><use href="#sun"/></svg>
+          <svg class="icon day" aria-hidden="true"><use href="#moon"/></svg>
+        </button>
+        <a class="repo" href="https://github.com/soyjxck/vectorpanel" aria-label="VectorPanel on GitHub"><svg class="icon" aria-hidden="true"><use href="#github"/></svg><span>GitHub</span><svg aria-hidden="true" class="icon small"><use href="#arrow"/></svg></a>
+        <button type="button" class="icon-btn menu" aria-expanded="false" aria-controls="links" aria-label="Menu" hidden><svg class="icon" aria-hidden="true"><path d="M2 7h20M2 16h20"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="hardware night" aria-hidden="true">
+        <img src="assets/gpu.webp" fetchpriority="high" alt="" width="1536" height="1024">
+        <svg class="etched"><use href="#mark"/></svg>
+      </div>
+      <div class="wrap">
+        <div class="intro">
+          <a class="release" href="https://github.com/soyjxck/vectorpanel/releases/tag/v0.15.1"><span>v0.15.1</span>What's new <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          <h1 id="headline"><span class="night">GeForce,<br>on your <em>terms.</em></span><span class="day">One panel for <em>GeForce.</em></span></h1>
+          <p>Update drivers, tune games and capture gameplay with a free, open‑source control panel for Windows.</p>
+          <div class="buttons">
+            <a class="download" href="https://github.com/soyjxck/vectorpanel/releases/download/v0.15.1/VectorPanel-0.15.1-windows-x64.zip"><svg class="icon" aria-hidden="true"><use href="#windows"/></svg>Download for Windows</a>
+            <a class="more" href="#tour">Explore the app <svg class="icon" aria-hidden="true"><use href="#right"/></svg></a>
+          </div>
+          <div class="requirements"><span>Windows 10 / 11</span><span>x64</span><span>8.1 MB</span></div>
+        </div>
+      </div>
+    </section>
+    <section id="tour" aria-label="Explore VectorPanel">
+      <div class="ribbons day" aria-hidden="true"><svg viewBox="0 0 1440 650" preserveAspectRatio="none"></svg></div>
+      <div class="wrap features">
+        <div class="switches" aria-label="App features" role="group">
+          <button type="button" data-for="drivers" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#chip"/></svg><span>Drivers<small>Game Ready &amp; Studio</small></span></button>
+          <button type="button" data-for="profiles" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#adjust"/></svg><span>Game profiles<small>3D settings &amp; DLSS</small></span></button>
+          <button type="button" data-for="performance" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#graph"/></svg><span>Performance<small>Live GPU metrics</small></span></button>
+          <button type="button" data-for="capture" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#record"/></svg><span>Capture<small>Alt+Z &amp; Instant Replay</small></span></button>
+        </div>
+        <div class="descriptions" aria-live="polite">
+          <article id="drivers">
+            <span class="eyebrow">01 / Drivers</span>
+            <h2>Pick the right driver.</h2>
+            <p>Compare Game Ready and Studio releases for your GPU. Update or roll back to an earlier version. VectorPanel checks NVIDIA’s signature before setup.</p>
+            <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#drivers">Driver guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          </article>
+          <article id="profiles" hidden>
+            <span class="eyebrow">02 / Game profiles</span>
+            <h2>Tune each game.</h2>
+            <p>Set a global frame limit, then lift it for a competitive game. Choose a DLSS model for supported titles and review every change before you apply it.</p>
+            <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#3d-settings">Profile guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          </article>
+          <article id="performance" hidden>
+            <span class="eyebrow">03 / Performance</span>
+            <h2>See what your GPU is doing.</h2>
+            <p>Follow temperature, power and memory use as you play. Add PresentMon to see frame times and FPS lows in a click-through overlay.</p>
+            <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#performance">Performance guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          </article>
+          <article id="capture" hidden>
+            <span class="eyebrow">04 / Capture</span>
+            <h2>Keep the last play.</h2>
+            <p>Record a full session and run Instant Replay together with FFmpeg. Enable Alt+Z in Settings → General to open the overlay and Alt+F10 in Capture → Shortcuts to save a clip.</p>
+            <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#recording-and-instant-replay">Capture guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+          </article>
+        </div>
+        <div class="preview">
+          <a class="screen" href="assets/drivers.webp" aria-label="Enlarge the screenshot" aria-haspopup="dialog">
+            <img id="screen" src="assets/drivers.webp" alt="Drivers page showing release history and rollback options" width="1370" height="938">
+            <span class="enlarge"><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+    <section id="games">
+      <div class="wrap two-col">
+        <div>
+          <span class="eyebrow">Game presets</span>
+          <h2>Find your game.</h2>
+          <p>Browse recommendations for <span id="game-count">125</span> games offline in VectorPanel. For <span id="editable-count">18</span> titles, the app can also back up and edit your configuration files directly.</p>
+          <a href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#game-presets" class="inline">How presets work <svg aria-hidden="true" class="icon small"><use href="#arrow"/></svg></a>
+        </div>
+        <div class="catalogue" hidden>
+          <label class="search"><svg class="icon" aria-hidden="true"><use href="#search"/></svg><input type="search" id="query" placeholder="Search by game title" aria-label="Search game presets" autocomplete="off"></label>
+          <div class="filters">
+            <label><input type="checkbox" id="editable"> Direct editing only</label>
+            <span role="status" id="result-count"></span>
+          </div>
+          <ul id="results" aria-label="Matching games" tabindex="0"></ul>
+        </div>
+      </div>
+    </section>
+    <section id="faq">
+      <div class="wrap two-col">
+        <div>
+          <span class="eyebrow">FAQ</span>
+          <h2>Before you install.</h2>
+          <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md">Read the user guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+        <div class="answers">
+          <details><summary>Do I need the NVIDIA App?</summary><p>No. VectorPanel works with your installed NVIDIA display driver. You need Windows 10 or 11 x64 and a supported GeForce GPU. You can use it without an NVIDIA account.</p></details>
+          <details><summary>How do I install VectorPanel?</summary><p>Extract all five files in the Windows ZIP together. Open <code>vector-panel.exe</code> as a standard user. Windows may show an unknown publisher. The app verifies the project signature on in-app updates.</p></details>
+          <details><summary>Does it install driver updates automatically?</summary><p>You choose when to download and install each update. You can turn off automatic checks in Settings under Updates &amp; notifications.</p></details>
+          <details><summary>Which games support the overlay?</summary><p>Use windowed or borderless mode, including in DirectX 12 and Vulkan games. Exclusive fullscreen may hide the overlay. Opening the menu takes focus and can pause a game.</p></details>
+          <details><summary>What do I need to record gameplay?</summary><p>Download <a href="https://ffmpeg.org/download.html#build-windows">FFmpeg for Windows</a> and select its executable under Capture → Recording. SDR screenshots work without FFmpeg. Frame timing uses a separate tool, <a href="https://github.com/GameTechDev/PresentMon/releases/tag/v2.5.1">PresentMon 2.5.1 x64</a>.</p></details>
+          <details><summary>Where does my data go?</summary><p>Profiles, backups and recordings stay on your PC. Update checks contact GitHub or NVIDIA. Driver searches send your GPU model, operating system, release channel and language to NVIDIA.</p></details>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <div class="foot-row">
+        <a href="#top" class="brand" aria-label="VectorPanel, back to top"><svg aria-hidden="true"><use href="#mark"/></svg>VectorPanel</a>
+        <a href="https://github.com/soyjxck/vectorpanel/releases/latest">Releases</a>
+        <a href="https://github.com/soyjxck/vectorpanel/blob/main/CONTRIBUTING.md">Contribute</a>
+        <a href="https://github.com/soyjxck/vectorpanel/issues">Issues</a>
+        <a href="https://github.com/soyjxck/vectorpanel/blob/main/LICENSE">MIT License</a>
+        <a class="download" href="https://github.com/soyjxck/vectorpanel/releases/download/v0.15.1/VectorPanel-0.15.1-windows-x64.zip"><svg class="icon" aria-hidden="true"><use href="#windows"/></svg>Download for Windows</a>
+      </div>
+      <p>Built in Rust with GPUI. VectorPanel is an independent project and is unaffiliated with NVIDIA.</p>
+    </div>
+  </footer>
+  <dialog id="viewer" aria-label="Screenshot viewer">
+    <form method="dialog"><button class="icon-btn" aria-label="Close screenshot" autofocus><svg class="icon" aria-hidden="true"><use href="#cross"/></svg></button></form>
+    <div class="pan" tabindex="0" role="region" aria-label="Scrollable screenshot"><img width="1370" height="938" alt=""></div>
+  </dialog>
+</body>
+</html>
