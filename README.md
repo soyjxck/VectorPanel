@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/soyjxck/VectorPanel/releases/latest"><strong>Download for Windows x64</strong></a>
+  <a href="https://github.com/soyjxck/vectorpanel/releases/latest"><strong>Download for Windows x64</strong></a>
   &nbsp; · &nbsp; <a href="#getting-started">Quick start</a>
   &nbsp; · &nbsp; <a href="docs/guide.md">User guide</a>
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
@@ -29,11 +29,13 @@ VectorPanel works directly with the NVIDIA driver you already have. You can use 
 
 You'll need **Windows 10 or 11 x64**, a supported GeForce GPU and an installed NVIDIA display driver.
 
-1. Download `VectorPanel-<version>-windows-x64.zip` from the [latest release](https://github.com/soyjxck/VectorPanel/releases/latest). Extract all five files into a folder you can write to.
+1. Download `VectorPanel-<version>-windows-x64.zip` from the [latest release](https://github.com/soyjxck/vectorpanel/releases/latest). Extract all five files into a folder you can write to.
 2. Run `vector-panel.exe` as a standard user. Windows may show an unknown publisher. VectorPanel signs its update archives separately from Windows executable signing.
 3. Open **Games & apps** and pick a game. Choose **3D** for its driver profile or **Optimize** to compare supported in-game settings. Review the changes before applying them.
 
 **Already using VectorPanel?** Open **Updates → Download update → Update and restart**. The app verifies the signed ZIP and keeps your settings. You choose when to install each app or driver update. [How updates work](docs/guide.md#updates)
+
+**Upgrading from 0.15.0 or earlier?** If the update check fails after the repository rename, exit VectorPanel from the tray and extract the latest Windows ZIP over your existing installation once. In-app updates work again from 0.15.1 onward.
 
 ## What you can do
 
@@ -70,7 +72,7 @@ cargo build --release --locked
 .\target\release\vector-panel.exe
 ```
 
-The game catalogue is included. See the [contributor guide](CONTRIBUTING.md) for focused tests, [release guide](docs/releasing.md) for packaging and [issue tracker](https://github.com/soyjxck/VectorPanel/issues) for bugs or feature requests.
+The game catalogue is included. See the [contributor guide](CONTRIBUTING.md) for focused tests, [release guide](docs/releasing.md) for packaging and [issue tracker](https://github.com/soyjxck/vectorpanel/issues) for bugs or feature requests.
 
 ## Project and licence
 

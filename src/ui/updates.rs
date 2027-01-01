@@ -306,7 +306,7 @@ impl Updates {
                     right(ui, |ui| {
                         ui.hyperlink_to(
                             "Release notes",
-                            "https://github.com/soyjxck/VectorPanel/releases",
+                            "https://github.com/soyjxck/vectorpanel/releases",
                         );
                     });
                 });

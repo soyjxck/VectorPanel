@@ -24,7 +24,9 @@ use windows_sys::Win32::{
     System::Threading::CREATE_NO_WINDOW,
 };
 
-const REPO: &str = "soyjxck/VectorPanel";
+const REPO: &str = "soyjxck/vectorpanel";
+const WEB_PREFIX: &str = "https://github.com/";
+const API_PREFIX: &str = "https://api.github.com/repos/";
 const MAX_METADATA: u64 = 1024 * 1024;
 const MAX_ZIP: u64 = 64 * 1024 * 1024;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -92,6 +94,14 @@ fn stable(v: &str) -> Result<Version> {
     Ok(parsed)
 }
 
+// GitHub returns the current casing of the owner and repo, even for older
+// releases. The origin, tag, asset ID and filename must still match exactly.
+fn repo_url_matches(url: &str, prefix: &str, suffix: &str) -> bool {
+    url.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .is_some_and(|repo| repo.eq_ignore_ascii_case(REPO))
+}
+
 fn parse(bytes: &[u8], source: Source) -> Result<Option<Release>> {
     let data: Metadata =
         serde_json::from_slice(bytes).context("Invalid GitHub release metadata")?;
@@ -101,7 +111,7 @@ fn parse(bytes: &[u8], source: Source) -> Result<Option<Release>> {
     ensure!(
         !data.draft
             && !data.prerelease
-            && data.html_url == format!("https://github.com/{REPO}/releases/tag/{tag}"),
+            && repo_url_matches(&data.html_url, WEB_PREFIX, &format!("/releases/tag/{tag}")),
         "Expected an official stable VectorPanel release"
     );
     let name = format!("VectorPanel-{version}-windows-x64.zip");
@@ -120,13 +130,16 @@ fn parse(bytes: &[u8], source: Source) -> Result<Option<Release>> {
             matches.next().is_none()
                 && asset.state == "uploaded"
                 && asset.id != 0
-                && asset.url
-                    == format!(
-                        "https://api.github.com/repos/{REPO}/releases/assets/{}",
-                        asset.id
-                    )
-                && asset.browser_download_url
-                    == format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+                && repo_url_matches(
+                    &asset.url,
+                    API_PREFIX,
+                    &format!("/releases/assets/{}", asset.id),
+                )
+                && repo_url_matches(
+                    &asset.browser_download_url,
+                    WEB_PREFIX,
+                    &format!("/releases/download/{tag}/{name}"),
+                ),
             "Invalid or ambiguous VectorPanel asset {name}"
         );
         Ok(asset)
@@ -364,7 +377,7 @@ fn latest() -> Result<Option<Release>> {
         }
     } else {
         anyhow::anyhow!(
-            "Releases unavailable. For private updates, install GitHub CLI and sign in with access to soyjxck/VectorPanel."
+            "Releases unavailable. For private updates, install GitHub CLI and sign in with access to {REPO}."
         )
     };
     let list = match gh {
@@ -606,6 +619,35 @@ mod tests {
         signature[15] ^= 1;
         assert!(verify_signature(&key, hash.as_ref(), &signature).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn accepts_both_repository_spellings_but_preserves_release_path_case() {
+        let metadata = fixture("1.2.3").to_string();
+        for repo in [
+            "soyjxck/VectorPanel",
+            "soyjxck/vectorpanel",
+            "SOYJXCK/VectorPanel",
+        ] {
+            let body = metadata.replace(REPO, repo);
+            for source in [Source::Public, Source::GitHubCli] {
+                assert!(parse(body.as_bytes(), source).unwrap().is_some());
+            }
+        }
+        for (from, to) in [
+            (REPO, "soyjxck/vectorpanel-fork"),
+            ("/tag/v1.2.3", "/tag/V1.2.3"),
+            ("/assets/345", "/Assets/345"),
+            ("/VectorPanel-1.2.3-", "/vectorpanel-1.2.3-"),
+            (
+                "/VectorPanel-1.2.3-windows-x64.zip.sig",
+                "/VectorPanel-1.2.3-windows-x64.zip.SIG",
+            ),
+        ] {
+            let changed = metadata.replace(from, to);
+            assert_ne!(changed, metadata);
+            assert!(parse(changed.as_bytes(), Source::Public).is_err(), "{to}");
+        }
     }
 
     #[test]
