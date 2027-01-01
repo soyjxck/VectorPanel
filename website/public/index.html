@@ -18,18 +18,23 @@
   <link rel="icon" href="assets/vectorpanel.svg" type="image/svg+xml">
   <script>
     const themeParam = new URLSearchParams(location.search).get('theme');
-    try {
-      const preferred = themeParam ?? localStorage.getItem('vp-theme');
-      if (preferred === 'light') document.documentElement.dataset.theme = 'light';
-    } catch {}
+    const systemLight = matchMedia('(prefers-color-scheme: light)');
+    const validTheme = value => value === 'light' || value === 'dark';
+    let themeChoice = themeParam;
+    if (!validTheme(themeChoice)) {
+      try { themeChoice = localStorage.getItem('vp-theme'); } catch {}
+    }
+    function currentTheme() {
+      return validTheme(themeChoice) ? themeChoice : (systemLight.matches ? 'light' : 'dark');
+    }
+    document.documentElement.dataset.theme = currentTheme();
   </script>
   <link rel="stylesheet" href="style.css">
   <noscript>
     <style>
       .switches {display:none}
       .descriptions article[hidden] {display:block!important;margin-top:36px}
-      .preview {align-self:start}
-      .features {padding-top:36px;border-top:1px solid var(--line)}
+      .descriptions {margin-top:48px}
     </style>
   </noscript>
   <script src="assets/games.js" defer></script>
@@ -79,14 +84,14 @@
   </header>
   <main id="main">
     <section class="hero" aria-labelledby="headline">
-      <div class="hardware night" aria-hidden="true">
+      <div class="hardware" aria-hidden="true">
         <img src="assets/gpu.webp" fetchpriority="high" alt="" width="1536" height="1024">
         <svg class="etched"><use href="#mark"/></svg>
       </div>
       <div class="wrap">
         <div class="intro">
           <a class="release" href="https://github.com/soyjxck/vectorpanel/releases/tag/v0.15.1"><span>v0.15.1</span>What's new <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
-          <h1 id="headline"><span class="night">GeForce,<br>on your <em>terms.</em></span><span class="day">One panel for <em>GeForce.</em></span></h1>
+          <h1 id="headline">GeForce,<br>on your <em>terms.</em></h1>
           <p>Update drivers, tune games and capture gameplay with a free, open‑source control panel for Windows.</p>
           <div class="buttons">
             <a class="download" href="https://github.com/soyjxck/vectorpanel/releases/download/v0.15.1/VectorPanel-0.15.1-windows-x64.zip"><svg class="icon" aria-hidden="true"><use href="#windows"/></svg>Download for Windows</a>
@@ -97,8 +102,14 @@
       </div>
     </section>
     <section id="tour" aria-label="Explore VectorPanel">
-      <div class="ribbons day" aria-hidden="true"><svg viewBox="0 0 1440 650" preserveAspectRatio="none"></svg></div>
+      <div class="ribbons" aria-hidden="true"><svg viewBox="0 0 1440 650" preserveAspectRatio="none"></svg></div>
       <div class="wrap features">
+        <div class="preview">
+          <a class="screen" href="assets/drivers.webp" aria-label="Enlarge the screenshot" aria-haspopup="dialog">
+            <img id="screen" src="assets/drivers.webp" loading="lazy" alt="Drivers page showing release history and rollback options" width="1370" height="938">
+            <span class="enlarge"><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></span>
+          </a>
+        </div>
         <div class="switches" aria-label="App features" role="group">
           <button type="button" data-for="drivers" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#chip"/></svg><span>Drivers<small>Game Ready &amp; Studio</small></span></button>
           <button type="button" data-for="profiles" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#adjust"/></svg><span>Game profiles<small>3D settings &amp; DLSS</small></span></button>
@@ -107,35 +118,25 @@
         </div>
         <div class="descriptions" aria-live="polite">
           <article id="drivers">
-            <span class="eyebrow">01 / Drivers</span>
             <h2>Pick the right driver.</h2>
             <p>Compare Game Ready and Studio releases for your GPU. Update or roll back to an earlier version. VectorPanel checks NVIDIA’s signature before setup.</p>
             <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#drivers">Driver guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
           </article>
           <article id="profiles" hidden>
-            <span class="eyebrow">02 / Game profiles</span>
             <h2>Tune each game.</h2>
             <p>Set a global frame limit, then lift it for a competitive game. Choose a DLSS model for supported titles and review every change before you apply it.</p>
             <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#3d-settings">Profile guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
           </article>
           <article id="performance" hidden>
-            <span class="eyebrow">03 / Performance</span>
             <h2>See what your GPU is doing.</h2>
             <p>Follow temperature, power and memory use as you play. Add PresentMon to see frame times and FPS lows in a click-through overlay.</p>
             <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#performance">Performance guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
           </article>
           <article id="capture" hidden>
-            <span class="eyebrow">04 / Capture</span>
             <h2>Keep the last play.</h2>
             <p>Record a full session and run Instant Replay together with FFmpeg. Enable Alt+Z in Settings → General to open the overlay and Alt+F10 in Capture → Shortcuts to save a clip.</p>
             <a class="inline" href="https://github.com/soyjxck/vectorpanel/blob/main/docs/guide.md#recording-and-instant-replay">Capture guide <svg class="icon small" aria-hidden="true"><use href="#arrow"/></svg></a>
           </article>
-        </div>
-        <div class="preview">
-          <a class="screen" href="assets/drivers.webp" aria-label="Enlarge the screenshot" aria-haspopup="dialog">
-            <img id="screen" src="assets/drivers.webp" alt="Drivers page showing release history and rollback options" width="1370" height="938">
-            <span class="enlarge"><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></span>
-          </a>
         </div>
       </div>
     </section>

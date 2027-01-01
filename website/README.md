@@ -1,6 +1,8 @@
 # VectorPanel website
 
-Open [public/index.html](public/index.html) in a browser to preview the site. All assets are bundled. No build step is required. [Compare both layouts](mockups.html) at desktop and phone sizes.
+Open [public/index.html](public/index.html) in a browser to preview the site. All assets are bundled. No build step is required. [Compare both themes](mockups.html) at desktop and phone sizes.
+
+The site follows the system theme until a visitor chooses one in the header. Use `?theme=dark` or `?theme=light` to preview a theme without changing the saved choice. Each feature in the tour uses a pair of matching app screenshots.
 
 ## Publish on GitHub Pages
 

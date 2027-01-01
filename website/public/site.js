@@ -3,10 +3,9 @@ const root = document.documentElement;
 const themeButton = $('.theme');
 const menuButton = $('.menu');
 
-// A family of curves behind the light theme's product screenshot.
+// A family of curves behind the product screenshot.
 function drawRibbons() {
   const svg = $('.ribbons svg');
-  if (svg.childElementCount) return;
   for (let i = 0; i < 72; i++) {
     const t = i / 71;
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
@@ -19,15 +18,20 @@ function drawRibbons() {
   }
 }
 function paintTheme() {
+  root.dataset.theme = currentTheme();
   const light = root.dataset.theme === 'light';
   themeButton.title = light ? 'Switch to dark theme' : 'Switch to light theme';
   themeButton.setAttribute('aria-label', themeButton.title);
   $('meta[name=theme-color]').content = light ? '#fafbf8' : '#08090a';
-  if (light) drawRibbons();
+  showScreen($('.switches [aria-pressed=true]').dataset.for);
 }
+drawRibbons();
 themeButton.hidden = false;
+systemLight.addEventListener('change', () => {
+  if (!validTheme(themeChoice)) paintTheme();
+});
 themeButton.addEventListener('click', () => {
-  root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+  themeChoice = root.dataset.theme === 'dark' ? 'light' : 'dark';
   paintTheme();
   try { localStorage.setItem('vp-theme', root.dataset.theme); } catch {}
   const url = new URL(location.href);
@@ -36,7 +40,6 @@ themeButton.addEventListener('click', () => {
     history.replaceState(null, '', url);
   }
 });
-paintTheme();
 
 menuButton.hidden = false;
 const menuOpen = () => menuButton.getAttribute('aria-expanded') === 'true';
@@ -70,22 +73,26 @@ const screenDescriptions = {
   performance: 'Overlay setup showing frame times, GPU usage and temperature options',
   capture: 'Capture settings with automatic highlights for Counter-Strike 2, Dota 2 and game logs',
 };
+function showScreen(key) {
+  const name = root.dataset.theme === 'light' ? key + '-light' : key;
+  screenImage.alt = screenDescriptions[key];
+  screenImage.src = 'assets/' + name + '.webp';
+  $('.screen').href = screenImage.src;
+  if (viewer.open) viewer.querySelector('img').src = screenImage.src;
+}
+paintTheme();
+
 function selectFeature(control) {
   const key = control.dataset.for;
   for (const button of tour.children) {
     button.setAttribute('aria-pressed', String(button === control));
     document.getElementById(button.dataset.for).hidden = button !== control;
   }
-  screenImage.alt = screenDescriptions[key];
-  screenImage.src = 'assets/' + key + '.webp';
-  $('.screen').href = screenImage.src;
+  showScreen(key);
 
-  // A visitor can reach the controls while the screenshot is still below the fold.
+  // Keep the controls and the updated screenshot together when scrolling past the tour.
   const shot = screenImage.getBoundingClientRect();
-  if (root.dataset.theme === 'dark' && shot.top > innerHeight * 0.6) {
-    tour.scrollIntoView({block: 'start'});
-  } else if (root.dataset.theme === 'light' && (shot.bottom < innerHeight * 0.25 ||
-             $('.descriptions').getBoundingClientRect().top > innerHeight * 0.8)) {
+  if (shot.bottom < innerHeight * 0.3) {
     tour.scrollIntoView({block: 'center'});
   }
 }
