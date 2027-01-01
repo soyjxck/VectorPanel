@@ -1,13 +1,20 @@
-<p align="center">
-  <img src="docs/images/vectorpanel.svg" width="80" height="80" alt="">
-</p>
-
-<h1 align="center">VectorPanel</h1>
+<p align="center"><a href="https://soyjxck.github.io/vectorpanel/"><img src=".github/project-header.svg" width="100%" alt="VectorPanel — GeForce drivers and graphics settings"></a></p>
 
 <p align="center">
   <strong>A native Windows control panel for GeForce GPUs, built in Rust.</strong><br>
   Update drivers, tune each game and save your best moments with Alt+Z.
 </p>
+
+<div align="center">
+
+[![Latest version](https://img.shields.io/github/v/release/soyjxck/vectorpanel?include_prereleases&sort=date&label=version&color=3875bf&labelColor=282C34)](https://github.com/soyjxck/vectorpanel/releases)
+[![Total release asset downloads](https://img.shields.io/github/downloads/soyjxck/vectorpanel/total?label=downloads&color=2278c4&labelColor=282C34)](https://github.com/soyjxck/vectorpanel/releases)
+[![GitHub stars](https://img.shields.io/github/stars/soyjxck/vectorpanel?style=flat&label=stars&color=e7ac3b&labelColor=282C34)](https://github.com/soyjxck/vectorpanel/stargazers)
+[![Open issues](https://img.shields.io/github/issues/soyjxck/vectorpanel?label=issues&color=8658bb&labelColor=282C34)](https://github.com/soyjxck/vectorpanel/issues)
+[![license MIT](https://img.shields.io/badge/license-MIT-298168?labelColor=282C34)](LICENSE)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?labelColor=282C34)](https://github.com/soyjxck/vectorpanel/releases)
+
+</div>
 
 <p align="center">
   <a href="https://ko-fi.com/soyjack"><img src="docs/images/ko-fi.svg" height="36" alt="Support VectorPanel on Ko-fi"></a>
