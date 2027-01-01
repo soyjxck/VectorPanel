@@ -96,7 +96,7 @@ pub(super) fn list(review: bool) -> Vec<Value> {
     );
     add(
         "capture_status",
-        "Read the running VectorPanel instance's capture mode, replay readiness, microphone setting and HUD state. No media or paths are returned.",
+        "Read the running VectorPanel instance's capture mode (idle, record, replay or both), replay readiness, microphone setting and HUD state. No media or paths are returned.",
         json!({}),
         &[],
     );

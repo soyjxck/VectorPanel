@@ -1,7 +1,21 @@
+mod calibration;
+
 use super::theme::*;
-use crate::layout::{self, CustomMode, Monitor, Preview, Region, Timing};
+use crate::layout::{
+    self, AdaptiveSync, CustomMode, Monitor, Preview, Region, Scaling, ScalingState, Signal, Timing,
+};
 use eframe::egui::*;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Arrange,
+    Custom,
+    Scaling,
+    Calibration,
+    Sync,
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -11,7 +25,11 @@ pub(super) struct State {
     anchor: usize,
     draft: Vec<Region>,
     drag: Option<Drag>,
-    custom_tab: bool,
+    tab: Tab,
+    scaling: Option<Result<(ScalingState, Scaling), String>>,
+    signal: Option<Signal>,
+    calibration: calibration::Panel,
+    sync: Option<Result<(AdaptiveSync, bool), String>>,
     custom: Option<CustomMode>,
     checked: Option<String>,
     message: Option<(String, Tone)>,
@@ -49,6 +67,23 @@ impl super::App {
 }
 
 impl State {
+    #[cfg(feature = "ui-smoke-test")]
+    pub(super) fn next_smoke_tab(&mut self) -> bool {
+        self.tab = match self.tab {
+            Tab::Arrange => Tab::Custom,
+            Tab::Custom => Tab::Scaling,
+            Tab::Scaling => Tab::Sync,
+            Tab::Sync => Tab::Calibration,
+            Tab::Calibration => return false,
+        };
+        true
+    }
+
+    #[cfg(feature = "ui-smoke-test")]
+    pub(super) fn smoke_name(&self) -> String {
+        format!("Layout{:?}", self.tab)
+    }
+
     pub(super) fn refresh(&mut self) {
         if self.preview.is_some() {
             return;
@@ -67,7 +102,7 @@ impl State {
             .position(|s| previous.as_ref().is_some_and(|old| old.device == s.device))
             .unwrap_or(self.anchor);
         if !self.loaded && self.screens.len() == 1 {
-            self.custom_tab = true;
+            self.tab = Tab::Custom;
         }
         self.loaded = true;
         self.drag = None;
@@ -75,6 +110,13 @@ impl State {
     }
 
     fn reset_mode(&mut self) {
+        self.scaling = None;
+        self.sync = None;
+        self.calibration.reset();
+        self.signal = self
+            .screens
+            .get(self.selected)
+            .and_then(|s| Signal::read(s).ok());
         self.custom = self.screens.get(self.selected).map(|s| CustomMode {
             width: (s.rect.width as u32).clamp(640, 8192),
             height: (s.rect.height as u32).clamp(360, 8192),
@@ -113,10 +155,19 @@ impl State {
                 }
             }
         });
-        ui.horizontal(|ui| {
-            for (tab, name) in [(false, "Arrange displays"), (true, "Custom resolution")] {
-                if segment(ui, name, tab == self.custom_tab).clicked() && self.custom_tab != tab {
-                    self.custom_tab = tab;
+        ui.horizontal_wrapped(|ui| {
+            for (tab, name) in [
+                (Tab::Arrange, "Arrange displays"),
+                (Tab::Custom, "Custom resolution"),
+                (Tab::Scaling, "Scaling"),
+                (Tab::Sync, "Adaptive Sync"),
+                (Tab::Calibration, "Calibration"),
+            ] {
+                if segment(ui, name, tab == self.tab).clicked() && self.tab != tab {
+                    self.tab = tab;
+                    self.scaling = None;
+                    self.sync = None;
+                    self.calibration.reset();
                     self.drag = None;
                     if !self.screens.is_empty() {
                         self.message = None;
@@ -127,10 +178,12 @@ impl State {
         ui.add_space(6.);
         scroll(
             ui,
-            if self.custom_tab {
-                "layout-custom"
-            } else {
-                "layout-arrange"
+            match self.tab {
+                Tab::Arrange => "layout-arrange",
+                Tab::Custom => "layout-custom",
+                Tab::Scaling => "layout-scaling",
+                Tab::Calibration => "layout-calibration",
+                Tab::Sync => "layout-adaptive-sync",
             },
             |ui| {
                 if blocked {
@@ -141,11 +194,34 @@ impl State {
                     );
                 }
                 if !self.screens.is_empty() {
-                    ui.add_enabled_ui(!blocked && self.preview.is_none(), |ui| {
-                        if self.custom_tab {
-                            self.custom(ui);
-                        } else {
-                            self.arrange(ui);
+                    if let Some(signal) = self.signal {
+                        ui.label(note(format!(
+                            "{}   ·   {} × {} signal   ·   {} bpc   ·   {}",
+                            signal.connector,
+                            signal.size.0,
+                            signal.size.1,
+                            signal.bits,
+                            if signal.advanced {
+                                "Advanced colour active"
+                            } else {
+                                "SDR"
+                            }
+                        )));
+                        ui.add_space(5.);
+                    }
+                    ui.add_enabled_ui(!blocked && self.preview.is_none(), |ui| match self.tab {
+                        Tab::Arrange => self.arrange(ui),
+                        Tab::Custom => self.custom(ui),
+                        Tab::Scaling => self.scaling(ui),
+                        Tab::Sync => self.sync(ui),
+                        Tab::Calibration => {
+                            if let Some(result) = self.calibration.show(
+                                ui,
+                                &self.screens[self.selected],
+                                &mut self.message,
+                            ) {
+                                self.begin(result);
+                            }
                         }
                     });
                 }
@@ -322,6 +398,230 @@ impl State {
         }
     }
 
+    fn sync(&mut self, ui: &mut Ui) {
+        let screen = &self.screens[self.selected];
+        let result = self.sync.get_or_insert_with(|| {
+            AdaptiveSync::load(screen)
+                .map(|state| (state, state.enabled.unwrap_or(false)))
+                .map_err(|e| format!("{e:#}"))
+        });
+        let (state, choice) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                status(ui, error, Tone::Warning);
+                return;
+            }
+        };
+        let mut preview = false;
+        card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(heading("Variable refresh rate", 17.));
+                right(ui, |ui| {
+                    if state.available {
+                        badge(ui, "Available", Tone::Success);
+                    } else {
+                        badge(ui, "Unavailable", Tone::Muted);
+                    }
+                });
+            });
+            if !state.capable {
+                ui.label(note(concat!(
+                    "This display does not report variable refresh support ",
+                    "to NVIDIA."
+                )));
+                return;
+            }
+            if !state.available {
+                ui.label(note(concat!(
+                    "This monitor supports variable refresh. The current ",
+                    "display mode does not. Check the monitor settings, ",
+                    "cable and refresh rate."
+                )));
+                return;
+            }
+            if state.native {
+                ui.label(note(concat!(
+                    "NVIDIA reports a native G-SYNC display. Choose its ",
+                    "policy under 3D settings."
+                )));
+                return;
+            }
+            if !state.permitted() {
+                ui.label(note(concat!(
+                    "This mode supports variable refresh, but NVIDIA did ",
+                    "not return a readable Adaptive Sync flag. Refresh ",
+                    "while a game is running."
+                )));
+                return;
+            }
+            let current = if state.enabled == Some(true) {
+                "Allowed"
+            } else {
+                "Disabled"
+            };
+            ui.label(note(format!(
+                "Adaptive Sync   ·   {current} for this output"
+            )));
+            ui.add_space(8.);
+            rule(ui);
+            ui.add_space(8.);
+            let previous = *choice;
+            ui.horizontal(|ui| {
+                for (value, name) in [(true, "Allow"), (false, "Disable")] {
+                    if segment(ui, name, *choice == value).clicked() {
+                        *choice = value;
+                    }
+                }
+            });
+            if *choice != previous {
+                self.message = None;
+            }
+            ui.label(note(concat!(
+                "Allow lets compatible games vary this display’s ",
+                "refresh rate. Global and per-game G-SYNC policies in ",
+                "3D settings still apply."
+            )));
+            ui.label(note(concat!(
+                "This setting reports the driver’s permission. Actual ",
+                "refresh rates depend on the game. Check after changing ",
+                "modes or restarting."
+            )));
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                ui.label(note("Unconfirmed previews revert after 15 seconds."));
+                right(ui, |ui| {
+                    preview = ui
+                        .add_enabled_ui(state.enabled != Some(*choice), |ui| {
+                            primary(ui, "Preview change")
+                        })
+                        .inner
+                        .clicked();
+                });
+            });
+        });
+        if preview {
+            let result = Preview::adaptive_sync(screen.clone(), *state, *choice);
+            self.begin(result);
+        }
+    }
+
+    fn scaling(&mut self, ui: &mut Ui) {
+        let screen = &self.screens[self.selected];
+        let result = self.scaling.get_or_insert_with(|| {
+            ScalingState::load(screen)
+                .map(|state| {
+                    let initial = state.current();
+                    (state, initial)
+                })
+                .map_err(|e| format!("{e:#}"))
+        });
+        let (state, choice) = match result {
+            Ok(values) => values,
+            Err(e) => {
+                status(ui, e, Tone::Warning);
+                return;
+            }
+        };
+        let mut preview = false;
+        card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(heading("Desktop scaling", 17.));
+                right(ui, |ui| {
+                    badge(ui, "NVIDIA", Tone::Success);
+                });
+            });
+            ui.label(note(format!(
+                "Current   ·   {}   ·   {} × {} at {} Hz",
+                state.current().label(),
+                screen.rect.width,
+                screen.rect.height,
+                screen.hz()
+            )));
+            ui.add_space(10.);
+            rule(ui);
+            let before = *choice;
+            for (name, modes, description) in [
+                (
+                    "GPU",
+                    &Scaling::ALL[..4],
+                    concat!(
+                        "The GPU scales the image and sends the monitor its ",
+                        "native resolution."
+                    ),
+                ),
+                (
+                    "Balanced",
+                    &Scaling::ALL[4..],
+                    concat!(
+                        "The driver selects a supported signal close to the ",
+                        "requested resolution. Your display may finish scaling ",
+                        "it."
+                    ),
+                ),
+            ] {
+                ui.add_space(10.);
+                ui.label(heading(name, 15.));
+                ui.label(note(description));
+                ui.horizontal_wrapped(|ui| {
+                    for &mode in modes {
+                        ui.push_id(mode as u32, |ui| {
+                            if segment(ui, mode.mode(), *choice == mode).clicked() {
+                                *choice = mode;
+                            }
+                        });
+                    }
+                });
+            }
+            if *choice != before {
+                self.message = None;
+            }
+            ui.add_space(10.);
+            rule(ui);
+            ui.add_space(6.);
+            ui.label(match *choice {
+                Scaling::GpuFull | Scaling::BalancedFull => concat!(
+                    "Stretch the image to fill the screen. Objects may ",
+                    "appear wider or taller."
+                ),
+                Scaling::GpuCentered | Scaling::BalancedCentered => concat!(
+                    "Centre a smaller image without enlargement. Black ",
+                    "borders can appear."
+                ),
+                Scaling::GpuAspect | Scaling::BalancedAspect => concat!(
+                    "Keep the original proportions. Black bars can appear ",
+                    "along two edges."
+                ),
+                Scaling::Integer => concat!(
+                    "Enlarge each pixel by a whole number. NVIDIA may ",
+                    "reject this with DSR, HDR or unsupported hardware."
+                ),
+            });
+            ui.label(note(concat!(
+                "Scaling is most visible below native resolution. ",
+                "Preview applies the setting immediately and may ",
+                "briefly blank the screen."
+            )));
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                ui.label(note("Unconfirmed previews revert after 15 seconds."));
+                right(ui, |ui| {
+                    preview = ui
+                        .add_enabled_ui(*choice != state.current(), |ui| {
+                            primary(ui, "Preview scaling")
+                        })
+                        .inner
+                        .clicked();
+                });
+            });
+        });
+        if preview {
+            let result = Preview::scaling(screen.clone(), state.clone(), *choice);
+            self.begin(result);
+        }
+    }
+
     fn custom(&mut self, ui: &mut Ui) {
         let screen = &self.screens[self.selected];
         let Some(mut mode) = self.custom else {
@@ -408,7 +708,25 @@ impl State {
         ctx.request_repaint_after(Duration::from_millis(200));
         let mut decision = None;
         let closed = modal(ctx, "layout-trial", |ui| {
-            if self.custom_tab
+            if self.tab == Tab::Sync {
+                ui.label(heading("Keep this Adaptive Sync setting?", 22.));
+                if let Some(Ok((_, allow))) = &self.sync {
+                    ui.label(note(if *allow {
+                        "Allow variable refresh on this output."
+                    } else {
+                        "Disable variable refresh on this output."
+                    }));
+                }
+            } else if self.tab == Tab::Calibration {
+                ui.label(heading("Keep this calibration?", 22.));
+                ui.label(note("Check the black and white steps on the selected display. Windows may reset this adjustment when the display mode changes."));
+                calibration::steps(ui);
+            } else if self.tab == Tab::Scaling {
+                ui.label(heading("Keep this scaling mode?", 22.));
+                if let Some(Ok((_, choice))) = &self.scaling {
+                    ui.label(note(choice.label()));
+                }
+            } else if self.tab == Tab::Custom
                 && let Some(mode) = self.custom
             {
                 ui.label(heading("Save this custom resolution?", 22.));
@@ -426,10 +744,12 @@ impl State {
                 right(ui, |ui| {
                     if primary(
                         ui,
-                        if self.custom_tab {
-                            "Save mode"
-                        } else {
-                            "Keep layout"
+                        match self.tab {
+                            Tab::Custom => "Save mode",
+                            Tab::Scaling => "Keep scaling",
+                            Tab::Calibration => "Keep colours",
+                            Tab::Sync => "Keep setting",
+                            Tab::Arrange => "Keep layout",
                         },
                     )
                     .clicked()
@@ -450,10 +770,24 @@ impl State {
             .take()
             .unwrap()
             .finish(!closed && decision == Some(true));
+        if self.tab == Tab::Calibration && matches!(result, Ok(true)) {
+            self.calibration.remember();
+        }
         self.refresh();
         if self.message.is_none() || result.is_err() {
             self.message = Some(match result {
-                Ok(true) if self.custom_tab => (
+                Ok(true) if self.tab == Tab::Scaling => {
+                    ("Scaling saved and verified.".to_owned(), Tone::Success)
+                }
+                Ok(true) if self.tab == Tab::Calibration => (
+                    "Calibration verified for the current desktop session.".to_owned(),
+                    Tone::Success,
+                ),
+                Ok(true) if self.tab == Tab::Sync => (
+                    "Adaptive Sync setting verified for this output.".to_owned(),
+                    Tone::Success,
+                ),
+                Ok(true) if self.tab == Tab::Custom => (
                     "Custom resolution saved for this monitor and output.".to_owned(),
                     Tone::Success,
                 ),

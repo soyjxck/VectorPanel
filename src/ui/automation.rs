@@ -15,14 +15,18 @@ impl super::App {
         let (label, available) = match action {
             ReviewRecord => (
                 "Start recording",
-                !self.capture_active() && self.capture.configured(),
+                !self.capture.mode().is_some_and(Mode::recording)
+                    && self.capture.configured()
+                    && self.capture.can_toggle(),
             ),
             ReviewReplay => (
                 "Start instant replay",
-                !self.capture_active() && self.capture.configured(),
+                !self.capture.mode().is_some_and(Mode::replaying)
+                    && self.capture.configured()
+                    && self.capture.can_toggle(),
             ),
             ReviewSave => ("Save replay", self.capture.ready_to_save()),
-            ReviewStop => ("Stop capture", self.capture_active()),
+            ReviewStop => ("Stop all capture", self.capture_active()),
             _ => {
                 self.capture_review = None;
                 return;

@@ -172,19 +172,21 @@ impl Menu<'_> {
             Command::Shortcut(KeyAction::Screenshot) => ("Screenshot", self.source),
             Command::Shortcut(KeyAction::Record) => match self.capture {
                 Some(Mode::Record) => ("Stop recording", "Finish and save video"),
-                Some(Mode::Replay) => ("Start recording", "Stop instant replay first"),
+                Some(Mode::Replay) => ("Start recording", "Keep instant replay on"),
+                Some(Mode::Both) => ("Stop recording", "Keep instant replay on"),
                 None => ("Start recording", video),
             },
             Command::Shortcut(KeyAction::Replay) => match self.capture {
                 Some(Mode::Replay) => ("Stop instant replay", "Discard unsaved buffer"),
-                Some(Mode::Record) => ("Start instant replay", "Stop recording first"),
+                Some(Mode::Record) => ("Start instant replay", "Keep recording"),
+                Some(Mode::Both) => ("Stop instant replay", "Keep recording"),
                 None => ("Start instant replay", video),
             },
             Command::Shortcut(KeyAction::Save) => (
                 "Save replay",
                 if self.ready {
                     "Save buffered video"
-                } else if self.capture == Some(Mode::Replay) {
+                } else if self.capture.is_some_and(Mode::replaying) {
                     "Waiting for replay"
                 } else {
                     "Start instant replay first"
@@ -255,7 +257,7 @@ impl App {
                     let message = match action {
                         KeyAction::Mark | KeyAction::Save => "Wait until instant replay is ready.",
                         KeyAction::Record | KeyAction::Replay if self.capture_active() => {
-                            "Stop the current capture first."
+                            "Wait for the current capture change to finish."
                         }
                         KeyAction::Record | KeyAction::Replay if !self.capture.configured() => {
                             "Choose FFmpeg on the Capture page first."
@@ -332,7 +334,7 @@ impl App {
                 let pending = self.highlights.countdown();
                 let label = pending.as_deref().unwrap_or(label);
                 frame.flags |= wire::INDICATOR;
-                if self.capture.mode() == Some(Mode::Record) {
+                if self.capture.mode().is_some_and(Mode::recording) {
                     frame.flags |= wire::RECORDING;
                 }
                 wire::put(

@@ -2,19 +2,23 @@
 //! menu choices but never a path, an XML selector or a program to run.
 mod bethesda;
 mod cyberpunk;
+mod elden;
 #[cfg(test)]
 mod expanded_tests;
 mod fallout;
 mod ini;
+mod racing;
 mod rockstar;
 #[cfg(test)]
 mod tests;
 mod unreal;
+mod xml;
 
 use crate::{catalog::Setting, running, updater};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     ops::Range,
@@ -24,7 +28,8 @@ use std::{
 use windows::Win32::{
     System::Com::CoTaskMemFree,
     UI::Shell::{
-        FOLDERID_Documents, FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+        FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_RoamingAppData, KF_FLAG_DONT_VERIFY,
+        SHGetKnownFolderPath,
     },
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -95,6 +100,26 @@ fn location(id: &str) -> Option<Location> {
             r"My Games\Starfield\StarfieldPrefs.ini",
             &["Starfield.exe", "sfse_loader.exe"],
         ),
+        "elden-ring" => (
+            FOLDERID_RoamingAppData,
+            r"EldenRing\GraphicsConfig.xml",
+            &["eldenring.exe", "start_protected_game.exe"],
+        ),
+        "elden-ring-nightreign" => (
+            FOLDERID_RoamingAppData,
+            r"Nightreign\GraphicsConfig.xml",
+            &["nightreign.exe", "start_protected_game.exe"],
+        ),
+        "assetto-corsa" => (
+            FOLDERID_Documents,
+            r"Assetto Corsa\cfg\video.ini",
+            &[
+                "acs.exe",
+                "acs_x86.exe",
+                "AssettoCorsa.exe",
+                "Content Manager.exe",
+            ],
+        ),
         _ => unreal::game(id)?.location,
     })
 }
@@ -126,6 +151,8 @@ fn plan(id: &str, text: &str, choices: &[(&str, &str)]) -> Result<Vec<Option<Map
         "red-dead-redemption-2" | "grand-theft-auto-v-legacy" => rockstar::plan(id, text, choices),
         "fallout-4" => fallout::plan(id, text, choices),
         "skyrim-special-edition" | "starfield" => bethesda::plan(id, text, choices),
+        "elden-ring" | "elden-ring-nightreign" => elden::plan(id, text, choices),
+        "assetto-corsa" => racing::plan(text, choices),
         _ => unreal::game(id)
             .context("This title is view only.")?
             .plan(text, choices),
@@ -134,11 +161,47 @@ fn plan(id: &str, text: &str, choices: &[(&str, &str)]) -> Result<Vec<Option<Map
     Ok(mappings)
 }
 
-fn digest(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
-fn load_file(path: &Path) -> Result<(File, String)> {
+// Elden Ring can save UTF-16LE with a BOM. Always hash and back up the
+// original bytes, then use the original encoding for every reviewed edit.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Codec {
+    Utf8,
+    Utf16Le,
+}
+
+impl Codec {
+    fn decode(id: &str, bytes: Vec<u8>) -> Result<(Self, String)> {
+        if matches!(id, "elden-ring" | "elden-ring-nightreign")
+            && let Some(body) = bytes.strip_prefix(&[0xff, 0xfe])
+        {
+            let (words, tail) = body.as_chunks::<2>();
+            ensure!(tail.is_empty(), "Truncated UTF-16 config.");
+            let units = words
+                .iter()
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect::<Vec<_>>();
+            return Ok((Self::Utf16Le, String::from_utf16(&units)?));
+        }
+        Ok((Self::Utf8, String::from_utf8(bytes)?))
+    }
+    fn encode(self, text: &str) -> Cow<'_, [u8]> {
+        match self {
+            Self::Utf8 => Cow::Borrowed(text.as_bytes()),
+            Self::Utf16Le => Cow::Owned(
+                std::iter::once(0xfeff)
+                    .chain(text.encode_utf16())
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+        }
+    }
+}
+
+fn load_file(path: &Path) -> Result<(File, Vec<u8>)> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
@@ -148,19 +211,21 @@ fn load_file(path: &Path) -> Result<(File, String)> {
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
         .open(path)?;
-    let mut text = String::new();
-    (&f).take(MAX + 1).read_to_string(&mut text)?;
+    let mut bytes = Vec::new();
+    (&f).take(MAX + 1).read_to_end(&mut bytes)?;
     ensure!(
-        !text.is_empty() && text.len() as u64 <= MAX,
+        !bytes.is_empty() && bytes.len() as u64 <= MAX,
         "Unexpected game settings size"
     );
-    Ok((f, text))
+    Ok((f, bytes))
 }
 
 pub struct Config {
     id: String,
     target: Target,
     before: String,
+    codec: Codec,
+    fingerprint: String,
     dir: PathBuf,
     pub mappings: Vec<Option<Mapping>>,
     restore: Option<PathBuf>,
@@ -188,17 +253,9 @@ impl Config {
                 target.path.display()
             )
         })?;
-        let choices = settings
-            .iter()
-            .map(|s| (s.label.as_str(), s.value.as_str()))
-            .collect::<Vec<_>>();
-        let mut mappings = plan(id, &before, &choices)?;
-        for (setting, slot) in settings.iter().zip(&mut mappings) {
-            if setting.unavailable {
-                *slot = None;
-            }
-        }
-        let key = format!("-{}-", digest(&before));
+        let fingerprint = digest(&before);
+        let (codec, before) = Codec::decode(id, before)?;
+        let key = format!("-{fingerprint}-");
         let restore = match fs::read_dir(&dir) {
             Ok(list) => list
                 .filter_map(Result::ok)
@@ -212,14 +269,34 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        Ok(Self {
+        let mut config = Self {
             id: id.to_owned(),
             target,
             dir,
             before,
-            mappings,
+            codec,
+            fingerprint,
+            mappings: Vec::new(),
             restore,
-        })
+        };
+        config.remap(settings)?;
+        Ok(config)
+    }
+    // Slider changes reuse the original snapshot. The usual stale-file check
+    // still runs at commit even if the user changes several quality levels.
+    pub fn remap(&mut self, settings: &[Setting]) -> Result<()> {
+        let choices = settings
+            .iter()
+            .map(|s| (s.label.as_str(), s.value.as_str()))
+            .collect::<Vec<_>>();
+        let mut mappings = plan(&self.id, &self.before, &choices)?;
+        for (setting, slot) in settings.iter().zip(&mut mappings) {
+            if setting.unavailable {
+                *slot = None;
+            }
+        }
+        self.mappings = mappings;
+        Ok(())
     }
     pub fn path(&self) -> &Path {
         &self.target.path
@@ -271,7 +348,7 @@ impl Config {
             changes,
             restoring: false,
             replacement,
-            expected: digest(&self.before),
+            expected: self.fingerprint.clone(),
         })
     }
     pub fn restore_review(&self) -> Result<Review> {
@@ -280,7 +357,7 @@ impl Config {
             .as_ref()
             .context("No backup matches this file")?;
         let (_, replacement) = load_file(backup)?;
-        let expected = digest(&self.before);
+        let expected = self.fingerprint.clone();
         ensure!(
             backup
                 .file_name()
@@ -288,6 +365,8 @@ impl Config {
                 .is_some_and(|s| s.ends_with(&format!("-{expected}-{}.bak", digest(&replacement)))),
             "Backup contents have changed."
         );
+        let (codec, replacement) = Codec::decode(&self.id, replacement)?;
+        ensure!(codec == self.codec, "Backup encoding changed.");
         plan(&self.id, &replacement, &[])?;
         Ok(Review {
             changes: vec![],
@@ -298,19 +377,17 @@ impl Config {
     }
 
     pub fn commit(&self, review: Review) -> Result<PathBuf> {
-        ensure!(
-            review.expected == digest(&self.before),
-            "The preview is stale."
-        );
+        ensure!(review.expected == self.fingerprint, "The preview is stale.");
         running::ensure_closed(self.target.processes)?;
         let path = self.path();
         let (lock, current) = load_file(path)?;
         ensure!(
-            current == self.before,
+            current == self.codec.encode(&self.before).as_ref(),
             "Game settings changed since preview. Reload before applying."
         );
+        let replacement = self.codec.encode(&review.replacement);
         ensure!(
-            review.replacement != current && review.replacement.len() as u64 <= MAX,
+            replacement.as_ref() != current && replacement.len() as u64 <= MAX,
             "Invalid replacement."
         );
         plan(&self.id, &review.replacement, &[])?;
@@ -319,12 +396,12 @@ impl Config {
         let name = format!(
             "{}-{}-{}.bak",
             chrono::Utc::now().format("%Y%m%dT%H%M%S%f"),
-            digest(&review.replacement),
+            digest(&replacement),
             review.expected
         );
         let backup = self.dir.join(name);
         let mut saved = tempfile::NamedTempFile::new_in(&self.dir)?;
-        saved.write_all(current.as_bytes())?;
+        saved.write_all(&current)?;
         saved.as_file().sync_all()?;
         drop(saved.persist_noclobber(&backup)?);
         ensure!(
@@ -333,7 +410,7 @@ impl Config {
         );
         let mut temp =
             tempfile::NamedTempFile::new_in(path.parent().context("Missing game directory")?)?;
-        temp.write_all(review.replacement.as_bytes())?;
+        temp.write_all(&replacement)?;
         temp.as_file().sync_all()?;
         running::ensure_closed(self.target.processes)?;
         ensure!(
@@ -347,7 +424,7 @@ impl Config {
                 .context("Could not replace game settings")?,
         );
         ensure!(
-            load_file(path)?.1 == review.replacement,
+            load_file(path)?.1 == replacement.as_ref(),
             "Could not verify the write. Backup saved at {}",
             backup.display()
         );

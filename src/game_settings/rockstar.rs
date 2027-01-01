@@ -3,10 +3,10 @@
 //! unrelated option, including display, renderer and configSource.
 //! RDR2 field reference: https://github.com/Forceflow/rdr2_settings_parser
 //! Legacy menus: https://www.nvidia.com/en-us/geforce/news/grand-theft-auto-v-pc-graphics-and-performance-guide/
+use super::xml::{location, unique};
 use super::{Edit, Mapping};
 use anyhow::{Result, ensure};
 use roxmltree::{Document, Node};
-use std::ops::Range;
 
 #[derive(Clone, Copy)]
 enum Encoding {
@@ -186,37 +186,6 @@ const GTA: &[Field] = &[
     ("Long Shadows", "Shadow_LongShadows", BOOL),
     ("FXAA", "FXAA_Enabled", BOOL),
 ];
-
-fn unique<'d, 's>(parent: Node<'d, 's>, name: &str) -> Option<Node<'d, 's>> {
-    let mut found = parent
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let node = found.next()?;
-    (found.next().is_none() && node.tag_name().namespace().is_none()).then_some(node)
-}
-
-fn location(parent: Node<'_, '_>, tag: &str, level: bool, text: &str) -> Option<Range<usize>> {
-    let field = unique(parent, tag)?;
-    let (raw, range) = if level {
-        let child = field.first_child()?;
-        if !child.is_text() || child.next_sibling().is_some() || field.attributes().len() != 0 {
-            return None;
-        }
-        (child.text()?, child.range())
-    } else {
-        if field.has_children() || field.attributes().len() != 1 {
-            return None;
-        }
-        let attr = field.attribute_node("value")?;
-        if attr.namespace().is_some() {
-            return None;
-        }
-        (attr.value(), attr.range_value())
-    };
-    // Escaped entities and CDATA have decoded contents differing from the
-    // byte range. Decline these instead of guessing the replacement span.
-    (text.get(range.clone())? == raw).then_some(range)
-}
 
 fn level(value: &str) -> Option<&str> {
     let value = value.strip_prefix("kSettingLevel_")?;

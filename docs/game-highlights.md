@@ -34,7 +34,16 @@ The game sends match and player information, including Steam IDs, over HTTP to `
 
 ## League of Legends
 
-Enable champion kills, assists or multikills. League needs no config file. VectorPanel checks the local [Live Client Data API](https://developer.riotgames.com/docs/lol#game-client-api_live-client-data-api) during replay. It skips prior events and ambiguous player names.
+Choose champion kills, assists, multikills, your deaths or objectives you secure. Objective clips require the finishing blow on a dragon, Baron, Herald, turret or inhibitor. League needs no config file. VectorPanel checks the local [Live Client Data API](https://developer.riotgames.com/docs/lol#game-client-api_live-client-data-api) during replay. It skips prior events and ambiguous player names.
+
+## World of Warcraft and Elite Dangerous
+
+In **Capture → Highlights**, open the section for your game, select the local folder, choose events and enable **Auto-save highlights**. Each reader is independent. Only use a reader when the selected capture source is the one you want to save. These readers can trigger on background games too.
+
+- **World of Warcraft** — Start combat logging with `/combatlog` in game and select that version's `Logs` folder. VectorPanel reads the newest `WoWCombatLog.txt` or `WoWCombatLog-*.txt`. Choose boss kills, wipes and completed keystones. Boss events cover the group. Abandoned keys are ignored. See the [combat log event reference](https://wowcoach.gg/docs/combat-log/metadata-events).
+- **Elite Dangerous** — Choose the journal folder, normally `Saved Games\Frontier Developments\Elite Dangerous`. VectorPanel follows the newest `Journal.*.log`. Choose PvP kills, promotions, bounties and deaths. See the [Frontier Player Journal manual](https://hosting.zaonce.net/community/journal/v18/Journal_Manual_v18.pdf).
+
+Both readers start at the end of the file. Switching files, truncation or falling behind resets the reader, so events during a gap may be missed. Existing history is skipped. The app keeps the chosen folder and event options locally. It does not edit the logs. Turn off **Auto-save highlights** to stop reading or choose **Forget** to also clear the folder and reset event choices.
 
 ## Game log
 

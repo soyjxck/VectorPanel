@@ -33,6 +33,24 @@ const DISK_RESERVE: u64 = 256 * 1024 * 1024;
 pub enum Mode {
     Record,
     Replay,
+    Both,
+}
+
+impl Mode {
+    pub fn recording(self) -> bool {
+        matches!(self, Self::Record | Self::Both)
+    }
+    pub fn replaying(self) -> bool {
+        matches!(self, Self::Replay | Self::Both)
+    }
+    pub fn toggled(self, feature: Self) -> Option<Self> {
+        match (self, feature) {
+            (Self::Both, Self::Record) => Some(Self::Replay),
+            (Self::Both, Self::Replay) => Some(Self::Record),
+            (Self::Record, Self::Replay) | (Self::Replay, Self::Record) => Some(Self::Both),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -52,6 +70,7 @@ pub struct Options {
     pub codec: Codec,
     pub display: Option<Display>,
     pub window_only: bool,
+    pub gpu_window: bool,
     #[serde(skip)]
     pub window: Option<window::Target>,
     // Applying a filter to media is an explicit choice for this window only.
@@ -91,6 +110,7 @@ impl Default for Options {
             codec: Codec::H264,
             display: None,
             window_only: false,
+            gpu_window: true,
             window: None,
             window_filter: None,
             game_audio: false,
@@ -319,14 +339,28 @@ pub fn bundled_encoder() -> Option<PathBuf> {
 }
 
 pub enum Event {
-    Running { stop_key: bool, save_key: bool },
+    Running {
+        stop_key: bool,
+        save_key: bool,
+        gpu_window: bool,
+    },
+    Changed {
+        mode: Mode,
+        save_key: bool,
+    },
+    ChangeFailed(String),
     Saving,
     Stopping,
-    Saved(PathBuf),
+    Saved {
+        path: PathBuf,
+        replay: bool,
+    },
     SaveFailed(String),
+    StorageWarning(String),
 }
 
 enum Action {
+    Change(Mode),
     Save,
     Stop,
     Close,
@@ -384,6 +418,11 @@ impl Session {
     }
     pub fn mic_muted(&self) -> bool {
         self.mic_muted.load(Ordering::SeqCst)
+    }
+    pub fn change(&self, mode: Mode) -> Result<()> {
+        self.actions
+            .send(Action::Change(mode))
+            .context("Capture stopped before changing modes.")
     }
     pub fn save(&self) {
         let _ = self.actions.send(Action::Save);
@@ -444,10 +483,10 @@ fn capture(
     let mut live = options.clone();
     live.folder = options.media_folder();
     storage::prepare_directory(&live.folder)?;
-    let mut budget = storage::Budget::open(options)?;
+    let budget = storage::Budget::open(options)?;
     let options = &live;
     let dir = &options.folder;
-    let working_space = if mode == Mode::Replay {
+    let working_space = if mode.replaying() {
         options.replay_space_bytes()
     } else {
         DISK_RESERVE
@@ -457,9 +496,11 @@ fn capture(
         "The selected folder has too little free space for this capture."
     );
     // The child must be dropped before either producer to unblock pipe writes on failure.
+    let gpu_window = video::gpu_window(options, ffmpeg)?;
     let mut window = options
         .window
         .clone()
+        .filter(|_| gpu_window.is_none())
         .map(|target| {
             window_feed::Feed::open(
                 target,
@@ -479,18 +520,11 @@ fn capture(
         source,
         audio.as_ref().map(|a| a.format),
         window.as_ref(),
+        gpu_window,
     )?;
-    let mut buffer = None;
-    let mut recording = None;
-    match mode {
-        Mode::Record => {
-            let file = output(dir, "Recording")?;
-            cmd.args(["-n", "-f", "matroska"]).arg(&file);
-            recording = Some(file);
-        }
-        Mode::Replay => {
-            buffer = Some(replay::Buffer::configure(&mut cmd, options, budget.take())?);
-        }
+    let mut buffer = replay::Buffer::configure(&mut cmd, options, budget, mode)?;
+    if let Some(target) = &options.window {
+        target.before_start()?;
     }
     let mut child = Process::spawn(&mut cmd, dir)?;
     if let Some(feed) = &mut window {
@@ -507,46 +541,35 @@ fn capture(
         )?;
     }
     let stop = (source == Source::Primary).then(Hotkey::stop).flatten();
-    let save = (source == Source::Primary && buffer.is_some())
+    let mut save = (source == Source::Primary && mode.replaying())
         .then(Hotkey::save)
         .flatten();
     let _ = events.send(Event::Running {
         stop_key: stop.is_some(),
         save_key: save.is_some(),
+        gpu_window: gpu_window.is_some(),
     });
     let mut stopping = None;
     let mut check = Instant::now();
     let mut warning: Option<String> = None;
     loop {
         if let Some(exit) = child.process.try_wait()? {
-            if !exit.success() || stopping.is_none() {
-                bail!("FFmpeg stopped. {}", child.diagnostic());
-            }
-            if let Some(file) = recording {
-                ensure!(
-                    fs::metadata(&file)?.len() > 512,
-                    "Stopped before any video was written."
+            // Even after device loss, salvage all closed segments.
+            let finished = buffer.finish(options, events, &requests);
+            if warning.is_none() && (!exit.success() || stopping.is_none()) {
+                warning = Some(
+                    if gpu_window.is_some()
+                        && options.window.as_ref().is_some_and(|t| t.check().is_err())
+                    {
+                        "Window capture stopped. The selected window is no longer available.".into()
+                    } else {
+                        format!("FFmpeg stopped. {}", child.diagnostic())
+                    },
                 );
-                let _ = events.send(Event::Saved(file.clone()));
-                if let Some(budget) = &mut budget {
-                    let check = budget.reserve(fs::metadata(&file)?.len());
-                    budget.track(&file)?;
-                    check?;
-                }
             }
-            if let Some(buffer) = &mut buffer {
-                buffer.finish(options, events, &requests);
-            }
-            if let Some(reason) = warning {
-                bail!("{reason}")
-            }
-            return Ok(());
+            return finish_result(finished, warning);
         }
-        let delay = if buffer.as_ref().is_some_and(replay::Buffer::copying) {
-            2
-        } else {
-            60
-        };
+        let delay = if buffer.copying() { 2 } else { 60 };
         let mut timeout = Duration::from_millis(delay);
         if stopping.is_none()
             && let Some(feed) = &window
@@ -571,9 +594,16 @@ fn capture(
         {
             warning = Some(format!("Window capture stopped. {error:#}"));
         }
+        if stopping.is_none()
+            && gpu_window.is_some()
+            && let Some(target) = options.window.as_ref()
+            && let Err(error) = target.check()
+        {
+            warning = Some(format!("Window capture stopped. {error:#}"));
+        }
         if check.elapsed() >= Duration::from_secs(1) {
             check = Instant::now();
-            if !matches!(free_bytes(dir), Ok(bytes) if bytes > DISK_RESERVE) {
+            if !matches!(free_bytes(dir), Ok(bytes) if bytes > DISK_RESERVE + buffer.reserved()) {
                 warning =
                     Some("Capture stopped because the video drive is full or unavailable.".into());
             } else if target.as_ref().is_some_and(|t| !t.unchanged(options)) {
@@ -587,16 +617,12 @@ fn capture(
             {
                 warning = Some(format!("Window capture stopped. {e:#}"));
             } else if stopping.is_none()
-                && let (Some(quota), Some(file)) = (&mut budget, &recording)
-                && let Ok(meta) = fs::metadata(file)
-                && let Err(e) = quota.reserve(meta.len())
+                && let Err(e) = buffer.check_space()
             {
                 warning = Some(format!("{e:#}"));
             }
         }
-        if matches!(request, Some(Action::Close))
-            && let Some(buffer) = &mut buffer
-        {
+        if matches!(request, Some(Action::Close)) {
             // The ring must survive until the writer exits.
             buffer.cancel();
         }
@@ -614,17 +640,51 @@ fn capture(
             stopping = Some(Instant::now());
             let _ = events.send(Event::Stopping);
         }
-        if let Some(buffer) = &mut buffer {
-            buffer.poll(
-                options,
-                matches!(request, Some(Action::Save)) && stopping.is_none(),
-                events,
-            );
+        if stopping.is_none()
+            && let Some(Action::Change(next)) = request
+        {
+            let was_recording = buffer.recording();
+            match buffer.change(options, next) {
+                Ok(()) => {
+                    if source == Source::Primary && next.replaying() && save.is_none() {
+                        save = Hotkey::save();
+                    } else if !next.replaying() {
+                        save = None;
+                    }
+                    let _ = events.send(Event::Changed {
+                        mode: next,
+                        save_key: save.is_some(),
+                    });
+                }
+                Err(error) if was_recording && !buffer.recording() => {
+                    // The transition already handed off our recording. Do not
+                    // keep the UI claiming it is still collecting frames.
+                    warning = Some(format!("Could not finalize recording. {error:#}"));
+                }
+                Err(error) => {
+                    let _ = events.send(Event::ChangeFailed(format!("{error:#}")));
+                }
+            }
+        }
+        if let Err(error) = buffer.poll(
+            options,
+            matches!(request, Some(Action::Save)) && stopping.is_none(),
+            events,
+        ) {
+            warning = Some(format!("Capture stopped. {error:#}"));
         }
         if stopping.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) {
             bail!("FFmpeg did not finish in time. Check the recording before using it.");
         }
     }
+}
+
+fn finish_result(finished: Result<()>, warning: Option<String>) -> Result<()> {
+    if let Some(reason) = warning {
+        finished.with_context(|| reason.clone())?;
+        bail!("{reason}")
+    }
+    finished
 }
 
 #[cfg(test)]

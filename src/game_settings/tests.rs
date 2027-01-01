@@ -222,7 +222,7 @@ fn live_catalog_previews() -> Result<()> {
         }
         ensure!(mapped > 0, "No supported settings for {id}");
         ensure!(
-            fs::read(original.path())? == original.before.as_bytes(),
+            fs::read(original.path())? == original.codec.encode(&original.before).as_ref(),
             "{id} settings changed concurrently"
         );
         println!(

@@ -23,7 +23,10 @@ impl App {
         if cfg!(any(test, feature = "ui-smoke-test")) {
             return;
         }
-        if !self.capture.following() && !self.performance.follows_games() {
+        if !self.capture.following()
+            && !self.performance.follows_games()
+            && !self.programs.track_recent()
+        {
             if self.foreground.current.take().is_some() {
                 self.performance.foreground(None);
             }
@@ -53,6 +56,10 @@ impl App {
                     && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 }
                     && let Some((_, key)) = running::track_image(pid)
                 {
+                    if self.programs.track_recent() {
+                        self.programs.overlay_programs(ctx);
+                        self.programs.observed_game(&key);
+                    }
                     let known =
                         self.capture.follow_paths().contains(&key)
                             || self.performance.matches_game(&key)

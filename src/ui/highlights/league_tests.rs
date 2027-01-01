@@ -17,6 +17,33 @@ fn kill(id: u64, time: f64, killer: &str) -> Value {
 }
 
 #[test]
+fn new_event_filters_require_the_active_player_and_explicit_choice() {
+    let options = Options {
+        deaths: true,
+        objectives: true,
+        ..Default::default()
+    };
+    let game = snapshot(
+        18.,
+        json!([
+           {"EventID":1,"EventTime":14.,"EventName":"DragonKill","KillerName":"Nova"},
+           {"EventID":2,"EventTime":15.,"EventName":"BaronKill","KillerName":"Halo#EU1"},
+           {"EventID":3,"EventTime":16.,"EventName":"ChampionKill","KillerName":"Nova","VictimName":"Halo"},
+           {"EventID":4,"EventTime":17.,"EventName":"TurretKilled","KillerName":"Minion"}
+        ]),
+    );
+    let moments = |o| {
+        game.events
+            .events
+            .iter()
+            .filter_map(|e| game.classify(e, o))
+            .collect::<Vec<_>>()
+    };
+    assert!(moments(Options::default()).is_empty());
+    assert_eq!(moments(options), [Moment::Objective, Moment::Death]);
+}
+
+#[test]
 fn first_poll_reconnect_and_clock_reset_are_baselines() {
     let options = Options::default();
     let mut tracker = Tracker::default();

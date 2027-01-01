@@ -1,7 +1,10 @@
 //! Independent of the NVAPI profile editor. These are game-owned settings.
 use super::{programs::search, theme::*};
 use crate::{
-    catalog::{self, Game, Setting},
+    catalog::{
+        self, Game, Setting,
+        optimize::{self, Plan, Resources},
+    },
     display,
     game_settings::{self, Config, Review},
     updater::Updater,
@@ -13,6 +16,7 @@ use std::collections::HashSet;
 enum Choice {
     #[default]
     Empty,
+    Optimized(usize),
     Nvidia(usize, String),
     Community(usize),
     History(usize),
@@ -20,9 +24,18 @@ enum Choice {
 }
 
 impl Choice {
-    fn name(&self, game: &Game) -> String {
+    fn name(&self, game: &Game, plan: Option<&Plan>) -> String {
         match self {
             Self::Empty => "Current settings".into(),
+            Self::Optimized(step) => {
+                let plan = plan.expect("a local suggestion requires a matching plan");
+                format!(
+                    "VectorPanel · {} · {} · {}",
+                    plan.variants[*step].label,
+                    game.nvidia.as_ref().unwrap().results[plan.gpu].gpu,
+                    plan.mode.replace('x', " × ")
+                )
+            }
             Self::Nvidia(gpu, mode) => format!(
                 "{} · {}",
                 game.nvidia.as_ref().unwrap().results[*gpu].gpu,
@@ -33,9 +46,14 @@ impl Choice {
             Self::Guide => "NVIDIA guide".into(),
         }
     }
-    fn rows(&self, game: &Game) -> Vec<Setting> {
+    fn rows(&self, game: &Game, plan: Option<&Plan>) -> Vec<Setting> {
         match self {
             Self::Empty => vec![],
+            Self::Optimized(step) => plan
+                .expect("a local suggestion requires a matching plan")
+                .variants[*step]
+                .rows
+                .clone(),
             Self::Nvidia(i, mode) => {
                 let n = game.nvidia.as_ref().unwrap();
                 n.rows(&n.results[*i], mode)
@@ -51,6 +69,9 @@ impl Choice {
 
 fn reference(game: &Game, gpu: &str, mode: &str) -> Choice {
     if let Some(n) = &game.nvidia {
+        if let Some((i, mode)) = optimize::best(n, gpu, mode) {
+            return Choice::Nvidia(i, mode);
+        }
         let i = n
             .results
             .iter()
@@ -75,11 +96,14 @@ pub struct Panel {
     editing_only: bool,
     gpu: String,
     mode: String,
+    resources: Resources,
+    plan: Option<Plan>,
     choice: Choice,
     rows: Vec<Setting>,
     config: Option<Config>,
     unavailable: Option<String>,
     checked: Vec<bool>,
+    skipped: HashSet<String>,
     review: Option<Review>,
     message: Option<(String, Tone)>,
     compare: Choice,
@@ -176,7 +200,9 @@ impl Panel {
             .find(|s| s.primary)
             .map(|s| format!("{}x{}", s.current.width, s.current.height))
             .unwrap_or_default();
-        let changed = self.gpu != gpu || self.mode != mode;
+        let resources = Resources::detect(driver.gpus.get(driver.selected).map_or(0, |g| g.memory));
+        let changed = self.gpu != gpu || self.mode != mode || self.resources != resources;
+        self.resources = resources;
         self.gpu = gpu;
         self.mode = mode;
         if let Some(game) = selected {
@@ -194,12 +220,19 @@ impl Panel {
     }
     fn select(&mut self, game: &'static Game) {
         self.game = Some(game);
-        self.choice = reference(game, &self.gpu, &self.mode);
+        self.plan = game
+            .nvidia
+            .as_ref()
+            .and_then(|n| optimize::build(n, &self.gpu, &self.mode, self.resources));
+        self.choice = self.plan.as_ref().map_or_else(
+            || reference(game, &self.gpu, &self.mode),
+            |plan| Choice::Optimized(plan.suggested),
+        );
         self.reload();
     }
     fn reload(&mut self) {
         let Some(game) = self.game else { return };
-        self.rows = self.choice.rows(game);
+        self.rows = self.choice.rows(game, self.plan.as_ref());
         self.message = None;
         self.review = None;
         self.compare = Choice::Empty;
@@ -210,7 +243,7 @@ impl Panel {
         self.config = match Config::open(&game.id, &self.rows) {
             Ok(Some(config)) => Some(config),
             Ok(None) => {
-                self.unavailable = Some("View only. This game needs manual setup.".to_owned());
+                self.unavailable = Some("Guide only. Apply these settings in the game.".to_owned());
                 None
             }
             Err(e) => {
@@ -218,12 +251,35 @@ impl Panel {
                 None
             }
         };
+        self.skipped.clear();
+        self.select_differences();
+    }
+    fn select_differences(&mut self) {
         self.checked = self
             .rows
             .iter()
             .enumerate()
-            .map(|(i, _)| self.editable(i))
+            .map(|(i, row)| self.editable(i) && !self.skipped.contains(&row.label))
             .collect();
+    }
+    fn adjust(&mut self, game: &Game) {
+        self.review = None;
+        self.message = None;
+        self.rows = self.choice.rows(game, self.plan.as_ref());
+        if let Some(config) = &mut self.config
+            && let Err(error) = config.remap(&self.rows)
+        {
+            self.config = None;
+            self.unavailable = Some(format!("{error:#}"));
+        }
+        self.select_differences();
+        if self.choice == self.compare {
+            self.compare = Choice::Empty;
+            self.other.clear();
+        }
+        if self.config.is_none() && self.compare == Choice::Empty {
+            self.differences = false;
+        }
     }
     fn editable(&self, i: usize) -> bool {
         self.config
@@ -412,11 +468,41 @@ impl Panel {
     }
 
     fn source(&mut self, ui: &mut Ui, g: &Game) {
-        ui.add(Label::new(heading(&g.title, 20.)).truncate())
+        ui.horizontal(|ui| {
+            let editable = game_settings::supports(&g.id);
+            let title_width = (ui.available_width() - 132.).max(70.);
+            ui.add_sized(
+                [title_width, 28.],
+                Label::new(heading(&g.title, 20.))
+                    .halign(Align::Min)
+                    .truncate(),
+            )
             .on_hover_text(g.edition.as_ref().unwrap_or(&g.title));
+            if let Some(config) = &self.config {
+                if config.mappings.iter().any(Option::is_some) {
+                    badge(ui, "File loaded", Tone::Success);
+                } else {
+                    badge(ui, "Manual setup", Tone::Warning);
+                }
+            } else if editable {
+                badge(ui, "Check file", Tone::Warning);
+            } else {
+                badge(ui, "Guide only", Tone::Info);
+            }
+        });
         let old = self.choice.clone();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
+            if g.nvidia.is_some() {
+                let active = matches!(old, Choice::Optimized(_));
+                let button = ui.add_enabled_ui(self.plan.is_some(), |ui| segment(ui, "Optimize", active))
+                    .inner
+                    .on_disabled_hover_text("No suitable hardware reference or adjustable quality levels for this game. Use a recorded preset instead.")
+                    .on_hover_text("Adjust quality for your hardware. Review changes before applying.");
+                if button.clicked() && !active && let Some(plan) = &self.plan {
+                    self.choice = Choice::Optimized(plan.suggested);
+                }
+            }
             if g.nvidia.is_some()
                 && segment(ui, "NVIDIA", matches!(old, Choice::Nvidia(..)))
                     .on_hover_text("NVIDIA Recommended")
@@ -443,6 +529,44 @@ impl Panel {
         });
         let history = matches!(self.choice, Choice::History(_));
         match &mut self.choice {
+            Choice::Optimized(index) => {
+                let plan = self.plan.as_ref().unwrap();
+                let gpu = &g.nvidia.as_ref().unwrap().results[plan.gpu].gpu;
+                let matched = self.gpu == catalog::gpu_key(gpu) && self.mode == plan.mode;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.label(note("Performance"));
+                    ui.spacing_mut().slider_width = (ui.available_width() - 192.).clamp(88., 260.);
+                    ui.add(Slider::new(index, 0..=plan.variants.len() - 1).show_value(false))
+                        .on_hover_text("Changes detail levels only. Display mode, upscaling and ray tracing stay at the reference values.");
+                    ui.label(note("Quality"));
+                    if ui.add_enabled(*index != plan.suggested, Button::new("Use suggested")).clicked() {
+                        *index = plan.suggested;
+                    }
+                });
+                let v = &plan.variants[*index];
+                let r = self.resources;
+                let details = format!(
+                    "{} · {} CPU threads · {} GiB RAM · {} GiB VRAM\nVectorPanel starts from a recorded GPU and resolution profile. With up to 8 CPU threads it lowers crowd and distance settings where possible. Below 16 GiB RAM or 8 GiB VRAM it lowers texture quality where possible. No benchmark was run.",
+                    self.gpu.to_uppercase(),
+                    r.threads,
+                    r.ram,
+                    r.vram
+                );
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, v.label, Tone::Success);
+                    ui.label(note(format!(
+                        "Based on {gpu} · {} · {} adjusted",
+                        plan.mode.replace('x', " × "),
+                        v.changed
+                    )))
+                    .on_hover_text(&details);
+                    if !matched {
+                        badge(ui, "Approximate match", Tone::Warning);
+                    }
+                    ui.label(note("How it works")).on_hover_text(details);
+                });
+            }
             Choice::Nvidia(i, mode) => {
                 let n = g.nvidia.as_ref().unwrap();
                 ui.horizontal_wrapped(|ui| {
@@ -504,7 +628,11 @@ impl Panel {
             _ => {}
         }
         if self.choice != old {
-            self.reload();
+            if matches!(old, Choice::Optimized(_)) && matches!(self.choice, Choice::Optimized(_)) {
+                self.adjust(g);
+            } else {
+                self.reload();
+            }
         }
         let mut sources = vec![];
         let mut context = None;
@@ -586,6 +714,11 @@ impl Panel {
                     )
                     .clicked()
                 {
+                    self.skipped.clear();
+                    if all {
+                        self.skipped
+                            .extend(self.rows.iter().map(|r| r.label.clone()));
+                    }
                     self.checked = (0..self.rows.len())
                         .map(|i| !all && cfg.mappings[i].as_ref().is_some_and(|m| m.changed()))
                         .collect();
@@ -622,7 +755,7 @@ impl Panel {
                 .selected_text(if self.compare == Choice::Empty {
                     default.into()
                 } else {
-                    self.compare.name(g)
+                    self.compare.name(g, self.plan.as_ref())
                 })
                 .width((ui.available_width() - 158.).clamp(135., 306.))
                 .truncate()
@@ -630,10 +763,15 @@ impl Panel {
                     ui.selectable_value(&mut self.compare, Choice::Empty, default);
                     let mut other = |c: Choice| {
                         if c != self.choice {
-                            let name = c.name(g);
+                            let name = c.name(g, self.plan.as_ref());
                             ui.selectable_value(&mut self.compare, c, name);
                         }
                     };
+                    if let Some(plan) = &self.plan {
+                        for i in 0..plan.variants.len() {
+                            other(Choice::Optimized(i));
+                        }
+                    }
                     for i in 0..g.profiles.len() {
                         other(Choice::Community(i));
                     }
@@ -659,7 +797,7 @@ impl Panel {
             }
         });
         if before != self.compare {
-            self.other = self.compare.rows(g);
+            self.other = self.compare.rows(g, self.plan.as_ref());
             self.reset_scroll = true;
             self.differences = false;
         }
@@ -750,8 +888,17 @@ impl Panel {
                 ui.horizontal(|ui| {
                     let start = ui.cursor().left();
                     if supported {
-                        ui.checkbox(&mut self.checked[i], "")
-                            .on_hover_text("Include this game setting when applying the preset");
+                        if ui
+                            .checkbox(&mut self.checked[i], "")
+                            .on_hover_text("Include this game setting when applying the preset")
+                            .changed()
+                        {
+                            if self.checked[i] {
+                                self.skipped.remove(&row.label);
+                            } else {
+                                self.skipped.insert(row.label.clone());
+                            }
+                        }
                     } else if mapping.is_some() {
                         dot(ui, Tone::Success);
                     }
@@ -808,7 +955,7 @@ impl Panel {
             } else {
                 ui.label(note(format!(
                     "{}   ·   Only the {} checked settings will change. Preset sliders and manual settings stay as they are.",
-                    self.choice.name(game),
+                    self.choice.name(game,self.plan.as_ref()),
                     review.changes.len()
                 )));
                 ScrollArea::vertical().max_height(230.).show(ui, |ui| {
@@ -880,7 +1027,7 @@ impl Panel {
             self.choice = Choice::Community(0);
             self.reload();
             self.compare = nvidia;
-            self.other = self.compare.rows(game);
+            self.other = self.compare.rows(game, self.plan.as_ref());
             return true;
         }
         if self.checked.contains(&true) {
@@ -912,7 +1059,7 @@ mod tests {
         let game = catalog::by_name("Cyberpunk 2077").unwrap();
         let gpu = catalog::gpu_key("NVIDIA GeForce RTX 4070");
         let selected = reference(game, &gpu, "3840x2160");
-        assert_eq!(selected.name(game), "RTX 4070 · 3840 × 2160");
+        assert_eq!(selected.name(game, None), "RTX 4070 · 3840 × 2160");
         let Choice::Nvidia(i, mode) = reference(game, &gpu, "123x456") else {
             panic!()
         };
@@ -923,9 +1070,41 @@ mod tests {
         assert_eq!(mode, "2560x1440");
         for game in catalog::games() {
             let choice = reference(game, "unknown", "0x0");
-            assert!(!choice.rows(game).is_empty());
-            assert!(!choice.name(game).is_empty());
+            assert!(!choice.rows(game, None).is_empty());
+            assert!(!choice.name(game, None).is_empty());
         }
+    }
+
+    #[test]
+    fn optimizer_enables_only_real_variants_and_compares_against_the_reference() {
+        let mut panel = Panel {
+            gpu: "rtx 4090".into(),
+            mode: "3840x2160".into(),
+            ..Default::default()
+        };
+        let game = catalog::by_name("Alan Wake 2").unwrap();
+        assert!(!game_settings::supports(&game.id));
+        panel.select(game);
+        assert!(matches!(panel.choice, Choice::Optimized(_)));
+        let plan = panel.plan.as_ref().unwrap();
+        let index = plan.variants.iter().position(|v| v.changed > 0).unwrap();
+        panel.compare = Choice::Nvidia(plan.gpu, plan.mode.clone());
+        panel.other = panel.compare.rows(game, Some(plan));
+        panel.choice = Choice::Optimized(index);
+        panel.adjust(game);
+        assert!(
+            panel
+                .rows
+                .iter()
+                .zip(&panel.other)
+                .any(|(a, b)| a.value != b.value)
+        );
+        assert!(panel.checked.iter().all(|x| !*x));
+        assert!(panel.unavailable.as_deref().unwrap().contains("Guide only"));
+        panel.gpu = "unknown".into();
+        panel.select(game);
+        assert!(panel.plan.is_none());
+        assert!(matches!(panel.choice, Choice::Nvidia(..)));
     }
 
     #[test]

@@ -1,3 +1,5 @@
+mod covers;
+mod grid;
 use super::{icons::Icons, theme::*};
 use crate::{
     library::{self, Program, Sources},
@@ -11,6 +13,7 @@ use std::{collections::HashSet, fs, path::Path, sync::mpsc, thread, time::Durati
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
 enum Filter {
     #[default]
+    Library,
     Installed,
     Games,
     Apps,
@@ -32,14 +35,14 @@ pub struct Programs {
     scan: Option<mpsc::Receiver<Discovery>>,
     loaded: bool,
     icons: Icons,
+    grid: grid::Grid,
     filter: Filter,
     query: String,
     error: Option<String>,
     driver_error: Option<String>,
 }
 
-// Only persist manually added paths. Neither the installed program index nor
-// the NVIDIA database needs to leave memory.
+// Keep explicit program selections separate from optional library history.
 fn manual_paths() -> Result<Vec<String>> {
     let path = data_dir()?.join("programs.json");
     match fs::read(path) {
@@ -174,6 +177,7 @@ impl Programs {
         if let Some(error) = &self.error {
             status(ui, error, Tone::Error);
         }
+        self.library_settings(ui);
         changed
     }
 
@@ -199,8 +203,9 @@ impl Programs {
             let _ = t.send(Discovery::Profiles(profiles::driver_profiles()));
         });
         let sources = self.sources;
+        let folders = self.grid.prefs.folders.clone();
         thread::spawn(move || {
-            let mut list = library::discover(sources);
+            let mut list = library::discover_in(sources, &folders);
             let error = match manual_paths() {
                 Ok(paths) => {
                     for exe in paths {
@@ -322,13 +327,14 @@ impl Programs {
         if result.is_some() {
             return result;
         }
-        card(ui)
+        let response = card(ui)
             .inner_margin(16)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.;
                     for (kind, label) in [
+                        (Filter::Library, "Library"),
                         (Filter::Installed, "Installed"),
                         (Filter::Games, "Games"),
                         (Filter::Apps, "Apps"),
@@ -339,9 +345,10 @@ impl Programs {
                             self.query.clear();
                         }
                     }
-                    right(ui, |ui| {
-                        search(ui, &mut self.query, "Search name or .exe", 246.);
-                    });
+                    if ui.available_width() < 160. {
+                        ui.end_row();
+                    }
+                    search(ui, &mut self.query, "Search name or .exe", 246.);
                 });
                 ui.add_space(4.);
                 if !clean {
@@ -353,7 +360,9 @@ impl Programs {
                 }
                 self.rows(ui, clean, current, false)
             })
-            .inner
+            .inner;
+        self.grid.confirm(ui.ctx());
+        response
     }
 
     pub fn side_list(
@@ -370,6 +379,7 @@ impl Programs {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let options = [
+                        (Filter::Library, "Library games"),
                         (Filter::Installed, "All programs"),
                         (Filter::Games, "Games"),
                         (Filter::Apps, "Apps"),
@@ -419,6 +429,21 @@ impl Programs {
         if let Some(e) = &self.error {
             status(ui, e, Tone::Error);
         }
+        if self.filter == Filter::Library && !narrow {
+            return self.game_grid(ui, clean).and_then(|i| {
+                let p = &self.local[i];
+                match profiles::read(Some(&p.exe)) {
+                    Ok(profile) => Some((p.name.clone(), profile)),
+                    Err(e) => {
+                        self.error = Some(format!("Could not open {}. {e:#}", p.name));
+                        None
+                    }
+                }
+            });
+        }
+        if !narrow && let Some(msg) = self.grid.error.as_ref() {
+            status(ui, msg, Tone::Error);
+        }
         let driver = self.filter == Filter::Profiles;
         if driver && let Some(e) = &self.driver_error {
             status(ui, e, Tone::Error);
@@ -440,6 +465,11 @@ impl Programs {
                 .filter(|(_, p)| {
                     (match self.filter {
                         Filter::Games => p.game,
+                        Filter::Library => {
+                            p.game
+                                || p.source == "Added manually"
+                                || self.grid.prefs.favourites.contains(&library::shelf::key(p))
+                        }
                         Filter::Apps => !p.game,
                         _ => true,
                     }) && (match_text(&q, &p.name)
@@ -562,6 +592,7 @@ impl Programs {
                     if !driver {
                         let p = &self.local[i];
                         response.context_menu(|ui| {
+                            if !narrow {self.grid.actions(ui,p,false);}
                             if ui.button("Copy executable path").clicked() {
                                 ui.ctx().copy_text(p.exe.clone());
                                 ui.close();

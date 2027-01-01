@@ -263,6 +263,44 @@ impl Budget {
 mod tests {
     use super::*;
     #[test]
+    fn budget_keeps_completed_recording_but_rejects_additional_replay() -> Result<()> {
+        use crate::capture::{Event, replay::persist_video};
+        let tmp = tempfile::tempdir_in(std::path::absolute("target")?)?;
+        let base = tmp.path();
+        let index = base.join("index");
+        let mut budget = Some(Budget::load(base, &index, 64, false)?);
+        let pending = base.join("video.mkv");
+        fs::write(&pending, [1; 65])?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let replay = base.join("replay.mkv");
+        assert!(persist_video(&pending, replay.clone(), false, 65, &mut budget, &tx).is_err());
+        assert!(pending.exists() && !replay.exists() && rx.try_recv().is_err());
+        let saved = crate::capture::output(base, "Recording")?;
+        persist_video(&pending, saved.clone(), true, 65, &mut budget, &tx)?;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Saved { replay: false, .. })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Event::StorageWarning(_))));
+        assert_eq!(fs::read(&saved)?, [1; 65]);
+        drop(budget);
+        let reloaded = Budget::load(base, &index, 64, false)?;
+        assert_eq!(reloaded.used(), 65);
+        Ok(())
+    }
+
+    #[test]
+    fn encoder_failure_preserves_the_recovery_path() {
+        let err = crate::capture::finish_result(
+            Err(anyhow::anyhow!("Segments kept in capture-folder.")),
+            Some("FFmpeg stopped.".into()),
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("FFmpeg stopped") && message.contains("capture-folder"));
+    }
+
+    #[test]
     fn cleanup_protects_unmanaged_favourites_and_replacements() -> Result<()> {
         let tmp = tempfile::tempdir_in(std::path::absolute("target")?)?;
         let base = tmp.path();

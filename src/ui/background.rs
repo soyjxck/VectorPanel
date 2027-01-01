@@ -111,6 +111,7 @@ impl App {
                 || self.performance.tuning_busy()
                 || self.driver.app.game_overlay
                 || self.capture.following()
+                || self.programs.track_recent()
                 || self.performance.follows_games()
                 || self.performance.overlay_active();
             let automatic = self.driver.automatic || self.driver.automatic_app;
@@ -122,6 +123,7 @@ impl App {
 
     pub(super) fn modal_open(&self) -> bool {
         self.capture_review.is_some()
+            || self.programs.confirming_launch()
             || self.dsr.previewing()
             || self.layout_pending()
             || self.performance.confirming()

@@ -57,6 +57,8 @@ impl App {
                 })
             } else if self.page == Page::Presets {
                 self.presets.smoke_name().into()
+            } else if self.page == Page::Layout {
+                self.layout.smoke_name()
             } else if self.page == Page::Settings
                 && self.editor.group == Some(crate::profiles::Group::Dsr)
             {
@@ -152,6 +154,7 @@ impl App {
                 Page::Displays if self.displays.tab == 3 && self.dsr.next_smoke_tab() => {}
                 Page::Displays if self.displays.tab < 4 => self.displays.tab += 1,
                 Page::Displays => self.go(Page::Layout),
+                Page::Layout if self.layout.next_smoke_tab() => {}
                 Page::Layout => self.go(Page::Video),
                 Page::Video => self.go(Page::Performance),
                 Page::Performance => {

@@ -125,6 +125,7 @@ pub fn publish_capture(
         None => 0,
         Some(Mode::Record) => 1,
         Some(Mode::Replay) => 2,
+        Some(Mode::Both) => 3,
     };
     let flags = mode
         | (u32::from(ready) << 2)
@@ -138,7 +139,7 @@ pub fn capture_status() -> Option<serde_json::Value> {
     let flags = send_to_tray(QUERY_CAPTURE, 0)?.checked_sub(1)?;
     Some(serde_json::json!({
         "running":true,
-        "mode":match flags & 3 {1=>"record",2=>"replay",_=>"idle"},
+        "mode":match flags & 3 {1=>"record",2=>"replay",3=>"both",_=>"idle"},
         "replay_ready":flags & 4!=0,
         "hud_enabled":flags & 8!=0,
         "microphone_enabled":flags & 16!=0,

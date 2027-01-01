@@ -359,6 +359,27 @@ impl Target {
         self.binding.check()
     }
 
+    pub(crate) fn client_size(&self) -> Result<(u32, u32)> {
+        self.before_start()?;
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: GetClientRect checks the live window. Measure the client
+        // area in physical pixels even under a DPI-virtualized caller,
+        // restoring the worker's DPI context before propagating any error.
+        unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let result = GetClientRect(self.hwnd(), &mut rect);
+            if !previous.0.is_null() {
+                let _ = SetThreadDpiAwarenessContext(previous);
+            }
+            result?;
+        }
+        let size = Size::checked(rect.right - rect.left, rect.bottom - rect.top)?;
+        Ok((size.width as u32, size.height as u32))
+    }
+
     pub(crate) fn check_hdr(&self) -> Result<()> {
         crate::capture::video::check_window_hdr(self)
     }

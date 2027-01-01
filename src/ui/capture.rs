@@ -86,6 +86,8 @@ pub(super) struct State {
     stop_key: bool,
     save_key: bool,
     running: bool,
+    changing: bool,
+    gpu_window: bool,
     stopping: bool,
     saving: bool,
     error: Option<String>,
@@ -102,6 +104,8 @@ impl Default for State {
             stop_key: false,
             save_key: false,
             running: false,
+            changing: false,
+            gpu_window: false,
             stopping: false,
             saving: false,
             error: None,
@@ -152,7 +156,12 @@ impl State {
         if self.session.is_some() {
             // A manual recording or replay always stays on its pinned window.
             // Finish a pending save before changing automatic replay sources.
-            if !bound && self.follow.automatic && !self.saving {
+            if !bound
+                && self.follow.automatic
+                && self.mode() == Some(Mode::Replay)
+                && !self.changing
+                && !self.saving
+            {
                 self.follow.tried = None;
                 self.stop();
             }
@@ -234,7 +243,11 @@ impl State {
         self.session.as_ref().map(|session| session.mode)
     }
     pub(super) fn ready_to_save(&self) -> bool {
-        self.mode() == Some(Mode::Replay) && self.running && !self.saving && !self.stopping
+        self.mode().is_some_and(Mode::replaying)
+            && self.running
+            && !self.saving
+            && !self.stopping
+            && !self.changing
     }
     pub(super) fn elapsed(&self) -> Option<String> {
         self.session.as_ref().map(|s| clock(s.started.elapsed()))
@@ -296,8 +309,47 @@ impl State {
         self.error.as_deref().or(self.saved.as_deref())
     }
 
+    pub(super) fn can_toggle(&self) -> bool {
+        self.session.is_none() || (self.running && !self.changing && !self.stopping)
+    }
+
     pub(super) fn start(&mut self, mode: Mode) -> Result<(), String> {
+        if let Some(current) = self.mode() {
+            if current == Mode::Both || current == mode {
+                return Err("This capture mode is already running.".into());
+            }
+            return self.change(Mode::Both);
+        }
         self.launch(mode, None)
+    }
+
+    pub(super) fn toggle(&mut self, feature: Mode) -> Result<(), String> {
+        if !self.can_toggle() {
+            return Err("Wait for the current capture action to finish.".into());
+        }
+        let Some(current) = self.mode() else {
+            return self.start(feature);
+        };
+        if let Some(next) = current.toggled(feature) {
+            self.change(next)
+        } else {
+            self.stop();
+            Ok(())
+        }
+    }
+
+    fn change(&mut self, next: Mode) -> Result<(), String> {
+        if !self.can_toggle() || (self.saving && !next.replaying()) {
+            return Err("Wait for the current capture action to finish.".into());
+        }
+        self.session
+            .as_ref()
+            .ok_or("Capture stopped.")?
+            .change(next)
+            .map_err(|e| format!("{e:#}"))?;
+        self.changing = true;
+        self.error = None;
+        Ok(())
     }
 
     fn launch(&mut self, mode: Mode, automatic_mic: Option<bool>) -> Result<(), String> {
@@ -310,6 +362,8 @@ impl State {
         self.error = None;
         self.saved = None;
         self.running = false;
+        self.changing = false;
+        self.gpu_window = false;
         self.stopping = false;
         self.saving = false;
         let mut options = self.options.clone();
@@ -365,6 +419,8 @@ impl App {
             "Saving replay"
         } else if !self.capture.running {
             "Starting capture"
+        } else if session.mode == Mode::Both {
+            "Record + replay"
         } else if session.mode == Mode::Record {
             "Recording"
         } else {
@@ -382,15 +438,39 @@ impl App {
         let finished = session.finished();
         for event in session.events.try_iter() {
             match event {
-                Event::Running { stop_key, save_key } => {
+                Event::Running {
+                    stop_key,
+                    save_key,
+                    gpu_window,
+                } => {
                     state.running = true;
+                    state.gpu_window = gpu_window;
                     state.stop_key = stop_key;
                     state.save_key = save_key;
-                    self.overlay.game_notice(if session.mode == Mode::Record {
-                        "Recording started"
-                    } else {
-                        "Instant replay started"
+                    self.overlay.game_notice(match session.mode {
+                        Mode::Both => "Recording and instant replay started",
+                        Mode::Record => "Recording started",
+                        Mode::Replay => "Instant replay started",
                     });
+                }
+                Event::Changed { mode, save_key } => {
+                    if mode.recording() != session.mode.recording() {
+                        session.started = std::time::Instant::now();
+                    }
+                    session.mode = mode;
+                    state.changing = false;
+                    state.save_key = save_key;
+                    self.overlay.game_notice(match mode {
+                        Mode::Both => "Recording and instant replay on",
+                        Mode::Record => "Replay off. Recording continues.",
+                        Mode::Replay => "Saving recording. Replay stays on.",
+                    });
+                }
+                Event::ChangeFailed(error) => {
+                    state.changing = false;
+                    self.overlay
+                        .game_notice("Capture unchanged. Check Capture in VectorPanel.");
+                    state.error = Some(error);
                 }
                 Event::Stopping => {
                     state.stopping = true;
@@ -401,9 +481,11 @@ impl App {
                     state.saving = true;
                     state.error = None;
                 }
-                Event::Saved(path) => {
+                Event::Saved { path, replay } => {
                     self.overlay.game_notice("Video saved to Gallery");
-                    state.saving = false;
+                    if replay {
+                        state.saving = false;
+                    }
                     self.gallery.capture_saved();
                     state.error = None;
                     state.saved = Some(format!("Saved {}", path.display()));
@@ -423,6 +505,13 @@ impl App {
                         crate::tray::Action::Capture,
                     );
                     state.error = Some(error);
+                }
+                Event::StorageWarning(warning) => {
+                    self.overlay
+                        .game_notice("Video saved. Check storage in Capture.");
+                    self.background
+                        .notify("Video storage", &warning, crate::tray::Action::Capture);
+                    state.error = Some(warning);
                 }
             }
         }
@@ -540,6 +629,7 @@ impl App {
         let ready = state.ready_to_save();
         let mut start = None;
         let mut stop = false;
+        let mut toggle = None;
         let mut save = false;
 
         let mut changed = false;
@@ -552,10 +642,10 @@ impl App {
                         ui.label(heading(
                             format!(
                                 "{}  ·  {elapsed}",
-                                if session.mode == Mode::Record {
-                                    "Recording"
-                                } else {
-                                    "Instant replay"
+                                match session.mode {
+                                    Mode::Record => "Recording",
+                                    Mode::Replay => "Instant replay",
+                                    Mode::Both => "Recording + replay",
                                 },
                             ),
                             19.,
@@ -565,10 +655,19 @@ impl App {
                                 if state.mic_enabled() {
                                     mute_button(ui, state);
                                 }
-                                if regular(ui, "Stop").clicked() {
+                                if regular(
+                                    ui,
+                                    if session.mode == Mode::Both {
+                                        "Stop both"
+                                    } else {
+                                        "Stop"
+                                    },
+                                )
+                                .clicked()
+                                {
                                     stop = true;
                                 }
-                                if session.mode == Mode::Replay
+                                if session.mode.replaying()
                                     && ui
                                         .add_enabled_ui(ready, |ui| primary(ui, "Save replay"))
                                         .inner
@@ -580,8 +679,38 @@ impl App {
                         });
                     });
                     if state.running {
+                        ui.add_enabled_ui(state.can_toggle(), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if session.mode.replaying()
+                                    && regular(
+                                        ui,
+                                        if session.mode.recording() {
+                                            "Stop recording"
+                                        } else {
+                                            "Start recording"
+                                        },
+                                    )
+                                    .clicked()
+                                {
+                                    toggle = Some(Mode::Record);
+                                }
+                                if session.mode.recording()
+                                    && regular(
+                                        ui,
+                                        if session.mode.replaying() {
+                                            "Turn off replay"
+                                        } else {
+                                            "Turn on replay"
+                                        },
+                                    )
+                                    .clicked()
+                                {
+                                    toggle = Some(Mode::Replay);
+                                }
+                            });
+                        });
                         let mut keys = Vec::new();
-                        if session.mode == Mode::Replay {
+                        if session.mode.replaying() {
                             keys.push(if state.save_key {
                                 "Save replay with Ctrl+Shift+F8"
                             } else {
@@ -595,7 +724,9 @@ impl App {
                         });
                         ui.label(note(keys.join("  ·  ")));
                     }
-                    ui.label(note(if state.options.window_only {
+                    ui.label(note(if state.gpu_window {
+                        "GPU window capture · NVENC. Keep the selected window visible. Resizing keeps the original video dimensions."
+                    } else if state.options.window_only {
                         "Only the selected window is being captured. Keep it open at its original size."
                     } else {
                         "Your entire selected display is being captured, including while VectorPanel is in the tray."
@@ -619,6 +750,9 @@ impl App {
                                 if regular(ui, "Start instant replay").clicked() {
                                     start = Some(Mode::Replay);
                                 }
+                                if regular(ui, "Start both").clicked() {
+                                    start = Some(Mode::Both);
+                                }
                             },
                         );
                         if state.options.ffmpeg.is_none() {
@@ -629,6 +763,7 @@ impl App {
                     });
                 }
             });
+            ui.label(note("Recording and replay share one encoder and audio mix. Switching modes uses whole seconds. Keep room for a second copy of the recording while it saves."));
             if let Some(error) = &state.error {
                 status(ui, error, Tone::Error);
             }
@@ -653,6 +788,10 @@ impl App {
                 state.error = Some(error);
             }
             ui.ctx().request_repaint();
+        } else if let Some(mode) = toggle {
+            if let Err(error) = state.toggle(mode) {
+                state.error = Some(error);
+            }
         } else if stop {
             state.stop();
         } else if save && let Err(error) = state.save_replay() {

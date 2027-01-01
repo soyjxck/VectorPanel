@@ -531,11 +531,7 @@ impl App {
                 } else {
                     Mode::Replay
                 };
-                if self.capture.mode() == Some(requested) {
-                    self.capture.stop();
-                } else {
-                    self.capture.start(requested)?;
-                }
+                self.capture.toggle(requested)?;
             }
         }
         Ok(())
@@ -574,7 +570,7 @@ impl App {
                         p.circle_filled(
                             left + vec2(15., 0.),
                             4.,
-                            if self.capture.mode() == Some(Mode::Record) {
+                            if self.capture.mode().is_some_and(Mode::recording) {
                                 c.error
                             } else {
                                 c.green

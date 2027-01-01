@@ -199,6 +199,12 @@ pub(super) fn source(ui: &mut Ui, options: &mut Options) -> bool {
         {
             status(ui, &format!("{e:#}"), Tone::Warning);
         }
+        changed |= toggle(ui, &mut options.gpu_window, "Prefer GPU window capture").changed();
+        ui.label(note(if options.gpu_window && options.nvenc && !options.hdr && options.window_filter.is_none() {
+            "FFmpeg gfxcapture can keep SDR frames on the GPU and handle resizing. Turn this off to use the compatibility path."
+        } else {
+            "Keep the window at its original size. GPU window capture requires NVENC, SDR and no filters applied to media."
+        }));
         changed |= game_preferences(ui, options);
         if options.window_filter.is_some() {
             ui.label(note(
@@ -227,7 +233,7 @@ fn game_preferences(ui: &mut Ui, options: &mut Options) -> bool {
         ui.label(note("Selects recognised game windows and saved profiles. Choosing a window manually turns this off."));
     } else {
         ui.label(note(
-            "Select the game window again after restarting. Keep it open at the same size.",
+            "Select the game window again after restarting. Minimizing or closing it stops capture.",
         ));
     }
     let selected = options.selected_game().map(str::to_owned);

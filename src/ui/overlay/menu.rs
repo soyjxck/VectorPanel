@@ -98,8 +98,8 @@ impl App {
             ui.spacing_mut().item_spacing.y = 4.;
         }
         let mode = self.capture.mode();
-        let recording = mode == Some(Mode::Record);
-        let replay = mode == Some(Mode::Replay);
+        let recording = mode.is_some_and(Mode::recording);
+        let replay = mode.is_some_and(Mode::replaying);
         let opts = &self.capture.options;
         let ready = self.capture.configured();
         let needs_window = opts.window_only && opts.window.is_none();
@@ -186,7 +186,7 @@ impl App {
             } else {
                 "Start"
             },
-            !replay,
+            self.capture.can_toggle(),
             recording,
         );
         shortcut(
@@ -207,7 +207,7 @@ impl App {
             } else {
                 "Off"
             },
-            !recording,
+            self.capture.can_toggle(),
             replay,
         );
         shortcut(

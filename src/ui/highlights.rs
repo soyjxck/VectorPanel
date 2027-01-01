@@ -24,6 +24,8 @@ struct Options {
     kills: bool,
     assists: bool,
     multikills: bool,
+    objectives: bool,
+    deaths: bool,
     delay: u8,
     cs2: gsi::Filters,
     dota: gsi::Filters,
@@ -36,6 +38,8 @@ impl Default for Options {
             kills: true,
             assists: false,
             multikills: true,
+            objectives: false,
+            deaths: false,
             delay: 4,
             cs2: Default::default(),
             dota: Default::default(),
@@ -49,6 +53,10 @@ struct Settings {
     options: Options,
     #[serde(default)]
     game_log: logs::Profile,
+    #[serde(default)]
+    warcraft: logs::FeedSettings,
+    #[serde(default)]
+    elite: logs::FeedSettings,
 }
 
 impl Settings {
@@ -77,7 +85,8 @@ impl Settings {
 
 impl Options {
     fn watching(self) -> bool {
-        self.enabled && (self.kills || self.assists || self.multikills)
+        self.enabled
+            && (self.kills || self.assists || self.multikills || self.objectives || self.deaths)
     }
 }
 
@@ -87,6 +96,15 @@ impl Options {
 enum Moment {
     LogMatch,
     Advancement,
+    Death,
+    EliteBounty,
+    ElitePromotion,
+    ElitePvp,
+    EliteDeath,
+    WowWipe,
+    WowBoss,
+    WowKeystone,
+    Objective,
     Assist,
     CsAssist,
     DotaAssist,
@@ -105,6 +123,15 @@ impl Moment {
         match self {
             Self::LogMatch => "Game log match",
             Self::Advancement => "Minecraft advancement",
+            Self::Death => "Champion death",
+            Self::Objective => "League objective secured",
+            Self::EliteBounty => "Elite Dangerous bounty",
+            Self::ElitePvp => "Elite Dangerous PvP kill",
+            Self::ElitePromotion => "Elite Dangerous promotion",
+            Self::EliteDeath => "Elite Dangerous death",
+            Self::WowBoss => "Warcraft boss defeated",
+            Self::WowWipe => "Warcraft wipe",
+            Self::WowKeystone => "Warcraft keystone completed",
             Self::MinecraftKill => "Minecraft kill",
             Self::Assist => "Assist",
             Self::CsAssist => "CS2 assist",
@@ -133,6 +160,8 @@ pub(super) struct State {
     cs2: gsi::Integration,
     dota: gsi::Integration,
     log: logs::Watcher,
+    warcraft: logs::Watcher,
+    elite: logs::Watcher,
     ready: bool,
     pending: Option<Pending>,
     error: Option<String>,
@@ -144,6 +173,8 @@ impl Default for State {
         Self {
             options: settings.options,
             log: logs::Watcher::new(settings.game_log),
+            warcraft: logs::Watcher::feed(logs::Feed::Warcraft, settings.warcraft),
+            elite: logs::Watcher::feed(logs::Feed::Elite, settings.elite),
             monitor: None,
             status: league::Status::Waiting,
             cs2: gsi::Integration::new(gsi::Game::Cs2),
@@ -184,6 +215,8 @@ impl State {
         self.cs2.stop();
         self.dota.stop();
         self.log.stop();
+        self.warcraft.stop();
+        self.elite.stop();
         self.status = league::Status::Waiting;
         self.pending = None;
     }
@@ -254,6 +287,8 @@ impl State {
             self.cs2.tick(ctx, self.options.cs2, self.ready),
             self.dota.tick(ctx, self.options.dota, self.ready),
             self.log.tick(ctx, self.ready),
+            self.warcraft.tick(ctx, self.ready),
+            self.elite.tick(ctx, self.ready),
         ]
         .into_iter()
         .flatten()
@@ -291,6 +326,8 @@ impl State {
         self.cs2.show(ui, &mut self.options.cs2);
         self.dota.show(ui, &mut self.options.dota);
         let log_changed = self.log.show(ui);
+        let wow_changed = self.warcraft.show_feed(ui);
+        let elite_changed = self.elite.show_feed(ui);
         card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 7.;
@@ -310,19 +347,24 @@ impl State {
                     ui.checkbox(&mut self.options.kills, "Champion kills");
                     ui.checkbox(&mut self.options.assists, "Assists");
                     ui.checkbox(&mut self.options.multikills, "Multikills");
+                    ui.checkbox(&mut self.options.objectives, "Objectives secured");
+                    ui.checkbox(&mut self.options.deaths, "Your deaths");
                 });
+                ui.label(note("Objectives count your finishing blows on turrets, inhibitors, dragons, Herald and Baron."));
             });
             ui.label(note(
                 "Only your live League events count. Match history and ambiguous names are skipped. \
                  Player data stays in memory on this PC.",
             ));
         });
-        if previous != self.options || log_changed {
+        if previous != self.options || log_changed || wow_changed || elite_changed {
             self.reset();
             if !cfg!(any(test, feature = "ui-smoke-test")) {
                 self.error = Settings {
                     options: self.options,
                     game_log: self.log.profile.clone(),
+                    warcraft: self.warcraft.feed_settings(),
+                    elite: self.elite.feed_settings(),
                 }
                 .persist()
                 .err()

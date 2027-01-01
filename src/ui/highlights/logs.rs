@@ -1,9 +1,11 @@
 //! Opt-in, local UTF-8 log tail. The worker sends only status and fresh
 //! events to the UI. File contents stay on the worker.
 use super::Moment;
+mod feeds;
 use crate::ui::theme::*;
 use anyhow::{Context as _, Result, ensure};
 use eframe::egui::{Context, TextEdit, Ui};
+pub(super) use feeds::{Feed, FeedSettings};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -30,6 +32,8 @@ const INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Profile {
+    #[serde(skip)]
+    feed: Option<(Feed, FeedSettings)>,
     enabled: bool,
     file: Option<PathBuf>,
     minecraft: bool,
@@ -42,6 +46,7 @@ pub(super) struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            feed: None,
             enabled: false,
             file: None,
             minecraft: true,
@@ -68,6 +73,9 @@ fn log_extension(path: &Path) -> bool {
 
 impl Profile {
     fn configured(&self) -> bool {
+        if let Some((kind, options)) = &self.feed {
+            return options.configured(*kind);
+        }
         self.file.as_deref().is_some_and(log_extension)
             && if self.minecraft {
                 username(&self.player) && (self.kills || self.advancements)
@@ -78,6 +86,9 @@ impl Profile {
     }
 
     fn event(&self, line: &str) -> Option<Moment> {
+        if let Some((kind, options)) = &self.feed {
+            return kind.event(options, line);
+        }
         if !self.minecraft {
             return line.contains(self.text.trim()).then_some(Moment::LogMatch);
         }
@@ -116,6 +127,7 @@ impl Profile {
 
 #[derive(Default)]
 struct Cursor {
+    active: Option<(Instant, PathBuf)>,
     id: Option<(u32, u32, u32, u64)>,
     offset: u64,
     last: Option<Instant>,
@@ -126,7 +138,17 @@ struct Cursor {
 
 impl Cursor {
     fn poll(&mut self, profile: &Profile, now: Instant) -> Result<Option<Moment>> {
-        let path = profile.file.as_deref().context("Choose a game log.")?;
+        let path =
+            if let Some((kind, options)) = &profile.feed {
+                if self.active.as_ref().is_none_or(|(at, _)| {
+                    now.saturating_duration_since(*at) >= Duration::from_secs(2)
+                }) {
+                    self.active = Some((now, kind.latest(options)?));
+                }
+                self.active.as_ref().unwrap().1.as_path()
+            } else {
+                profile.file.as_deref().context("Choose a game log.")?
+            };
         ensure!(log_extension(path), "Choose a .log or .txt file.");
         crate::capture::storage::check_directory(path.parent().context("Missing log folder.")?)?;
         let mut file = File::options()
@@ -153,7 +175,12 @@ impl Cursor {
         let end = meta.len();
         let mut baseline = self.id != Some(id)
             || end < self.offset
-            || end - self.offset > MAX_DELTA
+            || end - self.offset
+                > if profile.feed.is_some() {
+                    4 << 20
+                } else {
+                    MAX_DELTA
+                }
             || self
                 .last
                 .is_none_or(|last| now.saturating_duration_since(last) > MAX_AGE);

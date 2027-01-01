@@ -11,6 +11,8 @@ use std::{
     sync::OnceLock,
 };
 
+pub mod optimize;
+
 #[derive(Deserialize)]
 struct Catalog {
     schema_version: u32,
@@ -118,14 +120,52 @@ fn decode(bytes: &[u8]) -> Result<Catalog> {
     GzDecoder::new(bytes)
         .take(16 * 1024 * 1024)
         .read_to_end(&mut json)?;
-    let catalog: Catalog = serde_json::from_slice(&json).context("Invalid game data")?;
+    let mut catalog: Catalog = serde_json::from_slice(&json).context("Invalid game data")?;
     ensure!(
         catalog.schema_version == 1 && !catalog.games.is_empty(),
         "Unsupported game catalog"
     );
     let mut ids = HashSet::new();
     let mut apps = HashSet::new();
-    for g in &catalog.games {
+    for g in &mut catalog.games {
+        // Supplement missing executable metadata for non-Steam installations.
+        // Keep shared launchers out of the library lookup. These aliases do
+        // not grant access to any path or change the editor's process checks.
+        let binaries: &[&str] = match g.id.as_str() {
+            "elden-ring" => &["eldenring.exe"],
+            "elden-ring-nightreign" => &["nightreign.exe"],
+            "borderlands-3" => &["Borderlands3.exe"],
+            // Keep the ambiguous ACS.exe name out of executable matching.
+            // Steam AppID and exact title matches still work.
+            "assetto-corsa" => &["acs_x86.exe", "AssettoCorsa.exe"],
+            "satisfactory" => &[
+                "FactoryGame.exe",
+                "FactoryGame-Win64-Shipping.exe",
+                "FactoryGameSteam.exe",
+                "FactoryGameSteam-Win64-Shipping.exe",
+                "FactoryGameEGS.exe",
+                "FactoryGameEGS-Win64-Shipping.exe",
+            ],
+            "clair-obscur-expedition-33" => &["Sandfall.exe", "Sandfall-Win64-Shipping.exe"],
+            "fortnite" => &["FortniteClient-Win64-Shipping.exe"],
+            "marvel-rivals" => &["Marvel-Win64-Shipping.exe"],
+            "remnant-ii" => &["Remnant2.exe", "Remnant2-Win64-Shipping.exe"],
+            "the-elder-scrolls-iv-oblivion-remastered" => &[
+                "OblivionRemastered.exe",
+                "OblivionRemastered-Win64-Shipping.exe",
+            ],
+            "skyrim-special-edition" => &["SkyrimSE.exe"],
+            _ => &[],
+        };
+        for &name in binaries {
+            if !g
+                .executables
+                .iter()
+                .any(|exe| exe.eq_ignore_ascii_case(name))
+            {
+                g.executables.push(name.into());
+            }
+        }
         ensure!(
             ids.insert(&g.id) && g.steam.is_none_or(|id| apps.insert(id)),
             "Duplicate game"
@@ -225,6 +265,21 @@ mod tests {
                 .iter()
                 .any(|s| s.label.contains("Multi Frame Generation") && s.unavailable)
         );
+    }
+    #[test]
+    fn matches_non_steam_copies_but_never_a_shared_launcher() {
+        for (exe, id) in [
+            (r"D:\Game\NIGHTREIGN.exe", "elden-ring-nightreign"),
+            ("EldenRing.exe", "elden-ring"),
+            ("FactoryGameEGS-Win64-Shipping.exe", "satisfactory"),
+            ("FortniteClient-Win64-Shipping.exe", "fortnite"),
+            ("Borderlands3.exe", "borderlands-3"),
+            ("acs_x86.exe", "assetto-corsa"),
+        ] {
+            assert_eq!(for_exe(exe).unwrap().id, id);
+        }
+        assert!(for_exe("start_protected_game.exe").is_none());
+        assert!(for_exe("ACS.exe").is_none());
     }
     #[test]
     fn ids_precede_exe_matches() {

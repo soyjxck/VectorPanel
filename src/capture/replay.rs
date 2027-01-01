@@ -1,6 +1,10 @@
-use super::{Action, Event, Options, Process, output};
+//! One encoder produces independently decodable, immutable one-second segments.
+//! The replay history and the recording each retain the segments they need.
+//! Starting or stopping either output never reopens a source or changes audio.
+use super::{Action, Event, Mode, Options, Process, free_bytes, output, storage::Budget};
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -9,147 +13,278 @@ use std::{
 };
 use tempfile::{TempDir, TempPath};
 
-// The writer wraps only after these additional slots. A save takes a private
-// snapshot of closed segments and rejects it if the writer caught up.
 pub(super) const SPARE: u32 = 8;
-pub(super) struct Buffer {
-    budget: Option<super::storage::Budget>,
-    ring: TempDir,
-    pending: Option<(Instant, f64)>,
-    snapshot: Option<Snapshot>,
-    saving: Option<Export>,
+
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    id: u64,
+    duration: f64,
 }
 
-struct Snapshot {
-    index: Index,
-    saved: TempDir,
-    copied: usize,
+impl Segment {
+    fn name(self) -> String {
+        format!("clip-{:03}.mkv", self.id)
+    }
+
+    fn parse(line: &str) -> Result<Self> {
+        let mut fields = line.split(',');
+        let name = fields.next().unwrap_or_default();
+        let id = name
+            .strip_prefix("clip-")
+            .and_then(|s| s.strip_suffix(".mkv"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .context("Invalid segment name.")?;
+        let start: f64 = fields
+            .next()
+            .context("Missing segment timestamp.")?
+            .parse()?;
+        let end: f64 = fields
+            .next()
+            .context("Missing segment timestamp.")?
+            .parse()?;
+        let segment = Self {
+            id,
+            duration: end - start,
+        };
+        ensure!(
+            id < u64::from(u32::MAX)
+                && segment.name() == name
+                && fields.next().is_none()
+                && start >= 0.
+                && end.is_finite()
+                && end > start,
+            "Invalid capture index."
+        );
+        Ok(segment)
+    }
+}
+
+// NTFS hard links can safely be shared because sequence numbers never wrap.
+// An output on an exFAT volume falls back to copying an immutable segment.
+struct Archive {
+    folder: TempDir,
     manifest: String,
+    bytes: u64,
+    recording: bool,
+}
+
+impl Archive {
+    fn new(opts: &Options, recording: bool) -> Result<Self> {
+        Ok(Self {
+            folder: tempfile::Builder::new()
+                .prefix(if recording {
+                    ".vectorpanel-recording-"
+                } else {
+                    ".vectorpanel-clip-"
+                })
+                .tempdir_in(&opts.folder)?,
+            manifest: String::from("ffconcat version 1.0\n"),
+            bytes: 0,
+            recording,
+        })
+    }
+
+    fn add(&mut self, ring: &Path, segment: Segment) -> Result<()> {
+        use std::fmt::Write;
+        let name = segment.name();
+        let original = ring.join(&name);
+        let info = fs::symlink_metadata(&original)?;
+        ensure!(info.is_file() && info.len() > 0, "Missing capture segment.");
+        let dest = self.folder.path().join(&name);
+        if fs::hard_link(&original, &dest).is_err() {
+            ensure!(!dest.try_exists()?, "Repeated capture segment.");
+            ensure!(
+                fs::copy(&original, dest)? == info.len(),
+                "Incomplete segment copy."
+            );
+        }
+        self.bytes += info.len();
+        // Anchor audio packets straddling a GOP to the video clock.
+        writeln!(
+            self.manifest,
+            "file {name}\nduration {:.6}",
+            segment.duration
+        )?;
+        Ok(())
+    }
+
+    fn preserve(self, reason: anyhow::Error) -> anyhow::Error {
+        // A failed long recording must remain recoverable. Never retain
+        // a discarded replay buffer or an empty recording.
+        if !self.recording || self.bytes == 0 {
+            return reason;
+        }
+        let folder = self.folder.keep();
+        let _ = fs::write(folder.join("clips.ffconcat"), self.manifest);
+        reason.context(format!("Recording segments kept in {}.", folder.display()))
+    }
+
+    fn export(self, opts: &Options) -> Result<Export> {
+        let file = self.folder.path().join("video.mkv");
+        let run = || -> Result<Process> {
+            ensure!(self.bytes > 0, "No complete video frames yet.");
+            fs::write(self.folder.path().join("clips.ffconcat"), &self.manifest)?;
+            let mut cmd = Command::new(opts.ffmpeg.as_deref().context("Choose FFmpeg first.")?);
+            cmd.current_dir(self.folder.path())
+                .args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-xerror",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "1",
+                    "-i",
+                    "clips.ffconcat",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a?",
+                    "-c",
+                    "copy",
+                    "-n",
+                    "-f",
+                    "matroska",
+                ])
+                .arg(&file);
+            Process::spawn(&mut cmd, self.folder.path())
+        };
+        match run() {
+            Ok(process) => Ok(Export {
+                process,
+                file,
+                started: Instant::now(),
+                archive: self,
+            }),
+            Err(error) => Err(self.preserve(error)),
+        }
+    }
 }
 
 struct Export {
     process: Process,
     file: PathBuf,
     started: Instant,
-    _snapshot: TempDir,
+    archive: Archive,
 }
 
-struct Index {
-    files: Vec<String>,
-    durations: Vec<f64>,
-    end: f64,
-}
-
-impl Index {
-    fn read(dir: &Path, seconds: u32) -> Result<Self> {
-        let list = dir.join("clips.csv");
-        if !list.exists() {
-            return Ok(Self {
-                files: vec![],
-                durations: vec![],
-                end: 0.,
-            });
-        }
-        Self::parse(&fs::read_to_string(list)?, seconds)
-    }
-
-    fn parse(csv: &str, seconds: u32) -> Result<Self> {
-        let mut used = vec![false; (seconds + SPARE) as usize];
-        let mut files = vec![];
-        let mut durations = vec![];
-        let mut end = 0.;
-        for line in csv.lines() {
-            let mut fields = line.split(',');
-            let name = fields.next().unwrap_or_default();
-            let slot = name
-                .strip_prefix("clip-")
-                .and_then(|s| s.strip_suffix(".mkv"))
-                .and_then(|s| s.parse::<u32>().ok())
-                .context("Invalid replay filename")?;
+impl Export {
+    fn poll(
+        &mut self,
+        opts: &Options,
+        budget: &mut Option<Budget>,
+        reserved: u64,
+        events: &Sender<Event>,
+    ) -> Result<bool> {
+        let Some(exit) = self.process.process.try_wait()? else {
             ensure!(
-                slot < seconds + SPARE
-                    && name == format!("clip-{slot:03}.mkv")
-                    && files.len() < seconds as usize
-                    && !used[slot as usize],
-                "Invalid replay index."
+                self.started.elapsed() < Duration::from_secs(30 + self.archive.bytes / 25_000_000),
+                "Video export timed out."
             );
-            used[slot as usize] = true;
-            let start: f64 = fields.next().context("Missing replay timestamp")?.parse()?;
-            let next: f64 = fields.next().context("Missing replay timestamp")?.parse()?;
-            ensure!(
-                fields.next().is_none()
-                    && start.is_finite()
-                    && next.is_finite()
-                    && start >= 0.
-                    && next > start
-                    && next > end,
-                "Invalid replay timestamps."
-            );
-            files.push(name.to_owned());
-            durations.push(next - start);
-            end = next;
-        }
-        Ok(Self {
-            files,
-            durations,
-            end,
-        })
+            return Ok(false);
+        };
+        ensure!(exit.success(), "{}", self.process.diagnostic());
+        let bytes = fs::metadata(&self.file)?.len();
+        ensure!(bytes > 512, "No video was written.");
+        let file = output(
+            &opts.folder,
+            if self.archive.recording {
+                "Recording"
+            } else {
+                "Replay"
+            },
+        )?;
+        persist_video(
+            &self.file,
+            file,
+            self.archive.recording,
+            bytes.saturating_add(reserved),
+            budget,
+            events,
+        )?;
+        Ok(true)
     }
 }
 
-impl Snapshot {
-    fn start(opts: &Options, index: Index) -> Result<Self> {
-        Ok(Self {
-            index,
-            saved: tempfile::Builder::new()
-                .prefix(".vectorpanel-clip-")
-                .tempdir_in(&opts.folder)?,
-            copied: 0,
-            manifest: String::from("ffconcat version 1.0\n"),
-        })
-    }
-
-    // Copy oldest-first in short batches so the capture worker still handles
-    // stop and hotplug. Each copied second gives the writer another free slot.
-    // Validate the oldest slot in this batch *after* the copy.
-    fn advance(&mut self, ring: &Path, opts: &Options) -> Result<bool> {
-        let first = self.copied;
-        let started = Instant::now();
-        while self.copied < self.index.files.len() {
-            let file = &self.index.files[self.copied];
-            let duration = self.index.durations[self.copied];
-            let src = ring.join(file);
-            ensure!(
-                fs::symlink_metadata(&src)?.is_file(),
-                "Invalid replay segment."
-            );
-            fs::copy(src, self.saved.path().join(file))?;
-            // Anchor AAC packets straddling a GOP to the video clock.
-            self.manifest
-                .push_str(&format!("file {file}\nduration {duration:.6}\n"));
-            self.copied += 1;
-            if started.elapsed() >= Duration::from_millis(25) {
-                break;
-            }
+// The storage limit stops a growing recording. Its last completed segment
+// may cross that limit. Deliver those frames and account for them even then.
+// A replay is optional and must always fit alongside the original recording.
+pub(super) fn persist_video(
+    source: &Path,
+    file: PathBuf,
+    recording: bool,
+    incoming: u64,
+    budget: &mut Option<Budget>,
+    events: &Sender<Event>,
+) -> Result<()> {
+    let mut warning = None;
+    if let Some(budget) = budget
+        && let Err(error) = budget.reserve(incoming)
+    {
+        if !recording {
+            return Err(error);
         }
-        let current = Index::read(ring, opts.seconds)?;
-        ensure!(
-            consistent(self.index.end, current.end, first),
-            "The disk was too slow to take a consistent replay snapshot."
-        );
-        Ok(self.copied == self.index.files.len())
+        warning = Some(format!(
+            "Recording saved beyond the storage limit. {error:#}"
+        ));
     }
+    TempPath::try_from_path(source)?.persist_noclobber(&file)?;
+    let _ = events.send(Event::Saved {
+        path: file.clone(),
+        replay: !recording,
+    });
+    if let Some(budget) = budget
+        && let Err(error) = budget.track(&file)
+    {
+        warning = Some(format!(
+            "Video saved to {}. Could not update the storage index. {error:#}",
+            file.display()
+        ));
+    }
+    if let Some(msg) = warning {
+        let _ = events.send(Event::StorageWarning(msg));
+    }
+    Ok(())
 }
 
-fn consistent(original: f64, now: f64, copied: usize) -> bool {
-    now >= original && now - original < f64::from(SPARE - 1) + copied as f64
+pub(super) struct Buffer {
+    ring: TempDir,
+    budget: Option<Budget>,
+    // The writer publishes a short rolling CSV of *closed* segments.
+    next: u64,
+    refresh: Instant,
+    history: VecDeque<Segment>,
+    replay_from: Option<u64>,
+    recording: Option<(u64, Archive)>,
+    recording_export: Option<Export>,
+    pending: Option<(Instant, u64)>,
+    snapshot: Option<(VecDeque<Segment>, Archive)>,
+    saving: Option<Export>,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // Last-resort recovery on IO failures, stalled encoders or a worker
+        // panic. Only explicit recordings survive, never the replay history.
+        let interrupted = || anyhow::anyhow!("Recording interrupted.");
+        if let Some((_, recording)) = self.recording.take() {
+            let _ = recording.preserve(interrupted());
+        }
+        if let Some(job) = self.recording_export.take() {
+            drop(job.process);
+            let _ = job.archive.preserve(interrupted());
+        }
+    }
 }
 
 impl Buffer {
     pub fn configure(
         cmd: &mut Command,
         opts: &Options,
-        budget: Option<super::storage::Budget>,
+        budget: Option<Budget>,
+        mode: Mode,
     ) -> Result<Self> {
         let ring = tempfile::Builder::new()
             .prefix(".vectorpanel-buffer-")
@@ -168,10 +303,8 @@ impl Buffer {
             "segment",
             "-segment_time",
             "1",
-            "-segment_wrap",
-            &(opts.seconds + SPARE).to_string(),
             "-segment_list_size",
-            &opts.seconds.to_string(),
+            &SPARE.to_string(),
             "-segment_list_type",
             "csv",
             "-segment_list",
@@ -180,16 +313,30 @@ impl Buffer {
             "1",
             "-segment_format",
             "matroska",
-            "-y",
+            "-n",
             "clip-%03d.mkv",
         ]);
         Ok(Self {
-            budget,
             ring,
+            budget,
+            next: 0,
+            refresh: Instant::now(),
+            history: VecDeque::new(),
+            replay_from: mode.replaying().then_some(0),
+            recording: if mode.recording() {
+                Some((0, Archive::new(opts, true)?))
+            } else {
+                None
+            },
+            recording_export: None,
             pending: None,
             snapshot: None,
             saving: None,
         })
+    }
+
+    pub fn recording(&self) -> bool {
+        self.recording.is_some()
     }
 
     pub fn copying(&self) -> bool {
@@ -202,80 +349,156 @@ impl Buffer {
         self.saving = None;
     }
 
-    fn export(opts: &Options, snapshot: Snapshot) -> Result<Export> {
-        let Snapshot {
-            saved, manifest, ..
-        } = snapshot;
-        fs::write(saved.path().join("clips.ffconcat"), manifest)?;
-        // A cancelled or failed remux must not appear in the gallery.
-        let file = saved.path().join("replay.mkv");
-        let mut cmd = Command::new(opts.ffmpeg.as_deref().context("Choose FFmpeg first.")?);
-        cmd.current_dir(saved.path())
-            .args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "1",
-                "-i",
-                "clips.ffconcat",
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-c",
-                "copy",
-                "-n",
-                "-f",
-                "matroska",
-            ])
-            .arg(&file);
-        let process = Process::spawn(&mut cmd, saved.path())?;
-        Ok(Export {
-            process,
-            file,
-            started: Instant::now(),
-            _snapshot: saved,
-        })
+    fn collect(&mut self, opts: &Options) -> Result<()> {
+        let index = self.ring.path().join("clips.csv");
+        if !index.try_exists()? {
+            self.refresh = Instant::now();
+            return Ok(());
+        }
+        ensure!(
+            fs::symlink_metadata(&index)?.is_file() && fs::metadata(&index)?.len() < 8192,
+            "Invalid capture index."
+        );
+        let csv = fs::read_to_string(index)?;
+        for segment in csv.lines().map(Segment::parse) {
+            let segment = segment?;
+            if segment.id < self.next {
+                continue;
+            }
+            ensure!(
+                segment.id == self.next,
+                "Capture could not keep up with the encoder."
+            );
+            if let Some((from, archive)) = &mut self.recording
+                && segment.id >= *from
+            {
+                archive.add(self.ring.path(), segment)?;
+            }
+            self.history.push_back(segment);
+            self.next += 1;
+        }
+        self.refresh = Instant::now();
+        let from = self
+            .replay_from
+            .unwrap_or(self.next)
+            .max(self.next.saturating_sub(opts.seconds.into()));
+        // Segments awaiting a private snapshot must survive until linked.
+        let keep = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.0.front())
+            .map_or(from, |s| from.min(s.id));
+        while self.history.front().is_some_and(|s| s.id < keep) {
+            let segment = self.history.front().unwrap();
+            fs::remove_file(self.ring.path().join(segment.name()))?;
+            self.history.pop_front();
+        }
+        Ok(())
     }
 
-    fn update(&mut self, opts: &Options, save: bool, events: &Sender<Event>) -> Result<()> {
+    pub fn change(&mut self, opts: &Options, mode: Mode) -> Result<()> {
+        self.collect(opts)?;
+        // Skip the open segment when enabling a feature. It may contain
+        // material from before the click, including earlier microphone audio.
+        let first = self.next + 1;
+        if mode.replaying() && self.replay_from.is_none() {
+            ensure!(
+                free_bytes(&opts.folder)? > opts.replay_space_bytes() + self.reserved(),
+                "Not enough room for instant replay alongside this recording."
+            );
+        }
+        if !mode.replaying() {
+            ensure!(
+                self.pending.is_none() && self.snapshot.is_none() && self.saving.is_none(),
+                "Wait for the replay save to finish first."
+            );
+        }
+        if mode.recording() && self.recording.is_none() {
+            ensure!(
+                self.recording_export.is_none(),
+                "The previous recording is still saving."
+            );
+            self.recording = Some((first, Archive::new(opts, true)?));
+        }
+        if !mode.recording()
+            && let Some((_, archive)) = self.recording.as_ref()
+        {
+            ensure!(
+                archive.bytes > 0,
+                "Wait for the first complete second of video."
+            );
+            self.end_recording(opts)?;
+        }
+        self.replay_from = mode.replaying().then(|| self.replay_from.unwrap_or(first));
+        Ok(())
+    }
+
+    fn end_recording(&mut self, opts: &Options) -> Result<()> {
+        if let Some((_, archive)) = self.recording.take() {
+            self.recording_export = Some(archive.export(opts)?);
+        }
+        Ok(())
+    }
+
+    pub fn reserved(&self) -> u64 {
+        self.recording.as_ref().map_or(0, |r| r.1.bytes)
+            + self
+                .recording_export
+                .as_ref()
+                .map_or(0, |e| e.archive.bytes)
+    }
+
+    pub fn check_space(&mut self) -> Result<()> {
+        let incoming = self.reserved();
+        if let Some(budget) = &mut self.budget {
+            budget.reserve(incoming)?;
+        }
+        Ok(())
+    }
+
+    fn export_recording(&mut self, opts: &Options, events: &Sender<Event>) -> Result<()> {
+        if let Some(job) = &mut self.recording_export {
+            match job.poll(opts, &mut self.budget, 0, events) {
+                Ok(true) => self.recording_export = None,
+                Ok(false) => {}
+                Err(error) => {
+                    let job = self.recording_export.take().unwrap();
+                    drop(job.process);
+                    return Err(job.archive.preserve(error));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn save_replay(&mut self, opts: &Options, save: bool, events: &Sender<Event>) -> Result<()> {
+        let reserved = self.reserved();
         if let Some(job) = &mut self.saving {
-            if let Some(exit) = job.process.process.try_wait()? {
-                ensure!(exit.success(), "{}", job.process.diagnostic());
-                ensure!(
-                    fs::metadata(&job.file)?.len() > 512,
-                    "The replay was empty."
-                );
-                let file = output(&opts.folder, "Replay")?;
-                if let Some(budget) = &mut self.budget {
-                    budget.reserve(fs::metadata(&job.file)?.len())?;
-                }
-                TempPath::try_from_path(&job.file)?.persist_noclobber(&file)?;
-                let _ = events.send(Event::Saved(file.clone()));
-                if let Some(budget) = &mut self.budget {
-                    budget.track(&file)?;
-                }
+            if job.poll(opts, &mut self.budget, reserved, events)? {
                 self.saving = None;
-            } else {
-                ensure!(
-                    job.started.elapsed() < Duration::from_secs(30 + opts.buffer_mb() / 25),
-                    "Replay export timed out."
-                );
             }
-        } else if let Some(snapshot) = &mut self.snapshot {
-            if snapshot.advance(self.ring.path(), opts)? {
-                let complete = self.snapshot.take().context("Missing replay snapshot")?;
-                self.saving = Some(Self::export(opts, complete)?);
+        } else if let Some((segments, archive)) = &mut self.snapshot {
+            let started = Instant::now();
+            while let Some(segment) = segments.pop_front() {
+                archive.add(self.ring.path(), segment)?;
+                if started.elapsed() >= Duration::from_millis(8) {
+                    break;
+                }
             }
-        } else if let Some((time, end)) = self.pending {
-            // Include the save keystroke itself, even halfway through a segment.
-            let index = Index::read(self.ring.path(), opts.seconds)?;
-            if index.end > end {
-                self.snapshot = Some(Snapshot::start(opts, index)?);
+            if segments.is_empty() {
+                let (_, archive) = self.snapshot.take().unwrap();
+                self.saving = Some(archive.export(opts)?);
+            }
+        } else if let Some((time, first)) = self.pending {
+            if self.next > first {
+                let from = self.replay_from.context("Replay is off.")?;
+                let segments = self
+                    .history
+                    .iter()
+                    .filter(|s| s.id >= from)
+                    .copied()
+                    .collect();
+                self.snapshot = Some((segments, Archive::new(opts, false)?));
                 self.pending = None;
             } else {
                 ensure!(
@@ -283,70 +506,134 @@ impl Buffer {
                     "No new video frames. Check the encoder and try again."
                 );
             }
-        } else if save {
-            self.pending = Some((
-                Instant::now(),
-                Index::read(self.ring.path(), opts.seconds)?.end,
-            ));
+        } else if save && let Some(first) = self.replay_from {
+            self.pending = Some((Instant::now(), self.next.max(first)));
             let _ = events.send(Event::Saving);
         }
         Ok(())
     }
 
-    pub fn poll(&mut self, opts: &Options, save: bool, events: &Sender<Event>) {
-        if let Err(e) = self.update(opts, save, events) {
+    pub fn poll(&mut self, opts: &Options, save: bool, events: &Sender<Event>) -> Result<()> {
+        if save || self.refresh.elapsed() >= Duration::from_millis(120) {
+            self.collect(opts)?;
+        }
+        self.export_recording(opts, events)?;
+        if let Err(e) = self.save_replay(opts, save, events) {
             self.cancel();
             let _ = events.send(Event::SaveFailed(format!("Could not save replay. {e:#}")));
         }
+        Ok(())
     }
 
-    pub fn finish(&mut self, opts: &Options, events: &Sender<Event>, requests: &Receiver<Action>) {
-        while self.pending.is_some() || self.snapshot.is_some() || self.saving.is_some() {
+    pub fn finish(
+        &mut self,
+        opts: &Options,
+        events: &Sender<Event>,
+        requests: &Receiver<Action>,
+    ) -> Result<()> {
+        self.collect(opts)?;
+        self.end_recording(opts)?;
+        while self.pending.is_some()
+            || self.snapshot.is_some()
+            || self.saving.is_some()
+            || self.recording_export.is_some()
+        {
             if matches!(requests.try_recv(), Ok(Action::Close)) {
-                break;
+                self.cancel();
             }
-            self.poll(opts, false, events);
+            self.poll(opts, false, events)?;
             if !self.copying() {
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(30));
             }
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Index;
+    use super::*;
     #[test]
-    fn full_twenty_minute_index_wraps_and_copy_budget_advances() {
-        let csv = (1180..2380)
-            .map(|i| format!("clip-{:03}.mkv,{i},{}\n", i % 1208, i + 1))
-            .collect::<String>();
-        let index = Index::parse(&csv, 1200).unwrap();
-        assert_eq!(index.files.len(), 1200);
-        assert_eq!(index.files[28], "clip-000.mkv");
-        assert_eq!(index.files[27], "clip-1207.mkv");
-        assert!(!super::consistent(index.end, index.end + 8., 0));
-        assert!(super::consistent(index.end, index.end + 250., 256));
-        assert!(!super::consistent(index.end, index.end + 264., 256));
+    fn recording_survives_replay_expiration_and_interrupted_worker() -> Result<()> {
+        let root = tempfile::tempdir_in(std::path::absolute("target")?)?;
+        let opts = Options {
+            folder: root.path().to_owned(),
+            seconds: 15,
+            ..Default::default()
+        };
+        let mut cmd = Command::new("unused");
+        let mut buffer = Buffer::configure(&mut cmd, &opts, None, Mode::Both)?;
+        let ring = buffer.ring.path().to_owned();
+        let archive = buffer
+            .recording
+            .as_ref()
+            .unwrap()
+            .1
+            .folder
+            .path()
+            .to_owned();
+        for id in 0..24 {
+            let name = format!("clip-{id:03}.mkv");
+            fs::write(ring.join(&name), format!("segment {id}"))?;
+            fs::write(ring.join("clips.csv"), format!("{name},{id},{}\n", id + 1))?;
+            buffer.collect(&opts)?;
+        }
+        assert_eq!(buffer.history.len(), 15);
+        assert_eq!(buffer.history.front().unwrap().id, 9);
+        assert!(!ring.join("clip-000.mkv").exists());
+        assert_eq!(
+            fs::read_to_string(archive.join("clip-000.mkv"))?,
+            "segment 0"
+        );
+        buffer.change(&opts, Mode::Record)?;
+        buffer.collect(&opts)?;
+        assert!(buffer.history.is_empty());
+        assert!(buffer.replay_from.is_none());
+        // Dropping without finish simulates a worker error. Only explicit
+        // recordings should retain their closed, independently decodable parts.
+        drop(buffer);
+        assert!(!ring.exists());
+        let manifest = fs::read_to_string(archive.join("clips.ffconcat"))?;
+        assert_eq!(manifest.matches("file clip-").count(), 24);
+        Ok(())
     }
 
     #[test]
-    fn replay_uses_manifest_order_after_wrap() {
-        let index = Index::parse("clip-022.mkv,22,23\nclip-000.mkv,23,24\n", 15).unwrap();
-        assert_eq!(index.files, ["clip-022.mkv", "clip-000.mkv"]);
-        assert_eq!(index.end, 24.);
+    fn pending_save_blocks_disabling_replay_and_missing_segments_are_rejected() -> Result<()> {
+        let root = tempfile::tempdir_in(std::path::absolute("target")?)?;
+        let opts = Options {
+            folder: root.path().to_owned(),
+            ..Default::default()
+        };
+        let mut cmd = Command::new("unused");
+        let mut buffer = Buffer::configure(&mut cmd, &opts, None, Mode::Replay)?;
+        let ring = buffer.ring.path().to_owned();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        buffer.poll(&opts, true, &tx)?;
+        assert!(buffer.change(&opts, Mode::Record).is_err());
+        assert!(buffer.pending.is_some() && !buffer.recording());
+        fs::write(ring.join("clips.csv"), b"clip-001.mkv,1,2\n")?;
+        assert!(buffer.collect(&opts).is_err());
+        drop(buffer);
+        assert!(!ring.exists());
+        assert!(fs::read_dir(root.path())?.next().is_none());
+        Ok(())
     }
+
     #[test]
-    fn reject_untrusted_clip_names_and_invalid_timelines() {
+    fn unbounded_sequence_numbers_keep_closed_segments_immutable() {
+        assert_eq!(
+            Segment::parse("clip-1208.mkv,1208,1209").unwrap().name(),
+            "clip-1208.mkv"
+        );
         for input in [
             "../a.mkv,0,1",
-            "clip-023.mkv,0,1",
+            "clip-0003.mkv,0,1",
             "clip-000.mkv,0,nan",
             "clip-000.mkv,1,0",
-            "clip-000.mkv,1,2\nclip-000.mkv,2,3",
-            "clip-000.mkv,0,1,unexpected",
+            "clip-000.mkv,1,2,unexpected",
         ] {
-            assert!(Index::parse(input, 15).is_err(), "{input}");
+            assert!(Segment::parse(input).is_err(), "{input}");
         }
     }
 }

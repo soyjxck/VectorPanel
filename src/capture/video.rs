@@ -361,12 +361,67 @@ pub(super) fn window_input(
     }
 }
 
+// Older FFmpeg releases only offered regex-based window selection. Require
+// explicit HWND and resize support. Never search by title or switch to a display.
+pub(super) fn gpu_window(opts: &Options, ffmpeg: &Path) -> Result<Option<(u32, u32)>> {
+    let Some(target) = opts.window.as_ref().filter(|_| {
+        opts.window_only
+            && opts.gpu_window
+            && opts.nvenc
+            && !opts.hdr
+            && opts.window_filter.is_none()
+    }) else {
+        return Ok(None);
+    };
+    use std::{
+        io::{Read, Seek},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let mut help = tempfile::tempfile_in(&opts.folder)?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-nostdin", "-h", "filter=gfxcapture"]);
+    let mut process =
+        super::Process::spawn_with_output(&mut cmd, &opts.folder, Stdio::from(help.try_clone()?))?;
+    let start = Instant::now();
+    loop {
+        if let Some(exit) = process.process.try_wait()? {
+            if !exit.success() {
+                return Ok(None);
+            }
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    help.rewind()?;
+    let mut text = String::new();
+    help.take(32768).read_to_string(&mut text)?;
+    if ![
+        "hwnd",
+        "capture_cursor",
+        "resize_mode",
+        "scale_aspect",
+        "scale_mode",
+        "dup_frames",
+    ]
+    .iter()
+    .all(|s| text.contains(s))
+    {
+        return Ok(None);
+    }
+    Ok(Some(dimensions(target.client_size()?, opts.max_height)?))
+}
+
 pub(super) fn input(
     opts: &Options,
     ffmpeg: &Path,
     source: Source,
     audio: Option<audio::Format>,
     window: Option<&super::window_feed::Feed>,
+    gpu_window: Option<(u32, u32)>,
 ) -> Result<(Command, Option<Target>)> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
@@ -381,10 +436,24 @@ pub(super) fn input(
         },
     ]);
     ensure!(
-        opts.window_only == window.is_some(),
+        opts.window_only == (window.is_some() || gpu_window.is_some())
+            && !(window.is_some() && gpu_window.is_some()),
         "Choose a game window before starting capture."
     );
     let (target, filter) = match source {
+        _ if let Some((width, height)) = gpu_window => {
+            let target = opts.window.as_ref().context("Missing game window.")?;
+            target.before_start()?;
+            let handle = target.hwnd().0 as usize;
+            ensure!(handle != 0, "Missing game window.");
+            let graph = format!(
+                "gfxcapture=hwnd={handle}:capture_cursor={}:max_framerate={}:width={width}:height={height}:resize_mode=scale_aspect:scale_mode=bicubic:dup_frames=1[video]",
+                u8::from(opts.cursor),
+                opts.fps
+            );
+            cmd.args(["-filter_complex", &graph]);
+            (None, String::new())
+        }
         _ if opts.window_only => {
             let filter = window
                 .context("Missing game window.")?
@@ -425,7 +494,7 @@ pub(super) fn input(
             (None, filter)
         }
     };
-    let graph = opts.duplication && !opts.hdr && !opts.window_only;
+    let graph = gpu_window.is_some() || (opts.duplication && !opts.hdr && !opts.window_only);
     if let Some(audio) = audio {
         audio.add_input(&mut cmd, graph, opts);
     } else {

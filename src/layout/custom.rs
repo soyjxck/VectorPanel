@@ -149,11 +149,11 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-struct Driver {
-    id: u32,
+pub(super) struct Driver {
+    pub(super) id: u32,
 }
 
-fn display_id(device: &str) -> Result<u32> {
+pub(super) fn display_id(device: &str) -> Result<u32> {
     let name = CString::new(device)?;
     let mut id = 0;
     // SAFETY: the caller holds an initialized driver. name is NUL terminated.
@@ -171,6 +171,10 @@ impl Driver {
             screen.rotation == DISPLAYCONFIG_ROTATION_IDENTITY,
             "Select a display with default rotation."
         );
+        Self::for_display(screen)
+    }
+
+    pub(super) fn for_display(screen: &Monitor) -> Result<Self> {
         // SAFETY: each success is balanced by the Driver destructor.
         ensure!(
             unsafe { nv::NvAPI_Initialize() } == nv::NVAPI_OK,

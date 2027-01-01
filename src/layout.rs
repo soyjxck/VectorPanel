@@ -1,16 +1,23 @@
 //! Active, independent desktop outputs. Windows owns display topology, while
 //! NVIDIA's custom timing API owns the separate custom-resolution trial.
+mod calibration;
 mod custom;
+mod scaling;
+mod sync;
 mod windows;
 
 use crate::display::Lease;
 use anyhow::{Context, Result, ensure};
+pub use calibration::{Calibration, Levels};
 pub use custom::{CustomMode, Timing, check_timing};
+pub use scaling::{Scaling, ScalingState};
 use std::{
     sync::mpsc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+pub use sync::AdaptiveSync;
+pub use windows::Signal;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Monitor {
@@ -141,6 +148,18 @@ impl Preview {
 
     pub fn custom(screen: Monitor, mode: CustomMode) -> Result<Self> {
         Self::start(move || custom::trial(screen, mode))
+    }
+
+    pub fn scaling(screen: Monitor, original: ScalingState, choice: Scaling) -> Result<Self> {
+        Self::start(move || scaling::trial(screen, original, choice))
+    }
+
+    pub fn calibration(state: Calibration, levels: Levels) -> Result<Self> {
+        Self::start(move || calibration::trial(state, levels))
+    }
+
+    pub fn adaptive_sync(screen: Monitor, previous: AdaptiveSync, enabled: bool) -> Result<Self> {
+        Self::start(move || sync::trial(screen, previous, enabled))
     }
 
     fn start<F>(start: impl FnOnce() -> Result<F> + Send + 'static) -> Result<Self>

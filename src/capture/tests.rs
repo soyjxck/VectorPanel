@@ -1,5 +1,12 @@
 use super::*;
-use std::process::Command;
+use std::{os::windows::process::CommandExt, process::Command};
+
+fn decoder(ffmpeg: &std::path::Path) -> Command {
+    // Match the recorder's console isolation so launcher control events cannot stop a decode.
+    let mut command = Command::new(ffmpeg);
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    command
+}
 
 #[test]
 fn capture_automation_and_hdr_photos_require_explicit_source_choices() {
@@ -148,13 +155,13 @@ fn window_round_trip(look: Option<crate::filters::Look>, hdr: bool) -> Result<()
         let mut output = None;
         for event in session.events.try_iter() {
             match event {
-                Event::Saved(file) => output = Some(file),
+                Event::Saved { path, .. } => output = Some(path),
                 Event::SaveFailed(err) => bail!("{err}"),
                 _ => {}
             }
         }
         let file = output.context("No video was saved.")?;
-        let mut decode = Command::new(&ffmpeg);
+        let mut decode = decoder(&ffmpeg);
         decode
             .args([
                 "-hide_banner",
@@ -201,7 +208,7 @@ fn window_round_trip(look: Option<crate::filters::Look>, hdr: bool) -> Result<()
         if native_hdr {
             // Verify the decoded limited-range 10-bit luma, including
             // highlights well beyond SDR white on both capture paths.
-            let sample = Command::new(&ffmpeg)
+            let sample = decoder(&ffmpeg)
                 .args(["-nostdin", "-loglevel", "error", "-i"])
                 .arg(&file)
                 .args([
@@ -279,7 +286,7 @@ fn window_round_trip(look: Option<crate::filters::Look>, hdr: bool) -> Result<()
         closing
             .events
             .try_iter()
-            .any(|e| matches!(e,Event::Saved(ref p) if p.is_file())),
+            .any(|e| matches!(e,Event::Saved { ref path, .. } if path.is_file())),
         "The window closed before FFmpeg could finalize the existing recording."
     );
     assert!(opts.snapshot().is_err());
@@ -427,19 +434,20 @@ fn synthetic(audio: bool) -> Result<()> {
         for event in session.events.try_iter() {
             match event {
                 Event::SaveFailed(e) => bail!("{e}"),
-                Event::Saved(file) => saved = Some(file),
+                Event::Saved { path, .. } => saved = Some(path),
                 _ => (),
             }
         }
         let file = saved.context("No clip saved")?;
-        let decode = Command::new(&ffmpeg)
-            .args(["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-i"])
+        let decode = decoder(&ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-v", "warning", "-xerror", "-i"])
             .arg(&file)
             .args(["-progress", "pipe:1", "-f", "null", "-"])
             .output()?;
         ensure!(
             decode.status.success(),
-            "{}",
+            "Decoding failed ({}). {}",
+            decode.status,
             String::from_utf8_lossy(&decode.stderr)
         );
         let progress = String::from_utf8_lossy(&decode.stdout);
@@ -450,8 +458,8 @@ fn synthetic(audio: bool) -> Result<()> {
             .context("No video frames")?;
         println!("{mode:?} decoded {frames} synthetic frames");
         if options.separate_tracks() {
-            let decoded = Command::new(&ffmpeg)
-                .args(["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-i"])
+            let decoded = decoder(&ffmpeg)
+                .args(["-hide_banner", "-nostdin", "-v", "warning", "-xerror", "-i"])
                 .arg(&file)
                 .args([
                     "-map", "0:a:1", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
@@ -459,7 +467,8 @@ fn synthetic(audio: bool) -> Result<()> {
                 .output()?;
             ensure!(
                 decoded.status.success(),
-                "{}",
+                "Decoding failed ({}). {}",
+                decoded.status,
                 String::from_utf8_lossy(&decoded.stderr)
             );
             ensure!(
@@ -474,8 +483,8 @@ fn synthetic(audio: bool) -> Result<()> {
             println!("{mode:?} decoded second microphone track of {mic_frames} stereo frames");
         }
         if audio || options.mic.enabled {
-            let decoded = Command::new(&ffmpeg)
-                .args(["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-i"])
+            let decoded = decoder(&ffmpeg)
+                .args(["-hide_banner", "-nostdin", "-v", "warning", "-xerror", "-i"])
                 .arg(&file)
                 .args([
                     "-map", "0:a:0", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
@@ -483,7 +492,8 @@ fn synthetic(audio: bool) -> Result<()> {
                 .output()?;
             ensure!(
                 decoded.status.success(),
-                "{}",
+                "Decoding failed ({}). {}",
+                decoded.status,
                 String::from_utf8_lossy(&decoded.stderr)
             );
             let audio_frames = decoded.stdout.len() / 4;
@@ -499,7 +509,7 @@ fn synthetic(audio: bool) -> Result<()> {
             ensure!(drift < 0.15, "Video/audio duration mismatch.");
         }
         match mode {
-            Mode::Record => ensure!(frames >= options.fps, "Too few frames"),
+            Mode::Record | Mode::Both => ensure!(frames >= options.fps, "Too few frames"),
             Mode::Replay => ensure!(
                 frames.abs_diff(options.seconds * options.fps) <= 1,
                 "Expected 15 seconds of replay"
@@ -510,5 +520,205 @@ fn synthetic(audio: bool) -> Result<()> {
             "A buffer remains after stop"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn each_output_can_be_toggled_without_stopping_the_other() {
+    use Mode::*;
+    assert_eq!(Record.toggled(Replay), Some(Both));
+    assert_eq!(Replay.toggled(Record), Some(Both));
+    assert_eq!(Both.toggled(Replay), Some(Record));
+    assert_eq!(Both.toggled(Record), Some(Replay));
+    assert_eq!(Record.toggled(Record), None);
+    assert_eq!(Replay.toggled(Replay), None);
+}
+
+#[test]
+#[ignore = "Synthetic frames and two generated audio tracks. No desktop or live audio."]
+fn synthetic_shared_recording_and_replay() -> Result<()> {
+    let ffmpeg =
+        PathBuf::from(std::env::var_os("VECTORPANEL_TEST_FFMPEG").context("Supply ffmpeg.exe")?);
+    let dir = tempfile::tempdir_in(std::path::absolute("target")?)?;
+    let mut options = Options {
+        ffmpeg: Some(ffmpeg.clone()),
+        folder: dir.path().into(),
+        seconds: 15,
+        nvenc: std::env::var_os("VECTORPANEL_TEST_NVENC").is_some(),
+        bitrate: 5,
+        system_audio: true,
+        separate_mic: true,
+        ..Default::default()
+    };
+    options.mic.enabled = true;
+    let mut s = Session::launch(options, Mode::Replay, Source::Pattern)?;
+    wait(&mut s, 2)?;
+    s.change(Mode::Both)?;
+    wait(&mut s, 3)?;
+    s.save();
+    wait(&mut s, 2)?;
+    s.change(Mode::Record)?;
+    wait(&mut s, 1)?;
+    s.change(Mode::Both)?;
+    wait(&mut s, 2)?;
+    s.save();
+    wait(&mut s, 2)?;
+    s.change(Mode::Replay)?;
+    wait(&mut s, 1)?;
+    s.stop();
+    let start = Instant::now();
+    loop {
+        if let Some(result) = s.finished() {
+            result?;
+            break;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(12),
+            "Capture did not stop."
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut events = vec![];
+    let mut clips = vec![];
+    for event in s.events.try_iter() {
+        match event {
+            Event::SaveFailed(error) | Event::ChangeFailed(error) => bail!("{error}"),
+            Event::Changed { mode, .. } => events.push(mode),
+            Event::Saved { path, replay } => {
+                let result = decoder(&ffmpeg)
+                    .args(["-nostdin", "-loglevel", "warning", "-xerror", "-i"])
+                    .arg(path)
+                    .args([
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "0:a:0",
+                        "-map",
+                        "0:a:1",
+                        "-progress",
+                        "pipe:1",
+                        "-f",
+                        "null",
+                        "-",
+                    ])
+                    .output()?;
+                ensure!(
+                    result.status.success(),
+                    "Decoding failed ({}). {}",
+                    result.status,
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let frames = String::from_utf8_lossy(&result.stdout)
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("frame=")?.trim().parse::<usize>().ok())
+                    .next_back()
+                    .context("Missing frames")?;
+                println!(
+                    "Shared capture replay={replay}, {frames} frames including two audio tracks"
+                );
+                clips.push((replay, frames));
+            }
+            _ => (),
+        }
+    }
+    assert_eq!(events, [Mode::Both, Mode::Record, Mode::Both, Mode::Replay]);
+    assert_eq!(clips.len(), 3);
+    assert!(matches!(clips[0], (true, 120..=210)));
+    // The second replay must exclude the previous ring and the intervening recording-only gap.
+    assert!(matches!(clips[1], (true, 30..=100)));
+    assert!(matches!(clips[2], (false, 210..=330)));
+    ensure!(
+        fs::read_dir(dir.path())?.all(|e| e.is_ok_and(|f| f.path().is_file())),
+        "Staging folders left behind"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "Resizes only the test's own synthetic window. Requires gfxcapture and NVENC."]
+fn gpu_window_resize_during_shared_capture() -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    };
+    let ffmpeg =
+        PathBuf::from(std::env::var_os("VECTORPANEL_TEST_FFMPEG").context("Supply ffmpeg.exe")?);
+    let dir = tempfile::tempdir_in(std::path::absolute("target")?)?;
+    let (window, _pattern) = window::synthetic_test_target()?;
+    let opts = Options {
+        nvenc: true,
+        gpu_window: true,
+        window_only: true,
+        window: Some(window.clone()),
+        ffmpeg: Some(ffmpeg.clone()),
+        folder: dir.path().into(),
+        bitrate: 5,
+        cursor: false,
+        ..Default::default()
+    };
+    let (w, h) = video::gpu_window(&opts, &ffmpeg)?.context("gfxcapture support required")?;
+    let mut s = Session::launch(opts, Mode::Both, Source::Pattern)?;
+    wait(&mut s, 2)?;
+    window.check()?;
+    // SAFETY: this is the isolated synthetic colour-bars window owned by this test.
+    unsafe {
+        SetWindowPos(
+            window.hwnd(),
+            None,
+            0,
+            0,
+            480,
+            256,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+        )?;
+    }
+    wait(&mut s, 2)?;
+    s.save();
+    wait(&mut s, 2)?;
+    s.stop();
+    let start = Instant::now();
+    loop {
+        if let Some(result) = s.finished() {
+            result?;
+            break;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(12),
+            "Window capture did not stop."
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut saved = 0;
+    let mut gpu = false;
+    for event in s.events.try_iter() {
+        match event {
+            Event::Running { gpu_window, .. } => gpu = gpu_window,
+            Event::Saved { path, replay } => {
+                let result = decoder(&ffmpeg)
+                    .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
+                    .arg(path)
+                    .args(["-map", "0:v:0", "-progress", "pipe:1", "-f", "null", "-"])
+                    .output()?;
+                let info = String::from_utf8_lossy(&result.stderr);
+                ensure!(
+                    result.status.success() && info.contains(&format!("{w}x{h}")),
+                    "{info}"
+                );
+                let frames = String::from_utf8_lossy(&result.stdout)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("frame=")?.trim().parse::<usize>().ok())
+                    .next_back()
+                    .context("No frames")?;
+                println!(
+                    "Resized GPU window output {w}x{h} replay={replay} decoded {frames} frames"
+                );
+                ensure!(frames >= 90, "Missing video after window resize");
+                saved += 1;
+            }
+            Event::ChangeFailed(error) | Event::SaveFailed(error) => bail!("{error}"),
+            _ => (),
+        }
+    }
+    assert!(gpu);
+    assert_eq!(saved, 2);
     Ok(())
 }

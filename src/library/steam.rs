@@ -20,7 +20,7 @@ fn values<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = String> + 'a 
     })
 }
 
-fn roots(index: &Index) -> (Vec<PathBuf>, HashSet<PathBuf>) {
+fn clients(index: &Index) -> Vec<PathBuf> {
     let installs = [
         CURRENT_USER
             .open(r"Software\Valve\Steam")
@@ -35,7 +35,6 @@ fn roots(index: &Index) -> (Vec<PathBuf>, HashSet<PathBuf>) {
         env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Steam")),
     ];
     let mut clients = Vec::<PathBuf>::new();
-    let mut roots = HashSet::<PathBuf>::new();
     for client in installs.into_iter().flatten() {
         if !index.local(&client)
             || !client.is_dir()
@@ -45,6 +44,22 @@ fn roots(index: &Index) -> (Vec<PathBuf>, HashSet<PathBuf>) {
         {
             continue;
         }
+        clients.push(client);
+    }
+    clients
+}
+
+pub(super) fn caches() -> Vec<PathBuf> {
+    clients(&Index::new())
+        .into_iter()
+        .map(|client| client.join(r"appcache\librarycache"))
+        .collect()
+}
+
+fn roots(index: &Index) -> (Vec<PathBuf>, HashSet<PathBuf>) {
+    let clients = clients(index);
+    let mut roots = HashSet::new();
+    for client in &clients {
         roots.insert(client.clone());
         if let Some(vdf) = manifest(&client.join(r"steamapps\libraryfolders.vdf")) {
             roots.extend(
@@ -53,7 +68,6 @@ fn roots(index: &Index) -> (Vec<PathBuf>, HashSet<PathBuf>) {
                     .filter(|p| index.local(p)),
             );
         }
-        clients.push(client);
     }
     for i in 0..26 {
         if index.drives & (1 << i) != 0 {

@@ -42,6 +42,60 @@ pub(super) struct Game {
 
 pub(super) const GAMES: &[Game] = &[
     Game {
+        id: "borderlands-3",
+        location: (
+            FOLDERID_Documents,
+            r"My Games\Borderlands 3\Saved\Config\WindowsNoEditor\GameUserSettings.ini",
+            &["Borderlands3.exe", "OakGame-Win64-Shipping.exe"],
+        ),
+        // Borderlands stores menu values as named enums in its own section.
+        // https://gist.github.com/tjayr/8d0427376eb4192670f2256922727f8b
+        section: "/Script/OakGame.OakGameUserSettings",
+        levels: &[
+            ("Very Low", &["VeryLow"]),
+            ("Low", &["Low"]),
+            ("Medium", &["Medium"]),
+            ("High", &["High"]),
+            ("Ultra", &["Ultra"]),
+        ],
+        groups: &[
+            ("Texture Streaming", "TextureStreamingQuality"),
+            ("Material Complexity", "MaterialQuality"),
+            ("Shadows", "ShadowQualityMode"),
+            ("Draw Distance", "DrawDistanceMode"),
+            ("Environment Detail", "EnvironmentDetailMode"),
+            ("Terrain Detail", "TerrainMode"),
+            ("Foliage", "FoliageMode"),
+            ("Character Detail", "CharacterDetailMode"),
+            ("Ambient Occlusion", "AmbientOcclusionQualityMode"),
+        ],
+    },
+    Game {
+        id: "satisfactory",
+        location: (
+            FOLDERID_LocalAppData,
+            r"FactoryGame\Saved\Config\Windows\GameUserSettings.ini",
+            &[
+                "FactoryGame.exe",
+                "FactoryGame-Win64-Shipping.exe",
+                "FactoryGameSteam.exe",
+                "FactoryGameSteam-Win64-Shipping.exe",
+                "FactoryGameEGS.exe",
+                "FactoryGameEGS-Win64-Shipping.exe",
+            ],
+        ),
+        // https://steamcommunity.com/app/526870/discussions/0/532101209809502693/
+        section: "/Script/FactoryGame.FGGameUserSettings",
+        levels: ULTRA,
+        groups: &[
+            ("Shadow Quality", "sg.ShadowQuality"),
+            ("Post Processing", "sg.PostProcessQuality"),
+            ("Texture Quality", "sg.TextureQuality"),
+            ("VFX Quality", "sg.EffectsQuality"),
+            ("Foliage Quality", "sg.FoliageQuality"),
+        ],
+    },
+    Game {
         id: "black-myth-wukong",
         location: (
             FOLDERID_LocalAppData,
@@ -254,6 +308,15 @@ impl Game {
             "Expected [{}] and [ScalabilityGroups] in GameUserSettings.ini. Check the game edition and reload.",
             self.section,
         );
+        let saved_groups = if self.id == "satisfactory" {
+            Some(
+                ini.value(self.section, "mIntValues")
+                    .context("Expected a unique Satisfactory mIntValues map.")?
+                    .to_ascii_lowercase(),
+            )
+        } else {
+            None
+        };
         let mirrors = if self.id == "black-myth-wukong" {
             Some(
                 ini.value(self.section, "UISettingData")
@@ -267,6 +330,30 @@ impl Game {
             .iter()
             .map(|&(name, target)| {
                 let (section, key, levels): (_, _, &[Tier]) = match (self.id, name) {
+                    ("borderlands-3", "Screen Space Reflections" | "Volumetric Fog") => (
+                        self.section,
+                        if name == "Volumetric Fog" {
+                            "VolumetricFogMode"
+                        } else {
+                            "ScreenSpaceReflectionsMode"
+                        },
+                        &[
+                            ("Off", &["Off"]),
+                            ("Medium", &["Medium"]),
+                            ("High", &["High"]),
+                            ("Ultra", &["Ultra"]),
+                        ],
+                    ),
+                    ("borderlands-3", "Anisotropic Filtering") => (
+                        self.section,
+                        "AnisotropicFilteringMode",
+                        &[
+                            ("2x", &["TwoX"]),
+                            ("4x", &["FourX"]),
+                            ("8x", &["EightX"]),
+                            ("16x", &["SixteenX"]),
+                        ],
+                    ),
                     ("clair-obscur-expedition-33", "VSync") => (
                         self.section,
                         "bUseVSync",
@@ -304,7 +391,23 @@ impl Game {
                     ),
                     _ => {
                         let &(_, key) = self.groups.iter().find(|(label, _)| *label == name)?;
-                        (GROUPS, key, self.levels)
+                        // Satisfactory also has a game-specific settings map.
+                        // Skip any field with a second copy in that map.
+                        if saved_groups
+                            .as_ref()
+                            .is_some_and(|map| map.contains(&key.to_ascii_lowercase()))
+                        {
+                            return None;
+                        }
+                        (
+                            if self.id == "borderlands-3" {
+                                self.section
+                            } else {
+                                GROUPS
+                            },
+                            key,
+                            self.levels,
+                        )
                     }
                 };
                 if let Some(mirrors) = &mirrors {

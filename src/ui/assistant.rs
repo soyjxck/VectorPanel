@@ -185,6 +185,7 @@ impl App {
                 let mode = match self.capture.mode() {
                     Some(crate::capture::Mode::Record) => "recording",
                     Some(crate::capture::Mode::Replay) => "instant replay",
+                    Some(crate::capture::Mode::Both) => "recording and instant replay",
                     None => "idle",
                 };
                 let question = panel.draft.clone();

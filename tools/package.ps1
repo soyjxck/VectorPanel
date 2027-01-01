@@ -15,8 +15,21 @@ try {
     if (Test-Path -LiteralPath "$archive.sig") {
         throw 'A signed package already exists for this version. Bump the version or archive the signed pair before rebuilding.'
     }
-    cargo build --locked --release --target-dir target
-    if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+    # Rust panic locations can include the build account and Cargo cache paths.
+    # Encoded flags also reach the nested writer build and support spaces.
+    $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $flags = @()
+        if ($previousFlags) { $flags += $previousFlags }
+        elseif ($env:RUSTFLAGS) { $flags += ($env:RUSTFLAGS -split ' ' | Where-Object { $_ }) }
+        foreach ($prefix in @($env:USERPROFILE, $env:CARGO_HOME, $env:RUSTUP_HOME, $root)) {
+            if ($prefix) { $flags += "--remap-path-prefix=$prefix=." }
+        }
+        $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+        cargo build --locked --release --target-dir target
+        if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+    }
+    finally { $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags }
     python tools/notices.py
     if ($LASTEXITCODE -ne 0) { throw 'Third-party notice generation failed' }
 
@@ -32,13 +45,17 @@ try {
         Join-Path $folder (Split-Path -Leaf $item)
     }
     & (Join-Path $PSScriptRoot 'portable-readme.ps1') -Destination (Join-Path $folder 'README.md')
+    # The portable ZIP includes the font licence in its offline notice index.
+    $credits = Join-Path $folder 'THIRD_PARTY.md'
+    $text = [IO.File]::ReadAllText($credits).Replace('(assets/fonts/OFL-HostGrotesk.txt)', '(THIRD_PARTY_NOTICES.html#host-grotesk)')
+    [IO.File]::WriteAllText($credits, $text, [Text.UTF8Encoding]::new($false))
     Compress-Archive -LiteralPath $files -DestinationPath $archive -CompressionLevel Optimal -Force
     # Ship the Rust project, native renderer source and build inputs. Local
     # captures and driver files are never part of the source distribution.
     $source = Join-Path $dist "VectorPanel-$version-source.zip"
     $inputs = @(
         '.gitignore', 'Cargo.toml', 'Cargo.lock', 'build.rs',
-        'LICENSE', 'README.md', 'THIRD_PARTY.md', 'assets', 'docs', 'extras', 'src', 'tests', 'tools'
+        'LICENSE', 'README.md', 'CONTRIBUTING.md', 'THIRD_PARTY.md', 'assets', 'docs', 'extras', 'src', 'tests', 'tools'
     )
     Compress-Archive -LiteralPath $inputs -DestinationPath $source -CompressionLevel Optimal -Force
     Get-Item -LiteralPath $archive,$source | Select-Object FullName, Length

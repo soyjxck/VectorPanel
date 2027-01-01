@@ -21,17 +21,21 @@ fn open(target: &str) -> bool {
     rc as isize > 32
 }
 
+pub(super) fn hdr() -> bool {
+    open("ms-settings:display-advancedcolor")
+}
+
 pub fn show(ui: &mut Ui) {
     let id = ui.id().with("links-error");
     scroll(ui, "system-controls", |ui| {
         ui.label(note(
-            "Open the original control for features managed by NVIDIA or Windows.",
+            "Use Layout for scaling, Adaptive Sync, SDR calibration and custom resolutions. Open the original controls below for additional settings.",
         ));
         ui.add_space(6.);
         for (name, detail, uri) in [
             (
                 "NVIDIA Control Panel",
-                "Surround, PhysX, desktop scaling, GPU selection and video colour.",
+                "Surround, PhysX, GPU selection and video colour.",
                 r"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel",
             ),
             (

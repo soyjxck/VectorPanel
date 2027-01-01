@@ -55,6 +55,7 @@ struct Event {
     event_name: String,
     event_time: f64,
     killer_name: Option<String>,
+    victim_name: Option<String>,
     assisters: Option<Vec<String>>,
     kill_streak: Option<u32>,
 }
@@ -97,6 +98,17 @@ impl Game {
                 Some(Moment::Multikill)
             }
             "ChampionKill" if options.kills && killer() => Some(Moment::Kill),
+            "ChampionKill"
+                if options.deaths
+                    && event.victim_name.as_deref().is_some_and(|n| self.is_me(n)) =>
+            {
+                Some(Moment::Death)
+            }
+            "DragonKill" | "BaronKill" | "HeraldKill" | "TurretKilled" | "InhibKilled"
+                if options.objectives && killer() =>
+            {
+                Some(Moment::Objective)
+            }
             "ChampionKill"
                 if options.assists
                     && event

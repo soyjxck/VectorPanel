@@ -487,7 +487,9 @@ impl eframe::App for App {
         );
         if self.highlights.tick(
             ctx,
-            self.capture.mode() == Some(crate::capture::Mode::Replay),
+            self.capture
+                .mode()
+                .is_some_and(crate::capture::Mode::replaying),
             self.capture.ready_to_save(),
         ) && let Err(error) = self.capture.save_replay()
         {

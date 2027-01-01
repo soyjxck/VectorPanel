@@ -245,21 +245,21 @@ fn synthetic_hdr_replay() -> Result<()> {
             "5M",
         ]);
         encode(&mut cmd, codec);
-        let mut buffer = Buffer::configure(&mut cmd, &opts, None)?;
+        let mut buffer = Buffer::configure(&mut cmd, &opts, None, crate::capture::Mode::Replay)?;
         fs::write(cmd.get_current_dir().unwrap().join("ramp.fp16"), ramp())?;
         let (events, rx) = mpsc::channel();
-        buffer.poll(&opts, true, &events);
+        buffer.poll(&opts, true, &events)?;
         let output = cmd.output()?;
         ensure!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        buffer.finish(&opts, &events, &mpsc::channel().1);
+        buffer.finish(&opts, &events, &mpsc::channel().1)?;
         let clip = rx
             .try_iter()
             .find_map(|event| match event {
-                Event::Saved(path) => Some(Ok(path)),
+                Event::Saved { path, .. } => Some(Ok(path)),
                 Event::SaveFailed(error) => Some(Err(anyhow::anyhow!(error))),
                 _ => None,
             })

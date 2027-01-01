@@ -16,6 +16,81 @@ pub(super) struct Config {
     pub monitors: Vec<Monitor>,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Signal {
+    pub connector: &'static str,
+    pub advanced: bool,
+    pub bits: u32,
+    pub size: (u32, u32),
+}
+
+impl Signal {
+    pub fn read(monitor: &Monitor) -> Result<Self> {
+        let config = Config::capture()?;
+        let index = config
+            .monitors
+            .iter()
+            .position(|m| m == monitor)
+            .context("The display changed. Refresh to continue.")?;
+        let path = config
+            .paths
+            .iter()
+            .find(|path| {
+                // SAFETY: capture requests non-virtual mode indices.
+                unsafe { path.sourceInfo.Anonymous.modeInfoIdx as usize == config.indices[index] }
+            })
+            .context("Windows could not match the selected output.")?;
+        let target = &path.targetInfo;
+        // SAFETY: the same non-virtual mode index convention applies to targets.
+        let info = config
+            .modes
+            .get(unsafe { target.Anonymous.modeInfoIdx } as usize)
+            .context("The output has no active signal timing.")?;
+        ensure!(
+            info.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                && info.id == target.id
+                && info.adapterId.LowPart == target.adapterId.LowPart
+                && info.adapterId.HighPart == target.adapterId.HighPart,
+            "Windows could not identify the active display signal."
+        );
+        // SAFETY: the union's active member was checked above.
+        let active = unsafe { info.Anonymous.targetMode.targetVideoSignalInfo.activeSize };
+        let mut colour = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: target.adapterId,
+                id: target.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the mutable packet has its header at offset zero.
+        let rc = unsafe { DisplayConfigGetDeviceInfo(&raw mut colour.header) };
+        ensure!(
+            rc == 0,
+            "Windows could not report the colour mode (code {rc})."
+        );
+        // SAFETY: Windows reports its flags in a union with this value member.
+        // Both advancedColorEnabled and wideColorEnforced preclude legacy ramps.
+        let advanced = unsafe { colour.Anonymous.value } & 0b110 != 0;
+        let connector = match target.outputTechnology {
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI => "HDMI",
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL => "DisplayPort",
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED => "Embedded DisplayPort",
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI => "DVI",
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15 => "VGA",
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL => "Internal panel",
+            _ => "Display output",
+        };
+        Ok(Self {
+            connector,
+            advanced,
+            bits: colour.bitsPerColorChannel,
+            size: (active.cx, active.cy),
+        })
+    }
+}
+
 fn label(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|&n| n == 0).unwrap_or(s.len())])
 }

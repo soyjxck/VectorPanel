@@ -1,6 +1,7 @@
 //! Installed software discovery. Run on a worker, once per refresh. All sources
 //! are best effort and read-only. Discovery never launches or resolves a shortcut.
 mod games;
+pub mod shelf;
 mod shortcuts;
 mod steam;
 
@@ -63,6 +64,11 @@ pub struct Program {
 }
 
 pub fn discover(sources: Sources) -> Vec<Program> {
+    let folders = shelf::Prefs::load().map(|p| p.folders).unwrap_or_default();
+    discover_in(sources, &folders)
+}
+
+pub fn discover_in(sources: Sources, folders: &[PathBuf]) -> Vec<Program> {
     let mut index = Index::new();
     // Earlier entries win when multiple sources identify the same executable.
     if sources.steam {
@@ -80,6 +86,7 @@ pub fn discover(sources: Sources) -> Vec<Program> {
     if sources.ubisoft {
         games::ubisoft(&mut index);
     }
+    shelf::collect(&mut index, folders);
     if sources.shortcuts {
         shortcuts::collect(&mut index);
     }

@@ -3,6 +3,8 @@ use super::*;
 use crate::catalog;
 
 const UNREAL: &[(&str, &str, usize)] = &[
+    ("satisfactory", "/Script/FactoryGame.FGGameUserSettings", 5),
+    ("borderlands-3", "/Script/OakGame.OakGameUserSettings", 12),
     (
         "black-myth-wukong",
         "/Script/GSGameSettings.GSGameUserSettings",
@@ -27,6 +29,44 @@ const UNREAL: &[(&str, &str, usize)] = &[
         9,
     ),
 ];
+const ELDEN: &str = r#"<?xml version="1.0" encoding="UTF-16" ?>
+<config><ScreenMode>BORDERLESS</ScreenMode>
+<Auto-detectBestRenderingSettings>OFF</Auto-detectBestRenderingSettings>
+<QualitySetting>CUSTOM</QualitySetting>
+<TextureQuality>MEDIUM</TextureQuality>
+<SSAO>MAX</SSAO>
+<ShadowQuality>LOW</ShadowQuality>
+<LightingQuality>MAX</LightingQuality>
+<EffectsQuality>MAX</EffectsQuality>
+<ReflectionQuality>MAX</ReflectionQuality>
+<WaterSurfaceQuality>HIGH</WaterSurfaceQuality>
+<ShadeQuality>HIGH</ShadeQuality>
+<VolumetricEffectQuality>MAX</VolumetricEffectQuality>
+<RaytracingQuality>DISABLE</RaytracingQuality>
+<GIDataQuality>HIGH</GIDataQuality>
+<GrassQuality>MAX</GrassQuality>
+<!-- Keep motion blur, détails and 𐐷 -->
+</config>"#;
+
+const ASSETTO: &str = "[VIDEO]
+ANISOTROPIC=4
+AASAMPLES=2
+[EFFECTS]
+FXAA=1
+RENDER_SMOKE_IN_MIRROR=0
+[MIRROR]
+HQ=0
+[ASSETTOCORSA]
+WORLD_DETAIL=4
+[POST_PROCESS]
+ENABLED=1
+HEAT_SHIMMER=0
+RAYS_OF_GOD=1
+FXAA=0
+QUALITY=4
+GLARE=2
+DOF=0";
+
 const SKYRIM: &str = "[Display]
 bUse64bitsHDRRenderTarget=1
 bUsePrecipitationOcclusion=0
@@ -63,6 +103,22 @@ bEnableMotionBlur=1";
 fn unreal_file(section: &str) -> String {
     let ui = if section == "/Script/GSGameSettings.GSGameUserSettings" {
         r#"UISettingData=(("QualityLevel", "6"),("Vsync","1"),("ViewDistance","2"),("AntiAliasing","2"),("PostProcessing","2"),("ShadowQuality", "2"),("TextureQuality","2"),("FxQuality","2"),("VegetationQuality","2"),("GlobalIllumination","2"),("ReflectionQuality","2"))"#
+    } else if section == "/Script/FactoryGame.FGGameUserSettings" {
+        r#"mIntValues=(("FG.ConveyorVisualQuality", 3),("sg.GlobalIlluminationQuality", 1))"#
+    } else if section == "/Script/OakGame.OakGameUserSettings" {
+        "GraphicsQualityMode=Custom
+TextureStreamingQuality=Low
+MaterialQuality=Low
+AnisotropicFilteringMode=FourX
+ShadowQualityMode=Medium
+DrawDistanceMode=Medium
+EnvironmentDetailMode=Medium
+TerrainMode=Medium
+FoliageMode=Medium
+VolumetricFogMode=Medium
+ScreenSpaceReflectionsMode=Medium
+CharacterDetailMode=Medium
+AmbientOcclusionQualityMode=Medium"
     } else {
         ""
     };
@@ -98,6 +154,13 @@ fn expanded_adapters_preview_the_bundled_profiles() -> Result<()> {
         .iter()
         .map(|&(id, section, count)| (id, unreal_file(section), count))
         .chain([
+            ("elden-ring", ELDEN.replace("UTF-16", "UTF-8"), 12),
+            (
+                "elden-ring-nightreign",
+                ELDEN.replace("UTF-16", "UTF-8"),
+                11,
+            ),
+            ("assetto-corsa", ASSETTO.into(), 11),
             ("starfield", STARFIELD.into(), 5),
             ("skyrim-special-edition", SKYRIM.into(), 12),
         ]);
@@ -149,6 +212,20 @@ fn expanded_adapters_preview_the_bundled_profiles() -> Result<()> {
             for mode in gpu.resolutions() {
                 preview(&nvidia.rows(gpu, mode), expected)?;
             }
+            if let Some(plan) = catalog::optimize::build(
+                nvidia,
+                &catalog::gpu_key(&gpu.gpu),
+                "3840x2160",
+                catalog::optimize::Resources {
+                    threads: 8,
+                    ram: 12,
+                    vram: 6,
+                },
+            ) {
+                for suggestion in plan.variants {
+                    preview(&suggestion.rows, expected)?;
+                }
+            }
         }
         assert_eq!(fs::read(&path)?, input.as_bytes());
         assert!(!dir.path().join("backups").exists());
@@ -158,10 +235,138 @@ fn expanded_adapters_preview_the_bundled_profiles() -> Result<()> {
             .iter()
             .filter(|game| supports(&game.id))
             .count(),
-        UNREAL.len() + 6
+        UNREAL.len() + 9
     );
     assert!(!supports("grand-theft-auto-v-enhanced"));
     assert!(!supports("skyrim-vr"));
+    Ok(())
+}
+
+#[test]
+fn changing_a_slider_only_reparses_the_original_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))?;
+    let path = dir.path().join("GameUserSettings.ini");
+    let original = unreal_file("/Script/OakGame.OakGameUserSettings");
+    fs::write(&path, &original)?;
+    let game = catalog::games()
+        .iter()
+        .find(|g| g.id == "borderlands-3")
+        .unwrap();
+    let plan = catalog::optimize::build(
+        game.nvidia.as_ref().unwrap(),
+        "rtx 4090",
+        "3840x2160",
+        Default::default(),
+    )
+    .unwrap();
+    let mut config = Config::load(
+        &game.id,
+        Target {
+            path: path.clone(),
+            processes: &[],
+        },
+        dir.path().join("backups"),
+        &plan.variants[0].rows,
+    )?;
+    let externally_edited = format!("{original}\n; changed by game");
+    fs::write(&path, &externally_edited)?;
+    let rows = &plan.variants.last().unwrap().rows;
+    config.remap(rows)?;
+    let checked = config
+        .mappings
+        .iter()
+        .map(|m| m.as_ref().is_some_and(Mapping::changed))
+        .collect::<Vec<_>>();
+    let review = config.review(rows, &checked)?;
+    assert!(review.replacement.contains("ShadowQualityMode=Ultra"));
+    assert!(config.commit(review).is_err());
+    assert!(!config.backup_dir().exists());
+    assert_eq!(fs::read_to_string(path)?, externally_edited);
+    Ok(())
+}
+
+#[test]
+fn elden_utf16_preserves_bytes_across_preview_commit_and_restore() -> Result<()> {
+    let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))?;
+    let path = dir.path().join("GraphicsConfig.xml");
+    let original = Codec::Utf16Le.encode(ELDEN);
+    fs::write(&path, &original)?;
+    let rows = [Setting {
+        label: "Shadow Quality".into(),
+        value: "Medium".into(),
+        why: String::new(),
+        source: None,
+        unavailable: false,
+    }];
+    let load = || {
+        Config::load(
+            "elden-ring",
+            Target {
+                path: path.clone(),
+                processes: &[],
+            },
+            dir.path().join("backup"),
+            &rows,
+        )
+    };
+    let config = load()?;
+    let review = config.review(&rows, &[true])?;
+    assert_eq!(fs::read(&path)?, original.as_ref());
+    let backup = config.commit(review)?;
+    assert_eq!(fs::read(backup)?, original.as_ref());
+    let expected = ELDEN.replace(">LOW<", ">MEDIUM<");
+    assert_eq!(fs::read(&path)?, Codec::Utf16Le.encode(&expected).as_ref());
+    let config = load()?;
+    config.commit(config.restore_review()?)?;
+    assert_eq!(fs::read(&path)?, original.as_ref());
+    assert!(Codec::decode("elden-ring", vec![0xff, 0xfe, 0]).is_err());
+    assert!(Codec::decode("elden-ring", vec![0xff, 0xfe, 0, 0xd8]).is_err());
+    Ok(())
+}
+
+#[test]
+fn new_adapters_reject_wrong_schemas_and_ambiguous_or_manual_fields() -> Result<()> {
+    let query = [("Shadow Quality", "Medium")];
+    for input in [
+        ELDEN.replace("CUSTOM", "HIGH"),
+        ELDEN.replace("OFF", "ON"),
+        ELDEN.replace("TextureQuality", "Other"),
+    ] {
+        assert!(plan("elden-ring", &input, &query).is_err());
+    }
+    for input in [
+        ELDEN.replace(">LOW<", ">CUSTOM<"),
+        ELDEN.replace(">LOW<", "><![CDATA[LOW]]><"),
+        ELDEN.replace("</config>", "<ShadowQuality>LOW</ShadowQuality></config>"),
+    ] {
+        assert!(plan("elden-ring", &input, &query)?[0].is_none());
+    }
+    let r = plan(
+        "assetto-corsa",
+        ASSETTO,
+        &[
+            ("Fast Approximate Anti-aliasing", "On"),
+            ("Display Mode", "Full-screen"),
+        ],
+    )?;
+    assert!(r[1].is_none());
+    assert_eq!(
+        apply_edits(ASSETTO, r.iter().flatten().flat_map(|m| &m.edits).collect())?,
+        ASSETTO.replace("FXAA=0", "FXAA=1")
+    );
+    assert!(plan("assetto-corsa", SKYRIM, &query).is_err());
+    let sat = unreal_file("/Script/FactoryGame.FGGameUserSettings")
+        .replace("sg.GlobalIlluminationQuality\"", "sg.ShadowQuality\"");
+    assert!(plan("satisfactory", &sat, &query)?[0].is_none());
+    let bl3 = unreal_file("/Script/OakGame.OakGameUserSettings");
+    let mappings = plan("borderlands-3", &bl3, &[("Shadows", "Ultra")])?;
+    assert_eq!(
+        apply_edits(
+            &bl3,
+            mappings.iter().flatten().flat_map(|m| &m.edits).collect()
+        )?,
+        bl3.replace("ShadowQualityMode=Medium", "ShadowQualityMode=Ultra")
+    );
     Ok(())
 }
 
