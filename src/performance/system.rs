@@ -37,7 +37,7 @@ impl Processor {
         }
         let add = |name| {
             let mut counter = null_mut();
-            // SAFETY: both names below are static, NUL-terminated UTF-16.
+            // SAFETY: the names below are static, NUL-terminated UTF-16.
             let status = unsafe { PdhAddEnglishCounterW(query, name, 0, &mut counter) };
             (status == 0 && !counter.is_null()).then_some(counter)
         };
@@ -46,9 +46,16 @@ impl Processor {
             idle: add(windows_sys::w!(
                 r"\Processor Information(_Total)\% Idle Time"
             )),
+            // Processor Frequency stays near the base clock on CPUs that boost
+            // by themselves. Older Windows versions have nothing better.
             frequency: add(windows_sys::w!(
-                r"\Processor Information(_Total)\Processor Frequency"
-            )),
+                r"\Processor Information(_Total)\Actual Frequency"
+            ))
+            .or_else(|| {
+                add(windows_sys::w!(
+                    r"\Processor Information(_Total)\Processor Frequency"
+                ))
+            }),
             previous: false,
         })
     }

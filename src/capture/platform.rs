@@ -11,6 +11,13 @@ use std::{
     path::{Component, Path, Prefix},
     process::{Child, Command, Stdio},
     ptr::{null, null_mut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 use windows_sys::Win32::{
     Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW},
@@ -23,7 +30,8 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) fn local_path(path: &Path) -> Result<()> {
+/// Checks the form only. The drive may be away right now.
+pub(super) fn path_form(path: &Path) -> Result<()> {
     let mut parts = path.components();
     ensure!(
         path.is_absolute()
@@ -31,13 +39,21 @@ pub(super) fn local_path(path: &Path) -> Result<()> {
             && !parts.any(|p| p == Component::ParentDir),
         "Choose a path on a local disk."
     );
+    Ok(())
+}
+
+pub(super) fn local_path(path: &Path) -> Result<()> {
+    path_form(path)?;
     let root = [path.as_os_str().encode_wide().next().unwrap(), 58, 92, 0];
     // SAFETY: root is a NUL-terminated drive root, e.g. D:\.
-    ensure!(
-        matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3),
-        "Choose a local disk."
-    );
-    Ok(())
+    match unsafe { GetDriveTypeW(root.as_ptr()) } {
+        2 | 3 => Ok(()),
+        1 => anyhow::bail!(
+            "Drive {}: is not connected.",
+            char::from(root[0] as u8).to_ascii_uppercase()
+        ),
+        _ => anyhow::bail!("Choose a local disk."),
+    }
 }
 
 pub(super) fn free_bytes(dir: &Path) -> Result<u64> {
@@ -54,7 +70,8 @@ pub(crate) struct Process {
     pub process: Child,
     pub(crate) errors: File,
     // A lost UI process must not leave an invisible recorder running.
-    _job: OwnedHandle,
+    // Programs the encoder starts belong to it too.
+    pub(super) job: OwnedHandle,
 }
 
 impl Process {
@@ -104,7 +121,7 @@ impl Process {
         Ok(Self {
             process,
             errors,
-            _job: job,
+            job,
         })
     }
 
@@ -188,6 +205,58 @@ impl Drop for Hotkey {
         // SAFETY: this registration belongs to the same worker thread.
         unsafe {
             UnregisterHotKey(null_mut(), self.0);
+        }
+    }
+}
+
+/// Holds the stop shortcut while a capture waits to start again and has no
+/// worker. Dropping it frees the shortcut for the next worker.
+pub(crate) struct StopKey {
+    pressed: Arc<AtomicBool>,
+    release: Option<Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl StopKey {
+    pub fn hold(notify: impl FnOnce() + Send + 'static) -> Option<Self> {
+        let pressed = Arc::new(AtomicBool::new(false));
+        let signal = pressed.clone();
+        let (release, released) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("capture-stop-key".into())
+            .spawn(move || {
+                let Some(stop) = Hotkey::stop() else {
+                    return;
+                };
+                while let Err(RecvTimeoutError::Timeout) =
+                    released.recv_timeout(Duration::from_millis(60))
+                {
+                    if Hotkey::poll(Some(&stop), None).is_some() {
+                        signal.store(true, Ordering::Release);
+                        notify();
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            pressed,
+            release: Some(release),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn pressed(&self) -> bool {
+        self.pressed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for StopKey {
+    fn drop(&mut self) {
+        // Ends the wait at once, so joining is brief.
+        self.release = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }

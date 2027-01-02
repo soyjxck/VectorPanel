@@ -205,12 +205,13 @@ fn number(value: &str, low: f64, high: f64) -> Option<f64> {
     (low..=high).contains(&v).then_some(v)
 }
 
+/// The menu names of the old and new value, then the new value for the file.
 fn convert(
     kind: Encoding,
     old: &str,
     requested: &str,
     historical: bool,
-) -> Option<(String, String)> {
+) -> Option<(String, String, String)> {
     match kind {
         Level => {
             let new = if historical {
@@ -218,30 +219,27 @@ fn convert(
             } else {
                 format!("kSettingLevel_{requested}")
             };
-            level(&new)?;
-            Some((level(old)?.to_owned(), new))
+            Some((level(old)?.to_owned(), level(&new)?.to_owned(), new))
         }
         Table(pairs) => {
             let current = pairs.iter().find(|(key, _)| *key == old)?.1;
-            let val = pairs
-                .iter()
-                .find(|(key, name)| {
-                    if historical {
-                        return *key == requested;
-                    }
-                    *name == requested
-                        || name
-                            .strip_suffix('x')
-                            .is_some_and(|n| Some(n) == requested.strip_prefix('x'))
-                })?
-                .0;
-            Some((current.into(), val.into()))
+            let (val, target) = pairs.iter().find(|(key, name)| {
+                if historical {
+                    return *key == requested;
+                }
+                *name == requested
+                    || name
+                        .strip_suffix('x')
+                        .is_some_and(|n| Some(n) == requested.strip_prefix('x'))
+            })?;
+            Some((current.into(), (*target).into(), (*val).into()))
         }
         Fraction(lo, hi) => {
             let current = number(old, lo, hi)?;
             let value = number(requested, lo, hi)?;
             Some((
                 current.to_string(),
+                value.to_string(),
                 if current == value {
                     old.into()
                 } else {
@@ -258,6 +256,7 @@ fn convert(
             let value = percent / 100.;
             Some((
                 format!("{}%", (current * 1e6).round() / 1e4),
+                format!("{percent}%"),
                 if current == value {
                     old.into()
                 } else {
@@ -296,25 +295,28 @@ fn field(
     })?;
     let range = location(section, tag, matches!(kind, Level), text)?;
     let old = &text[range.clone()];
-    let (current, replacement) = convert(kind, old, requested, historical.is_some())?;
-    if matches!(kind, Level) {
-        let target = level(&replacement)?;
-        if target == "Off"
-            || (matches!(tag, "taa" | "furDisplayQuality") && !matches!(target, "Medium" | "High"))
+    let (current, target, replacement) = convert(kind, old, requested, historical.is_some())?;
+    if matches!(kind, Level)
+        && (target == "Off"
+            || (matches!(tag, "taa" | "furDisplayQuality")
+                && !matches!(target.as_str(), "Medium" | "High"))
             || (matches!(
                 tag,
                 "shadowGrassShadows" | "waterRefractionQuality" | "waterReflectionQuality"
-            ) && target == "Ultra")
-        {
-            return None;
-        }
+            ) && target == "Ultra"))
+    {
+        return None;
     }
     let edits = if old == replacement {
         vec![]
     } else {
         vec![Edit { range, replacement }]
     };
-    Some(Mapping { current, edits })
+    Some(Mapping {
+        current,
+        target,
+        edits,
+    })
 }
 
 fn dlss(graphics: Node<'_, '_>, text: &str, requested: &str) -> Option<Mapping> {
@@ -346,6 +348,7 @@ fn dlss(graphics: Node<'_, '_>, text: &str, requested: &str) -> Option<Mapping> 
     }
     Some(Mapping {
         current: current.into(),
+        target: requested.into(),
         edits,
     })
 }
@@ -367,7 +370,7 @@ pub(super) fn plan(
         root.has_tag_name(root_tag)
             && root.tag_name().namespace().is_none()
             && location(root, "version", false, text).is_some_and(|r| &text[r] == version),
-        "Unrecognized Rockstar settings format or version"
+        "Unrecognised Rockstar settings format or version"
     );
     let graphics =
         unique(root, "graphics").ok_or_else(|| anyhow::anyhow!("Expected one graphics section"))?;
@@ -475,6 +478,8 @@ mod tests {
         ];
         let original = plan(RDR_ID, RDR_XML, &settings).unwrap();
         assert_eq!(original[0].as_ref().unwrap().current, "Ultra");
+        assert_eq!(original[0].as_ref().unwrap().target, "Medium");
+        assert_eq!(original[1].as_ref().unwrap().target, "Off");
         assert_eq!(original[4].as_ref().unwrap().current, "Quality");
         assert_eq!(original[4].as_ref().unwrap().edits.len(), 2);
         let updated = roundtrip(RDR_ID, RDR_XML, &settings);
@@ -488,6 +493,29 @@ mod tests {
                 .replace("dlssIndex value=\"2\"", "dlssIndex value=\"3\"")
                 .replace("dlssQuality value=\"2\"", "dlssQuality value=\"1\"")
         );
+    }
+
+    #[test]
+    fn history_shows_menu_names_for_file_codes() {
+        let settings = [
+            ("graphics.anisotropicFiltering.value", "3"),
+            ("advancedGraphics.reflectionMSAA.value", "0"),
+            ("advancedGraphics.lodScale.value", "1.000000"),
+        ];
+        let xml = RDR_XML.replace(
+            "<dlssIndex",
+            "<anisotropicFiltering value=\"4\"/><dlssIndex",
+        );
+        let names: Vec<_> = plan(RDR_ID, &xml, &settings)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.map(|m| (m.current, m.target)).unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [("16x", "8x"), ("2x", "Off"), ("0.9", "1")].map(|(a, b)| (a.into(), b.into()))
+        );
+        roundtrip(RDR_ID, &xml, &settings);
     }
 
     #[test]

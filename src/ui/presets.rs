@@ -7,10 +7,14 @@ use crate::{
         optimize::{self, Plan, Resources},
     },
     display,
-    game_settings::{self, Config, Review},
+    game_settings::{self, Config, Review, Store},
     updater::Updater,
 };
-use std::collections::HashSet;
+use anyhow::{Result, anyhow};
+use std::{
+    collections::HashSet,
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum Choice {
@@ -72,10 +76,14 @@ fn reference(game: &Game, gpu: &str, mode: &str) -> Choice {
         if let Some((i, mode)) = optimize::best(n, gpu, mode) {
             return Choice::Nvidia(i, mode);
         }
-        let i = n
-            .results
-            .iter()
-            .position(|r| catalog::gpu_key(&r.gpu) == gpu)
+        // Without a match, start from the weakest card on record.
+        let i = [gpu, "rtx 3060", "rtx 4070"]
+            .into_iter()
+            .find_map(|name| {
+                n.results
+                    .iter()
+                    .position(|r| catalog::gpu_key(&r.gpu) == name)
+            })
             .unwrap_or(0);
         let r = &n.results[i];
         let mode = [mode, "2560x1440", "1920x1080"]
@@ -86,6 +94,15 @@ fn reference(game: &Game, gpu: &str, mode: &str) -> Choice {
     } else {
         Choice::Community(0)
     }
+}
+
+// A settings file can be stored online only, so reading it can take long.
+#[derive(Default)]
+enum Load {
+    #[default]
+    Idle,
+    Wanted,
+    Running(Receiver<Result<Option<Config>>>),
 }
 
 #[derive(Default)]
@@ -101,6 +118,8 @@ pub struct Panel {
     choice: Choice,
     rows: Vec<Setting>,
     config: Option<Config>,
+    load: Load,
+    store: Option<Store>,
     unavailable: Option<String>,
     checked: Vec<bool>,
     skipped: HashSet<String>,
@@ -155,6 +174,7 @@ impl Panel {
             ..Default::default()
         };
         panel.reload();
+        panel.finish(Config::open(&game.id, &[]));
         let config = panel
             .config
             .as_ref()
@@ -219,6 +239,9 @@ impl Panel {
         }
     }
     fn select(&mut self, game: &'static Game) {
+        if self.game.is_none_or(|old| old.id != game.id) {
+            self.store = None;
+        }
         self.game = Some(game);
         self.plan = game
             .nvidia
@@ -240,7 +263,56 @@ impl Panel {
         self.differences = false;
         self.reset_scroll = true;
         self.unavailable = None;
-        self.config = match Config::open(&game.id, &self.rows) {
+        self.config = None;
+        self.skipped.clear();
+        if game_settings::supports(&game.id) {
+            self.load = Load::Wanted;
+            self.select_differences();
+        } else {
+            self.finish(Ok(None));
+        }
+    }
+    fn loading(&self) -> bool {
+        !matches!(self.load, Load::Idle)
+    }
+    fn start(&mut self, ctx: &Context) {
+        let (Load::Wanted, Some(game)) = (&self.load, self.game) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let (ctx, store) = (ctx.clone(), self.store);
+        // If the thread can't start, tx is dropped and poll reports it.
+        let _ = std::thread::Builder::new()
+            .name("game-settings".into())
+            .spawn(move || {
+                let _ = tx.send(Config::open_copy(&game.id, &[], store));
+                ctx.request_repaint();
+            });
+        self.load = Load::Running(rx);
+    }
+    fn poll(&mut self) {
+        let Load::Running(rx) = &self.load else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err(anyhow!("Could not read the game settings. Choose Reload."))
+            }
+        };
+        self.finish(result);
+    }
+    fn finish(&mut self, result: Result<Option<Config>>) {
+        self.load = Load::Idle;
+        // The quality level may have changed since the file was requested.
+        let result = result.and_then(|mut config| {
+            if let Some(config) = &mut config {
+                config.remap(&self.rows)?;
+            }
+            Ok(config)
+        });
+        self.config = match result {
             Ok(Some(config)) => Some(config),
             Ok(None) => {
                 self.unavailable = Some("Guide only. Apply these settings in the game.".to_owned());
@@ -251,7 +323,6 @@ impl Panel {
                 None
             }
         };
-        self.skipped.clear();
         self.select_differences();
     }
     fn select_differences(&mut self) {
@@ -320,6 +391,7 @@ impl Panel {
         {
             self.select(game);
         }
+        self.poll();
         let count = self.checked.iter().filter(|x| **x).count();
         let can_restore = self.config.as_ref().is_some_and(Config::can_restore);
         title(ui, "Game presets", "", |ui| {
@@ -335,6 +407,9 @@ impl Panel {
             if ui
                 .add_enabled_ui(can_restore, |ui| regular(ui, "Restore"))
                 .inner
+                .on_hover_text(
+                    "Go back one change. At the oldest version, this brings the change back.",
+                )
                 .on_disabled_hover_text("A backup must match the current file.")
                 .clicked()
             {
@@ -350,14 +425,16 @@ impl Panel {
         let Some(_) = self.game else {
             status(
                 ui,
-                "The bundled game catalog could not be read.",
+                "The bundled game catalogue could not be read.",
                 Tone::Error,
             );
             return;
         };
-        if let Some((text, tone)) = &self.message {
-            status(ui, text, *tone);
-        }
+        ui.scope(|ui| {
+            if let Some((text, tone)) = &self.message {
+                status(ui, text, *tone);
+            }
+        });
         let width = (ui.available_width() * 0.246).clamp(192., 305.);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 12.;
@@ -379,6 +456,7 @@ impl Panel {
                 });
             });
         });
+        self.start(ui.ctx());
     }
 
     fn library(&mut self, ui: &mut Ui, installed: &HashSet<&'static str>) {
@@ -395,7 +473,7 @@ impl Panel {
             ui.checkbox(&mut self.installed_only, "Installed only");
             let supported = catalog::games().iter().filter(|g| game_settings::supports(&g.id)).count();
             ui.checkbox(&mut self.editing_only, format!("File editing ({supported})"))
-                .on_hover_text("Show games with file editing support. Changes require a matching local settings file and recognized values.");
+                .on_hover_text("Show games with file editing support. Changes require a matching local settings file and recognised values.");
             let q = self.search.to_lowercase();
             let mut found = false;
             scroll(ui, "catalog-games", |ui| {
@@ -484,6 +562,8 @@ impl Panel {
                 } else {
                     badge(ui, "Manual setup", Tone::Warning);
                 }
+            } else if self.loading() {
+                badge(ui, "Reading file", Tone::Info);
             } else if editable {
                 badge(ui, "Check file", Tone::Warning);
             } else {
@@ -495,7 +575,7 @@ impl Panel {
             ui.spacing_mut().item_spacing.x = 6.;
             if g.nvidia.is_some() {
                 let active = matches!(old, Choice::Optimized(_));
-                let button = ui.add_enabled_ui(self.plan.is_some(), |ui| segment(ui, "Optimize", active))
+                let button = ui.add_enabled_ui(self.plan.is_some(), |ui| segment(ui, "Optimise", active))
                     .inner
                     .on_disabled_hover_text("No suitable hardware reference or adjustable quality levels for this game. Use a recorded preset instead.")
                     .on_hover_text("Adjust quality for your hardware. Review changes before applying.");
@@ -691,6 +771,7 @@ impl Panel {
     fn options(&mut self, ui: &mut Ui, g: &Game) {
         rule(ui);
         let before = self.compare.clone();
+        let mut store = None;
         let available = self
             .checked
             .iter()
@@ -700,6 +781,11 @@ impl Panel {
         if let Some(info) = &self.unavailable {
             ui.add(Label::new(note(info)).truncate())
                 .on_hover_text(info);
+        } else if self.loading() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(note("Reading game settings…"));
+            });
         } else if let Some(cfg) = &self.config {
             ui.horizontal(|ui| {
                 let all = self.checked.iter().filter(|v| **v).count() == available;
@@ -737,16 +823,28 @@ impl Panel {
                             .on_hover_text(cfg.backup_dir().display().to_string())
                             .clicked()
                     {
-                        let _ = std::process::Command::new("explorer.exe")
-                            .arg(cfg.backup_dir())
-                            .spawn();
+                        let _ = crate::explorer::open(cfg.backup_dir());
                     }
                 });
             });
+            if let Some(active) = cfg.store() {
+                ui.horizontal(|ui| {
+                    ui.label(note("Settings file"));
+                    for (choice, name) in [(Store::Steam, "Steam"), (Store::Gog, "GOG")] {
+                        if segment(ui, name, active == choice)
+                            .on_hover_text("Each store's version has its own settings file. Choose the one you play.")
+                            .clicked()
+                            && active != choice
+                        {
+                            store = Some(choice);
+                        }
+                    }
+                });
+            }
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(note("Compare with"));
-            let default = if self.config.is_some() {
+            let default = if self.config.is_some() || self.loading() {
                 "Current settings"
             } else {
                 "No comparison"
@@ -801,10 +899,15 @@ impl Panel {
             self.reset_scroll = true;
             self.differences = false;
         }
+        if store.is_some() {
+            self.store = store;
+            self.reload();
+        }
     }
 
     fn table(&mut self, ui: &mut Ui) {
         let local = self.compare == Choice::Empty;
+        let loading = self.loading();
         let c = palette(ui);
         let space = ui.available_width() - 24.;
         let key = space * 0.43;
@@ -816,7 +919,7 @@ impl Panel {
                 ui,
                 value,
                 if local {
-                    if self.config.is_some() {
+                    if self.config.is_some() || loading {
                         "CURRENT"
                     } else {
                         "APPLY"
@@ -872,11 +975,15 @@ impl Panel {
                     &m.current
                 } else if row.unavailable {
                     "—"
+                } else if loading {
+                    "…"
                 } else {
                     "Manual"
                 };
                 let preset = if row.unavailable {
                     "Unavailable"
+                } else if local && let Some(m) = mapping {
+                    &m.target
                 } else {
                     &row.value
                 };
@@ -951,7 +1058,7 @@ impl Panel {
             ui.label(heading(&game.title, 16.));
             ui.label(note(config.path().display().to_string()));
             if review.restoring {
-                ui.label("Restore the complete file from the last matching backup. This also backs up the current file.");
+                ui.label("Restore the complete file from the matching backup. This also backs up the current file.");
             } else {
                 ui.label(note(format!(
                     "{}   ·   Only the {} checked settings will change. Preset sliders and manual settings stay as they are.",
@@ -986,6 +1093,7 @@ impl Panel {
         if apply && !cfg!(feature = "ui-smoke-test") {
             let result = config.commit(self.review.take().unwrap());
             self.reload();
+            ctx.request_repaint();
             self.message = Some(match result {
                 Ok(file) => (
                     format!(
@@ -1069,7 +1177,11 @@ mod tests {
         );
         assert_eq!(mode, "2560x1440");
         for game in catalog::games() {
-            let choice = reference(game, "unknown", "0x0");
+            let choice = reference(game, "gtx 1660", "0x0");
+            if let Choice::Nvidia(i, _) = &choice {
+                let card = &game.nvidia.as_ref().unwrap().results[*i].gpu;
+                assert!(matches!(card.as_str(), "RTX 3060" | "RTX 4070"), "{card}");
+            }
             assert!(!choice.rows(game, None).is_empty());
             assert!(!choice.name(game, None).is_empty());
         }
@@ -1105,6 +1217,34 @@ mod tests {
         panel.select(game);
         assert!(panel.plan.is_none());
         assert!(matches!(panel.choice, Choice::Nvidia(..)));
+    }
+
+    #[test]
+    fn a_settings_file_is_read_outside_the_ui_and_an_error_is_shown() {
+        let mut panel = Panel::default();
+        let game = catalog::by_name("Cyberpunk 2077").unwrap();
+        panel.select(game);
+        assert!(matches!(panel.load, Load::Wanted));
+        assert!(panel.config.is_none() && panel.unavailable.is_none());
+        assert!(!panel.rows.is_empty() && !panel.checked.contains(&true));
+        let (tx, rx) = mpsc::channel();
+        panel.load = Load::Running(rx);
+        panel.poll();
+        assert!(panel.loading());
+        tx.send(Err(anyhow!("No file"))).unwrap();
+        panel.poll();
+        assert!(!panel.loading());
+        assert_eq!(panel.unavailable.as_deref(), Some("No file"));
+        // A thread that ended without an answer must not load forever.
+        panel.reload();
+        assert!(panel.unavailable.is_none());
+        panel.load = Load::Running(mpsc::channel().1);
+        panel.poll();
+        assert!(!panel.loading() && panel.unavailable.is_some());
+        // Switching to a guide drops a file that is still being read.
+        panel.load = Load::Running(mpsc::channel().1);
+        panel.select(catalog::by_name("Alan Wake 2").unwrap());
+        assert!(!panel.loading());
     }
 
     #[test]

@@ -4,6 +4,8 @@
 use super::*;
 use std::fs;
 
+const NO_LOG: &str = "No matching game log yet.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui::highlights) enum Feed {
     Warcraft,
@@ -41,7 +43,11 @@ impl Default for FeedSettings {
 }
 
 impl FeedSettings {
-    fn show_controls(&mut self, ui: &mut Ui, kind: Feed, status: Status) {
+    fn show_controls(&mut self, ui: &mut Ui, kind: Feed, state: &Status, choice: &mut Choice) {
+        if let Some(dir) = choice.take() {
+            self.folder = Some(dir);
+            self.enabled = false;
+        }
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 7.;
         ui.horizontal_wrapped(|ui| {
@@ -49,15 +55,24 @@ impl FeedSettings {
             let (label, tone) = if !self.enabled {
                 ("Off", Tone::Muted)
             } else {
-                match status {
+                match state {
                     Status::Idle => ("Waiting for replay", Tone::Info),
-                    Status::Unavailable => ("Waiting for a game log", Tone::Warning),
+                    Status::Unavailable(reason) if reason == NO_LOG => {
+                        ("Waiting for a game log", Tone::Warning)
+                    }
+                    Status::Unavailable(_) => ("Log unavailable", Tone::Warning),
                     Status::Watching => ("Watching new events", Tone::Success),
                     Status::Stopped => ("Reader stopped", Tone::Error),
                 }
             };
             badge(ui, label, tone);
         });
+        if self.enabled
+            && let Status::Unavailable(reason) = state
+            && reason != NO_LOG
+        {
+            status(ui, reason, Tone::Warning);
+        }
         ui.label(note(match kind{
             Feed::Warcraft=>"Enable /combatlog in game, then choose the Logs folder for your version of WoW. Boss events cover your group.",
             Feed::Elite=>"Select the Elite Dangerous journal folder under Saved Games → Frontier Developments. Only new journal events trigger clips."
@@ -79,28 +94,35 @@ impl FeedSettings {
             ui.label(note(folder.display().to_string()));
         }
         ui.horizontal_wrapped(|ui| {
+            if choice.dialog.busy() {
+                ui.disable();
+            }
             if regular(ui, "Choose folder…").clicked()
                 && !cfg!(any(test, feature = "ui-smoke-test"))
             {
-                let mut dialog = rfd::FileDialog::new()
-                    .set_title(format!("Choose the {} log folder", kind.name()));
-                if kind == Feed::Elite
-                    && let Some(home) = std::env::var_os("USERPROFILE")
-                {
-                    dialog = dialog.set_directory(
-                        PathBuf::from(home)
-                            .join(r"Saved Games\Frontier Developments\Elite Dangerous"),
-                    );
-                }
-                if let Some(dir) = dialog.pick_folder() {
-                    self.folder = Some(dir);
-                    self.enabled = false;
-                }
+                let dialog = move || {
+                    let mut dialog = rfd::FileDialog::new()
+                        .set_title(format!("Choose the {} log folder", kind.name()));
+                    if kind == Feed::Elite
+                        && let Some(home) = std::env::var_os("USERPROFILE")
+                    {
+                        dialog = dialog.set_directory(
+                            PathBuf::from(home)
+                                .join(r"Saved Games\Frontier Developments\Elite Dangerous"),
+                        );
+                    }
+                    dialog.pick_folder()
+                };
+                choice.open(ui.ctx(), dialog, crate::capture::storage::check_directory);
             }
             if self.folder.is_some() && flat(ui, "Forget").clicked() {
-                *self = FeedSettings::default()
+                *self = FeedSettings::default();
+                choice.error = None;
             }
         });
+        if let Some(error) = &choice.error {
+            status(ui, error, Tone::Error);
+        }
         let ready = self.configured(kind);
         if !ready {
             self.enabled = false;
@@ -166,7 +188,7 @@ impl Feed {
             })
             .max()
             .map(|(_, path)| path)
-            .context("No matching game log yet.")
+            .context(NO_LOG)
     }
     pub(super) fn event(self, opts: &FeedSettings, line: &str) -> Option<Moment> {
         match self {
@@ -241,7 +263,7 @@ impl Watcher {
         let previous = opts.clone();
         ui.push_id(kind.name(), |ui| {
             card(ui).show(ui, |ui| {
-                opts.show_controls(ui, kind, self.status);
+                opts.show_controls(ui, kind, &self.status, &mut self.choice);
             });
         });
         self.profile.enabled = opts.enabled;
@@ -312,7 +334,8 @@ mod tests {
         let mut cursor = Cursor::default();
         let line = b"{\"timestamp\":\"2026-01-01T00:00:00Z\",\"event\":\"Promotion\"}\n";
         fs::write(dir.path().join("Other.log"), line).unwrap();
-        assert!(Feed::Elite.latest(&watcher.feed_settings()).is_err());
+        let none = Feed::Elite.latest(&watcher.feed_settings()).unwrap_err();
+        assert_eq!(format!("{none:#}"), NO_LOG);
         let first = dir.path().join("Journal.01.log");
         let second = dir.path().join("Journal.02.log");
         let t = Instant::now();

@@ -19,6 +19,7 @@ struct Snapshot {
     live: bool,
     recording: bool,
     pending: bool,
+    declined: Option<String>,
 }
 
 #[derive(Clone)]
@@ -59,7 +60,12 @@ fn message(socket: &mut WebSocket<TcpStream>, op: u64) -> Result<Value> {
     }
     bail!("Unexpected response from OBS.")
 }
-fn request(socket: &mut WebSocket<TcpStream>, name: &str, data: Value) -> Result<Value> {
+/// The inner error is OBS declining the request. The session stays usable.
+fn exchange(
+    socket: &mut WebSocket<TcpStream>,
+    name: &str,
+    data: Value,
+) -> Result<Result<Value, String>> {
     let payload = json!({"op":6,"d":{"requestType":name,"requestId":name,"requestData":data}});
     socket.send(Message::Text(payload.to_string().into()))?;
     let d = message(socket, 7)?;
@@ -67,14 +73,19 @@ fn request(socket: &mut WebSocket<TcpStream>, name: &str, data: Value) -> Result
         d["requestId"] == name && d["requestType"] == name,
         "Mismatched OBS reply."
     );
-    ensure!(
-        d["requestStatus"]["result"] == true,
-        "OBS declined {name}. {}",
-        d["requestStatus"]["comment"]
-            .as_str()
-            .unwrap_or("Check OBS.")
-    );
-    Ok(d["responseData"].clone())
+    Ok(if d["requestStatus"]["result"] == true {
+        Ok(d["responseData"].clone())
+    } else {
+        Err(format!(
+            "OBS declined {name}. {}",
+            d["requestStatus"]["comment"]
+                .as_str()
+                .unwrap_or("Check OBS.")
+        ))
+    })
+}
+fn request(socket: &mut WebSocket<TcpStream>, name: &str, data: Value) -> Result<Value> {
+    exchange(socket, name, data)?.map_err(anyhow::Error::msg)
 }
 fn transact(port: u16, password: String, action: Request) -> Result<Snapshot> {
     let timeout = Duration::from_secs(3);
@@ -109,9 +120,16 @@ fn transact(port: u16, password: String, action: Request) -> Result<Snapshot> {
             "An isolated loopback RTMP sink is required."
         );
     }
-    if let Some((name, data)) = action.command() {
-        request(&mut socket, name, data)?;
-    }
+    let declined = match action.command() {
+        Some((name, data)) => exchange(&mut socket, name, data)?.err(),
+        None => None,
+    };
+    // Nothing will change after a declined command. Only read the state.
+    let action = if declined.is_some() {
+        Request::Refresh
+    } else {
+        action
+    };
     // OBS acknowledges an output request before its encoder or uplink is
     // ready. Only retry status reads. Sending a command twice can interrupt
     // an output the user just started from the OBS window.
@@ -136,6 +154,7 @@ fn transact(port: u16, password: String, action: Request) -> Result<Snapshot> {
     }
     let _ = socket.close(None);
     Ok(Snapshot {
+        declined,
         pending: match &action {
             Request::Scene(name) => scenes["currentProgramSceneName"].as_str() != Some(name),
             Request::Record(on) => recording["outputActive"].as_bool() != Some(*on),
@@ -188,7 +207,10 @@ impl Panel {
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("OBS worker stopped.")))
             {
-                Ok(state) => self.last = Some(state),
+                Ok(mut state) => {
+                    self.error = state.declined.take();
+                    self.last = Some(state);
+                }
                 Err(e) => {
                     self.error = Some(format!("{e:#}"));
                     self.last = None;
@@ -215,6 +237,7 @@ impl Panel {
                 if flat(ui, "Disconnect").clicked() {
                     self.password.clear();
                     self.last = None;
+                    self.error = None;
                     self.confirm = None;
                 }
             });
@@ -352,6 +375,20 @@ mod tests {
 
     #[test]
     fn localhost_scene_change_and_status() -> Result<()> {
+        let status = scene_change(true)?;
+        assert!(status.declined.is_none() && !status.pending);
+        Ok(())
+    }
+
+    #[test]
+    fn a_declined_command_still_returns_the_current_state() -> Result<()> {
+        let status = scene_change(false)?;
+        assert!(status.declined.is_some_and(|e| e.contains("No such scene")));
+        assert!(!status.pending);
+        Ok(())
+    }
+
+    fn scene_change(accepted: bool) -> Result<Snapshot> {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let mock = thread::spawn(move || -> Result<()> {
@@ -375,15 +412,15 @@ mod tests {
                 if cmd == "SetCurrentProgramScene" {
                     assert_eq!(req["requestData"]["sceneName"], "Game");
                 }
-                let reply = json!({"op":7,"d":{"requestType":cmd,"requestId":cmd,"requestStatus":{"result":true},"responseData":{"scenes":[{"sceneName":"Game"}],"currentProgramSceneName":"Game","outputActive":cmd=="GetRecordStatus"}}});
+                let reply = json!({"op":7,"d":{"requestType":cmd,"requestId":cmd,"requestStatus":{"result":accepted || cmd != "SetCurrentProgramScene","comment":"No such scene"},"responseData":{"scenes":[{"sceneName":"Game"}],"currentProgramSceneName":if accepted {"Game"} else {"Menu"},"outputActive":cmd=="GetRecordStatus"}}});
                 socket.send(Message::Text(reply.to_string().into()))?;
             }
             Ok(())
         });
         let status = transact(port, String::new(), Request::Scene("Game".into()))?;
-        assert_eq!(status.current, "Game");
+        assert_eq!(status.current, if accepted { "Game" } else { "Menu" });
         assert!(!status.live && status.recording);
         mock.join().unwrap()?;
-        Ok(())
+        Ok(status)
     }
 }

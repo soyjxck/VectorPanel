@@ -1,11 +1,11 @@
 mod calibration;
 
 use super::theme::*;
+use crate::display::Preview;
 use crate::layout::{
-    self, AdaptiveSync, CustomMode, Monitor, Preview, Region, Scaling, ScalingState, Signal, Timing,
+    self, AdaptiveSync, CustomMode, Monitor, Region, Scaling, ScalingState, Signal, Timing,
 };
 use crate::widgets::*;
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
@@ -50,6 +50,7 @@ impl super::App {
 
     pub(super) fn layout_page(&mut self, ui: &mut Ui) {
         let blocked = self.dsr.manager.active.is_some()
+            || self.displays.reading()
             || self.dsr.previewing()
             || self.dsr.scaling_pending()
             || self.displays.preview.is_some()
@@ -176,6 +177,12 @@ impl State {
             }
         });
         ui.add_space(6.);
+        // Above the scroll area, so a result is in view at every window size.
+        let shown = self.message.clone().map(|(text, tone)| {
+            status(ui, &text, tone);
+            ui.add_space(6.);
+            text
+        });
         scroll(
             ui,
             match self.tab {
@@ -225,11 +232,11 @@ impl State {
                         }
                     });
                 }
-                if let Some((msg, tone)) = &self.message {
-                    status(ui, msg, *tone);
-                }
             },
         );
+        if self.message.as_ref().map(|(text, _)| text) != shown.as_ref() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn arrange(&mut self, ui: &mut Ui) {
@@ -337,8 +344,11 @@ impl State {
                 .on_hover_text(monitor_name(&self.screens[i]));
             if response.clicked() || response.drag_started() {
                 self.selected = i;
-                self.message = None;
                 self.reset_mode();
+            }
+            // Removing the message moves the diagram, so wait for a drag to end.
+            if response.clicked() || response.drag_stopped() {
+                self.message = None;
             }
             if response.drag_started()
                 && let Some(pointer) = response.interact_pointer_pos()
@@ -697,17 +707,14 @@ impl State {
     }
 
     fn confirm(&mut self, ctx: &Context) -> bool {
-        let Some(trial) = self.preview.as_ref() else {
+        let Some(preview) = &mut self.preview else {
             return false;
         };
-        let secs = trial
-            .until
-            .saturating_duration_since(Instant::now())
-            .as_secs_f32()
-            .ceil() as u32;
-        ctx.request_repaint_after(Duration::from_millis(200));
         let mut decision = None;
         let closed = modal(ctx, "layout-trial", |ui| {
+            let Some(secs) = super::displays::seconds(ui, preview) else {
+                return;
+            };
             if self.tab == Tab::Sync {
                 ui.label(heading("Keep this Adaptive Sync setting?", 22.));
                 if let Some(Ok((_, allow))) = &self.sync {
@@ -762,14 +769,14 @@ impl State {
                 });
             });
         });
-        if !closed && secs > 0 && decision.is_none() {
-            return false;
+        if closed || decision.is_some() {
+            preview.decide(!closed && decision == Some(true));
         }
-        let result = self
-            .preview
-            .take()
-            .unwrap()
-            .finish(!closed && decision == Some(true));
+        let Some(result) = preview.result() else {
+            return false;
+        };
+        self.preview = None;
+        ctx.request_repaint();
         if self.tab == Tab::Calibration && matches!(result, Ok(true)) {
             self.calibration.remember();
         }

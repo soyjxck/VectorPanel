@@ -11,6 +11,8 @@ struct ScrollState {
 struct Reveal {
     rect: Rect,
     align: Option<Align>,
+    // Also scroll the areas around the nearest one.
+    nested: bool,
 }
 
 fn current_scroll() -> Id {
@@ -19,6 +21,12 @@ fn current_scroll() -> Id {
 
 impl Response {
     pub fn scroll_to_me(&self, align: Option<Align>) {
+        self.reveal(align, false)
+    }
+    pub(super) fn scroll_to_focus(&self) {
+        self.reveal(None, true)
+    }
+    fn reveal(&self, align: Option<Align>, nested: bool) {
         self.ctx.data_mut(|d| {
             if let Some(id) = d.get_temp::<Id>(current_scroll()) {
                 d.insert_temp(
@@ -26,6 +34,7 @@ impl Response {
                     Reveal {
                         rect: self.rect,
                         align,
+                        nested,
                     },
                 );
             }
@@ -87,6 +96,12 @@ impl ScrollArea {
             let stride = (height + spacing).max(1.);
             let start = ((offset / stride).floor() as usize).min(rows);
             let end = (((offset + visible) / stride).ceil() as usize).min(rows);
+            // Lay out one more row on each side for Tab to move to.
+            let (start, end) = if body.ctx.any_focus() {
+                (start.saturating_sub(1), (end + 1).min(rows))
+            } else {
+                (start, end)
+            };
             body.cursor.y += start as f32 * stride;
             // The row IDs are tied to the list, not the first visible slot.
             body.auto = start;
@@ -162,13 +177,15 @@ impl ScrollArea {
         let range = (content.y - height).max(0.);
         let overflow = range > 0.25;
         let mut offset = previous;
-        if let Some(Reveal { rect, align }) = reveal {
+        if let Some(Reveal { rect, align, .. }) = reveal {
             offset += match align {
                 Some(Align::Center) => rect.center().y - viewport.center().y,
                 Some(Align::Min) => rect.top() - viewport.top(),
                 Some(Align::Max) => rect.bottom() - viewport.bottom(),
                 None if rect.top() < viewport.top() => rect.top() - viewport.top(),
-                None if rect.bottom() > viewport.bottom() => rect.bottom() - viewport.bottom(),
+                None if rect.bottom() > viewport.bottom() => {
+                    (rect.bottom() - viewport.bottom()).min(rect.top() - viewport.top())
+                }
                 None => 0.,
             }
         }
@@ -237,6 +254,12 @@ impl ScrollArea {
             }
         }
         offset = offset.clamp(0., range);
+        if let Some(reveal) = reveal.filter(|r| r.nested && ui.in_scroll)
+            && let Some(parent) = ancestor
+        {
+            let rect = reveal.rect.translate(vec2(0., previous - offset));
+            ui.data_mut(|d| d.insert_temp(parent, Reveal { rect, ..reveal }));
+        }
         if offset != previous || overflow != state.overflow {
             ui.ctx.request_repaint();
         }

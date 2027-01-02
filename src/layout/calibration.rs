@@ -133,19 +133,21 @@ impl Calibration {
             active,
             levels: Levels::default(),
         };
-        if let Some(previous) = session
-            .iter()
-            .find(|s| s.screen == *screen && matches(&s.active, &state.active))
-        {
+        if let Some(previous) = session.iter().find(|s| s.covers(screen, &state.active)) {
             state.levels = previous.levels;
             state.base = previous.base.clone();
         } else {
             ensure!(
                 valid(&state.active),
-                "This display uses a non-standard colour curve. Keep its existing calibration."
+                "This display already uses a strongly adjusted colour curve. If you calibrated it before VectorPanel last closed, restart Windows to reset the curve."
             );
         }
         Ok(state)
+    }
+
+    // Moving a display or changing its refresh rate can leave its curve alone.
+    fn covers(&self, screen: &Monitor, active: &Ramp) -> bool {
+        self.screen.key == screen.key && matches(&self.active, active)
     }
 
     pub fn remember(mut self, levels: Levels, session: &mut Vec<Self>) {
@@ -170,6 +172,34 @@ fn restore(screen: &Monitor, original: &Ramp) -> Result<()> {
     Ok(())
 }
 
+fn settle(
+    keep: bool,
+    before: &Ramp,
+    observed: &Ramp,
+    read: impl FnOnce() -> Result<Box<Ramp>>,
+    undo: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let now = match read() {
+        Ok(now) => now,
+        Err(error) => {
+            undo().context("The previewed calibration may still be active")?;
+            return if keep {
+                Err(error.context("Could not check the calibration. The previous one was restored"))
+            } else {
+                Ok(())
+            };
+        }
+    };
+    if *now == *before && !keep {
+        return Ok(());
+    }
+    ensure!(
+        *now == *observed,
+        "Another colour change took precedence. Check the current calibration."
+    );
+    if keep { Ok(()) } else { undo() }
+}
+
 pub(super) fn trial(state: Calibration, levels: Levels) -> Result<impl FnOnce(bool) -> Result<()>> {
     let desired = levels.transform(&state.base)?;
     let device = Device::open(&state.screen)?;
@@ -190,18 +220,13 @@ pub(super) fn trial(state: Calibration, levels: Levels) -> Result<impl FnOnce(bo
         }
     };
     Ok(move |keep: bool| {
-        let now = Device::open(&state.screen)?.read()?;
-        if now == state.active && !keep {
-            return Ok(());
-        }
-        ensure!(
-            now == observed,
-            "Another colour change took precedence. Check the current calibration."
-        );
-        if !keep {
-            restore(&state.screen, &state.active)?;
-        }
-        Ok(())
+        settle(
+            keep,
+            &state.active,
+            &observed,
+            || Device::open(&state.screen)?.read(),
+            || restore(&state.screen, &state.active),
+        )
     })
 }
 
@@ -260,6 +285,87 @@ mod tests {
         assert!(!valid(&base));
         assert!(!valid(&[[0; 256]; 3]));
     }
+    #[test]
+    fn a_moved_display_keeps_its_original_curve() {
+        let screen = Monitor {
+            name: String::new(),
+            device: r"\\.\DISPLAY1".into(),
+            key: "monitor".into(),
+            rect: super::super::Region {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            refresh: (60, 1),
+            rotation: 1,
+        };
+        let base = baseline();
+        let levels = Levels {
+            brightness: 10,
+            ..Default::default()
+        };
+        let mut session = Vec::new();
+        Calibration {
+            screen: screen.clone(),
+            base: base.clone(),
+            active: base.clone(),
+            levels: Levels::default(),
+        }
+        .remember(levels, &mut session);
+        let adjusted = levels.transform(&base).unwrap();
+        let mut moved = screen.clone();
+        moved.rect.x = -1920;
+        moved.refresh = (120, 1);
+        assert!(session[0].covers(&moved, &adjusted));
+        assert_eq!(session[0].base, base);
+        assert!(!session[0].covers(&moved, &base));
+        moved.key = "other".into();
+        assert!(!session[0].covers(&moved, &adjusted));
+    }
+
+    #[test]
+    fn an_unreadable_curve_is_restored() {
+        let before = baseline();
+        let observed = Levels {
+            contrast: 10,
+            ..Default::default()
+        }
+        .transform(&before)
+        .unwrap();
+        // None stands for a display that cannot report its curve.
+        for (keep, now, undone, ok) in [
+            (true, Some(&observed), false, true),
+            (false, Some(&observed), true, true),
+            (false, Some(&before), false, true),
+            (true, Some(&before), false, false),
+            (true, None, true, false),
+            (false, None, true, true),
+        ] {
+            let mut restored = false;
+            let result = settle(
+                keep,
+                &before,
+                &observed,
+                || now.cloned().context("No display"),
+                || {
+                    restored = true;
+                    Ok(())
+                },
+            );
+            assert_eq!((restored, result.is_ok()), (undone, ok));
+        }
+        let error = settle(
+            false,
+            &before,
+            &observed,
+            || bail!("No display"),
+            || bail!("No display"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("may still be active"));
+    }
+
     #[test]
     fn readback_must_match_every_channel() {
         let a = baseline();

@@ -1,7 +1,7 @@
 //! Per-output Adaptive Sync. Separate from global and per-application
 //! G-SYNC policy in 3D settings. Query only the selected NVIDIA path.
 use super::{Monitor, custom::Driver, monitors};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use nvidia_profile_sys as nv;
 
 // nvapi.h NV_MONITOR_CAPABILITIES_V1. The largest union member is
@@ -153,7 +153,8 @@ impl AdaptiveSync {
     }
 
     fn restore(self, screen: &Monitor) -> Result<()> {
-        self.apply(screen)?;
+        self.apply(screen)
+            .context("Could not restore the previous Adaptive Sync setting")?;
         ensure!(
             Self::load(screen)? == self,
             "Unable to verify the previous Adaptive Sync state. Check the display settings."

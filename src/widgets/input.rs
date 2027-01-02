@@ -273,7 +273,7 @@ impl Response {
         self.changed = true
     }
     pub fn is_pointer_button_down_on(&self) -> bool {
-        self.ctx.active(self.id)
+        self.ctx.active(self.id) && self.ctx.input(|i| i.pointer.primary_down())
     }
     pub fn on_hover_cursor(self, c: CursorIcon) -> Self {
         if self.dragged() && matches!(c, CursorIcon::Grab) {

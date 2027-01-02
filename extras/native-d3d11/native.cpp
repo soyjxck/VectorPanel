@@ -84,7 +84,10 @@ struct Overlay {
 
     bool draw(ID3D11RenderTargetView* target, UINT w, UINT h, const vp::Frame& frame) {
         if (!vp::valid(frame, GetCurrentProcessId(), GetTickCount64())) return false;
-        if (!(frame.flags & (vp::Menu|vp::Hud|vp::Indicator|vp::Toast))) return true;
+        if (!(frame.flags & (vp::Menu|vp::Hud|vp::Indicator|vp::Toast))) {
+            last = Clock::now();
+            return true;
+        }
         if (!target || w<320 || h<200 || w>16384 || h>16384) return false;
         ComPtr<ID3D11Device> owner;
         target->GetDevice(&owner);
@@ -95,7 +98,9 @@ struct Overlay {
         auto& io = ImGui::GetIO();
         const auto now = Clock::now();
         io.DisplaySize = ImVec2(float(w), float(h));
-        io.DeltaTime = std::max(0.000001f, std::chrono::duration<float>(now-last).count());
+        // A long gap is time without drawing. It must not skew the Render FPS.
+        io.DeltaTime = std::min(0.25f,
+            std::max(0.000001f, std::chrono::duration<float>(now-last).count()));
         last = now;
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
@@ -133,8 +138,10 @@ BOOL WINAPI VP_DrawLive(void* instance, ID3D11RenderTargetView* target,
     if (window) GetWindowThreadProcessId(window, &pid);
     vp::Frame frame;
     auto* overlay = static_cast<Overlay*>(instance);
-    if (!overlay->reader.sample(pid == GetCurrentProcessId(), frame))
+    if (!overlay->reader.sample(pid == GetCurrentProcessId(), frame)) {
+        overlay->last = Clock::now();
         return TRUE;
+    }
     const BOOL submitted = VP_Draw(instance, target, width, height, &frame);
     if (submitted && (frame.flags & vp::Menu)) overlay->reader.confirm_menu();
     return submitted;

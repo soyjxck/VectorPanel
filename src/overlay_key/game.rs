@@ -1,6 +1,6 @@
 //! Temporary menu controls. A fresh thread owns all six registrations for a
 //! single foreground game window. No input or commands come from the renderer.
-use super::{Chord, Modifiers, Registration, verified};
+use super::{Chord, Modifiers, Registration, now, verified};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
@@ -13,10 +13,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::{
-        SystemInformation::GetTickCount64,
-        Threading::{CreateEventW, SetEvent},
-    },
+    System::Threading::{CreateEventW, SetEvent},
     UI::{
         Input::KeyboardAndMouse::{MOD_ALT, MOD_NOREPEAT, RegisterHotKey, VK_1},
         WindowsAndMessaging::{
@@ -29,11 +26,6 @@ use windows_sys::Win32::{
 const SLOTS: usize = 6;
 const LEASE_MS: u64 = 1000;
 const MAX_AGE_MS: u32 = 250;
-
-fn now() -> u64 {
-    // SAFETY: no pointers or external preconditions.
-    unsafe { GetTickCount64() }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {

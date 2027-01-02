@@ -88,6 +88,13 @@ pub fn use_text_system(window: &Window) {
     SYSTEM.with(|s| *s.borrow_mut() = Some(window.text_system().clone()));
 }
 
+/// A window clears its layout cache only when it paints. Use a separate cache,
+/// and replace it now and then, while the window doesn't paint.
+pub fn use_new_text_system(cx: &App) {
+    let system = WindowTextSystem::new(cx.text_system().clone());
+    SYSTEM.with(|s| *s.borrow_mut() = Some(Rc::new(system)));
+}
+
 /// For headless input and layout tests outside a window, measure through the
 /// same DirectWrite backend without opening a native window.
 fn system() -> Rc<WindowTextSystem> {

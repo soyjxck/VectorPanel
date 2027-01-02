@@ -190,6 +190,11 @@ impl Target {
         Self::resolve(opts).is_ok_and(|other| self == &other)
     }
 
+    /// The same display is still there, even if its mode changed.
+    pub(super) fn connected(&self, opts: &Options) -> bool {
+        Self::selected(opts.display.as_ref()).is_ok_and(|other| other.display == self.display)
+    }
+
     fn duplication(&self, hdr: bool) -> Result<Duplication> {
         let (screen, selection) = find_output(|d| label(&d.DeviceName) == self.display.device)?
             .context("Desktop Duplication cannot find the selected display. Choose GDI or another display.")?;
@@ -279,8 +284,21 @@ fn dimensions((w, h): (u32, u32), cap: u32) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
+// Converting from RGB defaults to BT.601, which players do not expect of HD.
+const MATRIX: &str = "out_color_matrix=bt709:out_range=tv";
+
+// FFmpeg only says that no capable device was found.
+fn check_encoder_size(opts: &Options, (w, h): (u32, u32)) -> Result<()> {
+    ensure!(
+        !opts.nvenc || opts.codec != Codec::H264 || (w <= 4096 && h <= 4096),
+        "H.264 with NVENC supports up to 4096 pixels per side and this video would be {w} × {h}. Choose HEVC, AV1 or a maximum size."
+    );
+    Ok(())
+}
+
 fn filters(opts: &Options, size: (u32, u32), dda: Option<&Duplication>) -> Result<String> {
     let (w, h) = dimensions(size, opts.max_height)?;
+    check_encoder_size(opts, (w, h))?;
     if dda.is_some_and(|capture| capture.nvidia) && opts.nvenc && size == (w, h) {
         // Feed D3D11 frames directly to NVENC at native size.
         return Ok(String::new());
@@ -293,10 +311,17 @@ fn filters(opts: &Options, size: (u32, u32), dda: Option<&Duplication>) -> Resul
         filter.push_str("crop=trunc(iw/2)*2:trunc(ih/2)*2,");
     }
     if (size.0 & !1, size.1 & !1) != (w, h) {
-        filter.push_str(&format!("scale={w}:{h}:flags=bicubic,setsar=1,"));
+        filter.push_str(&format!("scale={w}:{h}:flags=bicubic:{MATRIX},setsar=1,"));
+    } else {
+        filter.push_str(&format!("scale={MATRIX},"));
     }
     filter.push_str("format=yuv420p");
     Ok(filter)
+}
+
+fn chain(filters: &[&str]) -> String {
+    let used: Vec<_> = filters.iter().copied().filter(|f| !f.is_empty()).collect();
+    used.join(",")
 }
 
 fn desktop(cmd: &mut Command, opts: &Options, t: &Target, filter: &str) {
@@ -419,7 +444,7 @@ pub(super) fn input(
     opts: &Options,
     ffmpeg: &Path,
     source: Source,
-    audio: Option<audio::Format>,
+    mut audio: Option<&mut audio::Audio>,
     window: Option<&super::window_feed::Feed>,
     gpu_window: Option<(u32, u32)>,
 ) -> Result<(Command, Option<Target>)> {
@@ -440,18 +465,24 @@ pub(super) fn input(
             && !(window.is_some() && gpu_window.is_some()),
         "Choose a game window before starting capture."
     );
+    let graph = gpu_window.is_some() || (opts.duplication && !opts.hdr && !opts.window_only);
+    let delay = match &mut audio {
+        Some(audio) if graph => audio.start_before_video()?,
+        _ => String::new(),
+    };
     let (target, filter) = match source {
         _ if let Some((width, height)) = gpu_window => {
             let target = opts.window.as_ref().context("Missing game window.")?;
             target.before_start()?;
+            check_encoder_size(opts, (width, height))?;
             let handle = target.hwnd().0 as usize;
             ensure!(handle != 0, "Missing game window.");
-            let graph = format!(
-                "gfxcapture=hwnd={handle}:capture_cursor={}:max_framerate={}:width={width}:height={height}:resize_mode=scale_aspect:scale_mode=bicubic:dup_frames=1[video]",
+            let capture = format!(
+                "gfxcapture=hwnd={handle}:capture_cursor={}:max_framerate={}:width={width}:height={height}:resize_mode=scale_aspect:scale_mode=bicubic:dup_frames=1",
                 u8::from(opts.cursor),
                 opts.fps
             );
-            cmd.args(["-filter_complex", &graph]);
+            cmd.args(["-filter_complex", &(chain(&[&capture, &delay]) + "[video]")]);
             (None, String::new())
         }
         _ if opts.window_only => {
@@ -475,7 +506,7 @@ pub(super) fn input(
                 )?
             } else {
                 let filter = filters(opts, t.size, t.dxgi.as_ref())?;
-                desktop(&mut cmd, opts, &t, &filter);
+                desktop(&mut cmd, opts, &t, &chain(&[&delay, &filter]));
                 filter
             };
             (Some(t), filter)
@@ -487,16 +518,16 @@ pub(super) fn input(
             if opts.duplication {
                 // Exercise the filter-source graph and first-input PCM mapping
                 // without initializing DXGI or accessing any real display.
-                cmd.args(["-filter_complex", &format!("{pattern},{filter}[video]")]);
+                let graph = chain(&[&pattern, &delay, &filter]) + "[video]";
+                cmd.args(["-filter_complex", &graph]);
             } else {
                 cmd.args(["-f", "lavfi", "-i", &pattern]);
             }
             (None, filter)
         }
     };
-    let graph = gpu_window.is_some() || (opts.duplication && !opts.hdr && !opts.window_only);
     if let Some(audio) = audio {
-        audio.add_input(&mut cmd, graph, opts);
+        audio.add_input(&mut cmd, graph, opts)?;
     } else {
         cmd.arg("-an");
     }
@@ -521,6 +552,17 @@ pub(super) fn input(
     }
     if opts.hdr {
         super::hdr::encode(&mut cmd, opts.codec);
+    } else if !filter.is_empty() {
+        cmd.args([
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+        ]);
     }
     let rate = format!("{}M", opts.bitrate);
     cmd.args([
@@ -547,6 +589,33 @@ mod tests {
         assert_eq!(dimensions((1199, 701), 2160).unwrap(), (1198, 700));
         assert_eq!(dimensions((4096, 2160), 0).unwrap(), (4096, 2160));
         assert!(dimensions((0, 0), 720).is_err());
+    }
+
+    #[test]
+    fn a_display_too_large_for_h264_names_the_settings_that_work() {
+        let mut options = Options::default();
+        let error = filters(&options, (5120, 1440), None).unwrap_err();
+        assert!(error.to_string().contains("HEVC, AV1 or a maximum size"));
+        assert!(filters(&options, (4096, 2160), None).is_ok());
+        options.max_height = 1440;
+        assert!(filters(&options, (5120, 2880), None).is_ok());
+        options.max_height = 0;
+        options.codec = Codec::Hevc;
+        assert!(filters(&options, (5120, 1440), None).is_ok());
+        options.codec = Codec::H264;
+        options.nvenc = false;
+        assert!(filters(&options, (5120, 1440), None).is_ok());
+    }
+
+    #[test]
+    fn converted_sdr_video_is_tagged_as_bt709() -> Result<()> {
+        let tagged = |opts: &Options| -> Result<bool> {
+            let (cmd, _) = input(opts, Path::new("ffmpeg"), Source::Pattern, None, None, None)?;
+            let args: Vec<_> = cmd.get_args().collect();
+            Ok(args.windows(2).any(|a| a == ["-colorspace", "bt709"]))
+        };
+        assert!(tagged(&Options::default())?);
+        Ok(())
     }
 
     fn target() -> Target {
@@ -602,14 +671,20 @@ mod tests {
         options.max_height = 1080;
         assert_eq!(
             filters(&options, monitor.size, monitor.dxgi.as_ref()).unwrap(),
-            "hwdownload,format=bgra,scale=1920:1080:flags=bicubic,setsar=1,format=yuv420p"
+            "hwdownload,format=bgra,scale=1920:1080:flags=bicubic:out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p"
         );
         options.max_height = 0;
         monitor.dxgi.as_mut().unwrap().nvidia = false;
         assert_eq!(
             filters(&options, monitor.size, monitor.dxgi.as_ref()).unwrap(),
-            "hwdownload,format=bgra,format=yuv420p"
+            "hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
         );
+    }
+
+    #[test]
+    fn empty_filters_leave_no_gap_in_a_graph() {
+        assert_eq!(chain(&["capture", "", "scale"]), "capture,scale");
+        assert_eq!(chain(&["", ""]), "");
     }
 
     #[test]

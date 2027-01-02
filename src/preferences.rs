@@ -19,6 +19,8 @@ pub struct Options {
     pub notify_driver: bool,
     pub notify_downloads: bool,
     pub download_folder: Option<PathBuf>,
+    /// The adapter chosen for driver updates, by name.
+    pub driver_gpu: Option<String>,
     pub rustcap: Option<PathBuf>,
     pub rustburner: Option<PathBuf>,
     pub assistant_model: String,
@@ -41,6 +43,7 @@ impl Default for Options {
             notify_driver: true,
             notify_downloads: true,
             download_folder: None,
+            driver_gpu: None,
             rustcap: None,
             rustburner: None,
             assistant_model: String::new(),

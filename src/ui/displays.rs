@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Displays {
+    scan: super::job::Job<Vec<Screen>>,
     screens: Vec<Screen>,
     pub color: super::color::Panel,
     pub desktop: super::desktop::Panel,
@@ -17,21 +18,65 @@ pub struct Displays {
 
 impl Displays {
     pub fn refresh(&mut self) {
-        self.screens = display::screens();
-        self.index = self.index.min(self.screens.len().saturating_sub(1));
-        self.pending = self.screens.get(self.index).map(|s| s.current);
-        if let Some(screen) = self.screens.get(self.index) {
-            self.color.refresh(&screen.device_name());
-            self.desktop.refresh(&screen.device_name());
+        if self.preview.is_some() || self.color.previewing() || self.desktop.previewing() {
+            return;
         }
+        self.scan = super::job::Job::read(|| Ok(display::screens()));
+        self.screens.clear();
+        self.pending = None;
         self.message = None;
     }
 
+    pub(super) fn reading(&self) -> bool {
+        self.scan.busy() || self.color.reading() || self.desktop.reading()
+    }
+
+    fn select(&mut self, index: usize) {
+        self.index = index.min(self.screens.len().saturating_sub(1));
+        if let Some(screen) = self.screens.get(self.index) {
+            let device = screen.device_name();
+            self.color.refresh(&device);
+            self.desktop.refresh(&device);
+            self.pending = Some(screen.current);
+        }
+    }
+
+    pub(super) fn poll(&mut self, ctx: &Context) {
+        if let Some(result) = self.scan.take(ctx) {
+            match result {
+                Ok(screens) => {
+                    self.screens = screens;
+                    self.select(self.index);
+                }
+                Err(error) => self.message = Some((format!("{error:#}"), Tone::Error)),
+            }
+        }
+        self.color.poll(ctx);
+        self.desktop.poll(ctx);
+    }
+
     pub fn show(&mut self, ui: &mut Ui, dsr: &mut super::dsr::Panel) {
+        if self.reading() {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            title(ui, "Displays", "", |_| {});
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(note("Reading display settings…"));
+            });
+            return;
+        }
+        if self.preview.is_some()
+            || self.color.previewing()
+            || self.desktop.previewing()
+            || dsr.previewing()
+        {
+            ui.disable();
+        }
         title(ui, "Displays", "", |ui| {
             if regular(ui, "Refresh").clicked() {
                 self.refresh();
-                dsr.invalidate();
+                dsr.reset();
+                return;
             }
             if self.tab == 3 {
                 dsr.display_picker(ui);
@@ -41,11 +86,7 @@ impl Displays {
                 let mut index = self.index;
                 monitor(ui, &mut index, screen, self.screens.iter());
                 if index != self.index {
-                    self.index = index;
-                    let selected = &self.screens[index];
-                    self.color.refresh(&selected.device_name());
-                    self.desktop.refresh(&selected.device_name());
-                    self.pending = Some(selected.current);
+                    self.select(index);
                     self.message = None;
                 }
                 if self.screens[index].primary {
@@ -53,6 +94,10 @@ impl Displays {
                 }
             }
         });
+        if self.reading() {
+            ui.ctx().request_repaint();
+            return;
+        }
         ui.horizontal(|ui| {
             for (n, caption) in [
                 "Display mode",
@@ -73,6 +118,10 @@ impl Displays {
                 }
             }
         });
+        if self.reading() {
+            ui.ctx().request_repaint();
+            return;
+        }
         ui.add_space(6.);
         if self.tab == 3 {
             dsr.show_on_displays(ui);
@@ -84,6 +133,10 @@ impl Displays {
         }
         scroll(ui, &format!("displays-{}", self.tab), |ui| {
             if self.screens.is_empty() {
+                if let Some((msg, Tone::Error)) = &self.message {
+                    status(ui, msg, Tone::Error);
+                    return;
+                }
                 status(
                     ui,
                     "No active 32-bit progressive display modes were found.",
@@ -104,7 +157,7 @@ impl Displays {
             let Some(next) = &mut self.pending else {
                 return;
             };
-            summary(ui, self.index, s);
+            summary(ui, s);
             ui.add_space(8.);
             card(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -209,14 +262,14 @@ impl Displays {
     }
 
     pub fn confirm(&mut self, ctx: &Context) {
-        let until = self.preview.as_ref().unwrap().until;
-        let secs = until
-            .saturating_duration_since(Instant::now())
-            .as_secs_f32()
-            .ceil() as u32;
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
         let mut decision = None;
-        ctx.request_repaint_after(Duration::from_millis(200));
         let closed = modal(ctx, "keep-display-mode", |ui| {
+            let Some(secs) = seconds(ui, preview) else {
+                return;
+            };
             ui.label(heading("Keep this display mode?", 22.));
             if let Some(mode) = self.pending {
                 let mut summary = format!("{}  ·  {} Hz", mode.resolution(), mode.hz);
@@ -238,12 +291,12 @@ impl Displays {
                 })
             });
         });
-        if closed || secs == 0 || decision.is_some() {
-            let result = self
-                .preview
-                .take()
-                .unwrap()
-                .finish(decision.unwrap_or(false));
+        if closed || decision.is_some() {
+            preview.decide(!closed && decision == Some(true));
+        }
+        if let Some(result) = preview.result() {
+            self.preview = None;
+            ctx.request_repaint();
             self.refresh();
             self.message = Some(match result {
                 Ok(true) => ("Display mode saved.".into(), Tone::Success),
@@ -252,6 +305,34 @@ impl Displays {
             });
         }
     }
+}
+
+/// Leave the modal in place while the driver starts or ends a preview.
+/// Confirmation is available only during the worker's countdown.
+pub(super) fn preview_deadline(ui: &mut Ui, preview: &Preview) -> Option<Instant> {
+    ui.ctx().request_repaint_after(Duration::from_millis(100));
+    if let Some(until) = preview.deadline() {
+        return Some(until);
+    }
+    if preview.starting() {
+        ui.label(heading("Starting the preview…", 20.));
+    } else {
+        ui.label(heading("Finishing the preview…", 20.));
+        ui.label(note(
+            "If the monitor is disconnected, reconnect it so the driver can restore your settings.",
+        ));
+    }
+    None
+}
+
+pub(super) fn seconds(ui: &mut Ui, preview: &Preview) -> Option<u32> {
+    let until = preview_deadline(ui, preview)?;
+    Some(
+        until
+            .saturating_duration_since(Instant::now())
+            .as_secs_f32()
+            .ceil() as u32,
+    )
 }
 
 // Keep long monitor names within the toolbar and show them in full on hover.
@@ -281,7 +362,7 @@ pub(super) fn monitor<'a>(
     );
 }
 
-fn summary(ui: &mut Ui, index: usize, screen: &Screen) {
+fn summary(ui: &mut Ui, screen: &Screen) {
     let mode = screen.current;
     let small = compact(ui);
     card(ui)
@@ -320,7 +401,7 @@ fn summary(ui: &mut Ui, index: usize, screen: &Screen) {
                 p.text(
                     screen_rect.center(),
                     Align2::CENTER_CENTER,
-                    (index + 1).to_string(),
+                    screen.number(),
                     bold(23.),
                     palette(ui).green,
                 );
@@ -345,4 +426,34 @@ fn summary(ui: &mut Ui, index: usize, screen: &Screen) {
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn display_controls_wait_for_the_scan_without_blocking_poll() {
+        let (release, gate) = mpsc::channel::<()>();
+        let mut displays = Displays {
+            scan: super::super::job::Job::read(move || {
+                gate.recv_timeout(Duration::from_secs(5))?;
+                Ok(Vec::new())
+            }),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        displays.poll(&ctx);
+        assert!(displays.reading());
+        release.send(()).unwrap();
+        let start = Instant::now();
+        while displays.reading() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+            displays.poll(&ctx);
+        }
+        assert!(displays.screens.is_empty() && displays.pending.is_none());
+        assert!(displays.message.is_none());
+    }
 }

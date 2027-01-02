@@ -1,14 +1,21 @@
 mod covers;
 mod grid;
-use super::{icons::Icons, theme::*};
+use super::{icons::Icons, job::Job, picker::Picker, theme::*};
 use crate::widgets::*;
 use crate::{
     library::{self, Program, Sources},
     profiles::{self, DriverProfile, Snapshot},
+    settings,
     updater::data_dir,
 };
 use anyhow::{Context as _, Result};
-use std::{collections::HashSet, fs, path::Path, sync::mpsc, thread, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
 enum Filter {
@@ -33,56 +40,52 @@ pub struct Programs {
     local: Vec<Program>,
     driver: Vec<DriverProfile>,
     scan: Option<mpsc::Receiver<Discovery>>,
+    /// The profile that was clicked, until it has been read.
+    opening: Job<(String, Snapshot)>,
     loaded: bool,
     icons: Icons,
     grid: grid::Grid,
     filter: Filter,
     query: String,
+    adding: Picker,
     error: Option<String>,
     driver_error: Option<String>,
 }
 
 // Keep explicit program selections separate from optional library history.
-fn manual_paths() -> Result<Vec<String>> {
-    let path = data_dir()?.join("programs.json");
-    match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).context("Invalid saved program list")?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(e.into()),
-    }
+fn manual_file() -> Result<PathBuf> {
+    Ok(data_dir()?.join("programs.json"))
 }
-fn remember(exe: &str) -> Result<()> {
-    let mut paths = manual_paths()?;
+fn manual_paths(file: &Path) -> Result<Vec<String>> {
+    Ok(settings::load(file)?.unwrap_or_default())
+}
+// Saving over a list that can't be read keeps a copy of it.
+fn remember(file: &Path, exe: &str) -> Result<()> {
+    let mut paths = manual_paths(file).unwrap_or_default();
     if paths.iter().any(|p| p.eq_ignore_ascii_case(exe)) {
         return Ok(());
     }
     paths.push(exe.into());
-    save_manual(&paths)
+    settings::save(file, &paths)
 }
 
-fn forget(exe: &str) -> Result<()> {
-    let mut paths = manual_paths()?;
+fn forget(file: &Path, exe: &str) -> Result<()> {
+    let mut paths = manual_paths(file).unwrap_or_default();
     paths.retain(|p| !p.eq_ignore_ascii_case(exe));
-    save_manual(&paths)
-}
-
-fn save_manual(paths: &[String]) -> Result<()> {
-    let dir = data_dir()?;
-    fs::create_dir_all(&dir)?;
-    let tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer_pretty(tmp.as_file(), paths)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dir.join("programs.json"))?;
-    Ok(())
+    settings::save(file, &paths)
 }
 
 fn add_manual(list: &mut Vec<Program>, exe: &str) {
     let path = Path::new(exe);
-    if !path.is_absolute()
-        || profiles::program_name(exe).is_err()
-        || list.iter().any(|p| p.exe.eq_ignore_ascii_case(exe))
-        || !path.is_file()
-    {
+    if !path.is_absolute() || profiles::program_name(exe).is_err() || !path.is_file() {
+        return;
+    }
+    if let Some(p) = list.iter_mut().find(|p| p.exe.eq_ignore_ascii_case(exe)) {
+        // A store entry keeps its source and ID. An app the scan found becomes
+        // part of the library.
+        if !p.game {
+            p.source = "Added manually".into();
+        }
         return;
     }
     let name = path
@@ -97,6 +100,16 @@ fn add_manual(list: &mut Vec<Program>, exe: &str) {
         game: false,
         source: "Added manually".into(),
     });
+}
+fn remove_item(ui: &mut Ui) -> bool {
+    let clicked = ui
+        .button("Remove from list")
+        .on_hover_text("Forget the shortcut. The executable and its NVIDIA profile stay on disk.")
+        .clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
 }
 fn sort(list: &mut [Program]) {
     list.sort_by_cached_key(|p| (p.name.to_lowercase(), p.exe.to_lowercase()));
@@ -186,8 +199,39 @@ impl Programs {
             self.scan();
         }
     }
+    /// List the driver profiles again, without searching for programs.
     pub fn refresh_profiles(&mut self) {
-        self.loaded = false;
+        if !self.loaded || self.scan.is_some() {
+            // A scan that is running can have missed the new profile.
+            self.loaded = false;
+            return;
+        }
+        self.driver_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(Discovery::Profiles(profiles::driver_profiles()));
+        });
+    }
+    /// Reading a profile waits for a running scan, so keep it off the UI thread.
+    fn open(&mut self, name: String, read: impl FnOnce() -> Result<Snapshot> + Send + 'static) {
+        self.error = None;
+        self.opening = Job::read(move || match read() {
+            Ok(snapshot) => Ok((name, snapshot)),
+            Err(e) => Err(e.context(format!("Could not open {name}"))),
+        });
+    }
+    pub(super) fn cancel_open(&mut self) {
+        self.opening = Job::default();
+    }
+    fn opened(&mut self, ctx: &Context) -> Option<(String, Snapshot)> {
+        match self.opening.take(ctx)? {
+            Ok(result) => Some(result),
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                None
+            }
+        }
     }
     fn scan(&mut self) {
         if self.scan.is_some() {
@@ -206,7 +250,7 @@ impl Programs {
         let folders = self.grid.prefs.folders.clone();
         thread::spawn(move || {
             let mut list = library::discover_in(sources, &folders);
-            let error = match manual_paths() {
+            let error = match manual_file().and_then(|file| manual_paths(&file)) {
                 Ok(paths) => {
                     for exe in paths {
                         add_manual(&mut list, &exe);
@@ -214,7 +258,9 @@ impl Programs {
                     sort(&mut list);
                     None
                 }
-                Err(e) => Some(format!("Unable to read added programs. {e:#}")),
+                Err(e) => Some(format!(
+                    "Unable to read added programs. The next one you add starts a new list, and this one is kept as programs.json.bad. {e:#}"
+                )),
             };
             let _ = tx.send(Discovery::Local(list, error));
         });
@@ -251,6 +297,7 @@ impl Programs {
                         self.installed_ids = None;
                         self.local = v;
                         self.error = error;
+                        self.grid.covers.retry();
                     }
                     Ok(Discovery::Profiles(Ok(v))) => self.driver = v,
                     Ok(Discovery::Profiles(Err(e))) => {
@@ -272,32 +319,47 @@ impl Programs {
             }
         }
     }
-    fn browse(&mut self) -> Result<Option<(String, Snapshot)>> {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose the game's rendering executable")
-            .add_filter("Windows applications", &["exe"])
-            .pick_file()
-        else {
-            return Ok(None);
-        };
+    // A scan that is still running has the old list of added programs.
+    fn manual_changed(&mut self) {
+        self.installed_ids = None;
+        self.error = None;
+        if self.scan.is_some() {
+            self.loaded = false;
+        }
+    }
+    fn remove(&mut self, i: usize) {
+        match manual_file().and_then(|file| forget(&file, &self.local[i].exe)) {
+            Ok(()) => {
+                self.local.remove(i);
+                self.manual_changed();
+            }
+            Err(e) => self.error = Some(format!("Could not update the program list. {e:#}")),
+        }
+    }
+    fn add(&mut self, path: &Path, clean: bool) -> Result<()> {
         let exe = path
             .to_str()
             .context("Invalid Unicode in executable path")?;
-        let snapshot = profiles::read(Some(exe))?;
-        if !self.local.iter().any(|p| p.exe.eq_ignore_ascii_case(exe)) {
-            remember(exe)?;
-            add_manual(&mut self.local, exe);
-            self.installed_ids = None;
-        }
+        profiles::program_name(exe)?;
+        anyhow::ensure!(
+            path.is_absolute() && path.is_file(),
+            "Select an existing executable"
+        );
+        remember(&manual_file()?, exe)?;
+        add_manual(&mut self.local, exe);
+        self.manual_changed();
         sort(&mut self.local);
-        let name = self
-            .local
-            .iter()
-            .find(|p| p.exe.eq_ignore_ascii_case(exe))
-            .map_or_else(|| snapshot.profile.clone(), |p| p.name.clone());
         self.filter = Filter::Installed;
         self.query.clear();
-        Ok(Some((name, snapshot)))
+        if clean
+            && let Some(index) = self
+                .local
+                .iter()
+                .position(|p| p.exe.eq_ignore_ascii_case(exe))
+        {
+            self.open_program(index);
+        }
+        Ok(())
     }
 
     pub fn show(
@@ -308,14 +370,20 @@ impl Programs {
     ) -> Option<(String, Snapshot)> {
         self.start();
         self.poll(ui.ctx());
-        let mut result = None;
+        if let Some(path) = self.adding.take()
+            && let Err(e) = self.add(&path, clean)
+        {
+            self.error = Some(format!("{e:#}"));
+        }
         title(ui, "Games & apps", "", |ui| {
-            ui.add_enabled_ui(clean, |ui| {
+            ui.add_enabled_ui(clean && !self.adding.busy(), |ui| {
                 if primary(ui, "Add program…").clicked() {
-                    match self.browse() {
-                        Ok(v) => result = v,
-                        Err(e) => self.error = Some(format!("{e:#}")),
-                    }
+                    self.adding.open(ui.ctx(), || {
+                        rfd::FileDialog::new()
+                            .set_title("Choose the game's rendering executable")
+                            .add_filter("Windows applications", &["exe"])
+                            .pick_file()
+                    });
                 }
             });
             ui.add_enabled_ui(self.scan.is_none(), |ui| {
@@ -324,33 +392,29 @@ impl Programs {
                 }
             });
         });
-        if result.is_some() {
-            return result;
-        }
-        let response = card(ui)
-            .inner_margin(16)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.;
-                    for (kind, label) in [
-                        (Filter::Library, "Library"),
-                        (Filter::Installed, "Installed"),
-                        (Filter::Games, "Games"),
-                        (Filter::Apps, "Apps"),
-                        (Filter::Profiles, "NVIDIA profiles"),
-                    ] {
-                        if segment(ui, label, kind == self.filter).clicked() {
-                            self.filter = kind;
-                            self.query.clear();
-                        }
+        card(ui).inner_margin(16).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.;
+                for (kind, label) in [
+                    (Filter::Library, "Library"),
+                    (Filter::Installed, "Installed"),
+                    (Filter::Games, "Games"),
+                    (Filter::Apps, "Apps"),
+                    (Filter::Profiles, "NVIDIA profiles"),
+                ] {
+                    if segment(ui, label, kind == self.filter).clicked() {
+                        self.filter = kind;
+                        self.query.clear();
                     }
-                    if ui.available_width() < 160. {
-                        ui.end_row();
-                    }
-                    search(ui, &mut self.query, "Search name or .exe", 246.);
-                });
-                ui.add_space(4.);
+                }
+                if ui.available_width() < 160. {
+                    ui.end_row();
+                }
+                search(ui, &mut self.query, "Search name or .exe", 246.);
+            });
+            ui.add_space(4.);
+            ui.scope(|ui| {
                 if !clean {
                     status(
                         ui,
@@ -358,11 +422,11 @@ impl Programs {
                         Tone::Warning,
                     );
                 }
-                self.rows(ui, clean, current, false)
-            })
-            .inner;
+            });
+            self.rows(ui, clean, current, false);
+        });
         self.grid.confirm(ui.ctx());
-        response
+        self.opened(ui.ctx())
     }
 
     pub fn side_list(
@@ -373,81 +437,73 @@ impl Programs {
     ) -> Option<(String, Snapshot)> {
         self.start();
         self.poll(ui.ctx());
-        card(ui)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let options = [
-                        (Filter::Library, "Library games"),
-                        (Filter::Installed, "All programs"),
-                        (Filter::Games, "Games"),
-                        (Filter::Apps, "Apps"),
-                        (Filter::Profiles, "NVIDIA profiles"),
-                    ];
-                    let label = options.iter().find(|(k, _)| *k == self.filter).unwrap().1;
-                    let indicator = if self.scan.is_some() || !clean {
-                        30.
-                    } else {
-                        0.
-                    };
-                    ComboBox::from_id_salt("quick-scope")
-                        .width(ui.available_width() - indicator)
-                        .truncate()
-                        .selected_text(heading(label, 13.5))
-                        .show_ui(ui, |ui| {
-                            for (filter, label) in options {
-                                if ui
-                                    .selectable_value(&mut self.filter, filter, label)
-                                    .clicked()
-                                {
-                                    self.query.clear();
-                                }
+        card(ui).inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let options = [
+                    (Filter::Library, "Library games"),
+                    (Filter::Installed, "All programs"),
+                    (Filter::Games, "Games"),
+                    (Filter::Apps, "Apps"),
+                    (Filter::Profiles, "NVIDIA profiles"),
+                ];
+                let label = options.iter().find(|(k, _)| *k == self.filter).unwrap().1;
+                let busy = self.scan.is_some() || self.opening.busy();
+                let indicator = if busy || !clean { 30. } else { 0. };
+                ComboBox::from_id_salt("quick-scope")
+                    .width(ui.available_width() - indicator)
+                    .truncate()
+                    .selected_text(heading(label, 13.5))
+                    .show_ui(ui, |ui| {
+                        for (filter, label) in options {
+                            if ui
+                                .selectable_value(&mut self.filter, filter, label)
+                                .clicked()
+                            {
+                                self.query.clear();
                             }
-                        });
-                    if self.scan.is_some() {
-                        ui.add(Spinner::new().size(18.));
-                    } else if !clean {
-                        dot(ui, Tone::Warning);
-                    }
-                });
-                search(ui, &mut self.query, "Search programs", ui.available_width());
-                ui.add_space(3.);
-                self.rows(ui, clean, current, true)
-            })
-            .inner
-    }
-
-    fn rows(
-        &mut self,
-        ui: &mut Ui,
-        clean: bool,
-        current: Option<&Snapshot>,
-        narrow: bool,
-    ) -> Option<(String, Snapshot)> {
-        let mut result = None;
-        if let Some(e) = &self.error {
-            status(ui, e, Tone::Error);
-        }
-        if self.filter == Filter::Library && !narrow {
-            return self.game_grid(ui, clean).and_then(|i| {
-                let p = &self.local[i];
-                match profiles::read(Some(&p.exe)) {
-                    Ok(profile) => Some((p.name.clone(), profile)),
-                    Err(e) => {
-                        self.error = Some(format!("Could not open {}. {e:#}", p.name));
-                        None
-                    }
+                        }
+                    });
+                if busy {
+                    ui.add(Spinner::new().size(18.));
+                } else if !clean {
+                    dot(ui, Tone::Warning);
                 }
             });
+            search(ui, &mut self.query, "Search programs", ui.available_width());
+            ui.add_space(3.);
+            self.rows(ui, clean, current, true);
+        });
+        self.opened(ui.ctx())
+    }
+
+    fn open_program(&mut self, index: usize) {
+        let Program { name, exe, .. } = self.local[index].clone();
+        self.open(name, move || profiles::read(Some(&exe)));
+    }
+
+    fn rows(&mut self, ui: &mut Ui, clean: bool, current: Option<&Snapshot>, narrow: bool) {
+        // Always one scope, so the list below keeps its scroll position.
+        ui.scope(|ui| {
+            if let Some(e) = &self.error {
+                status(ui, e, Tone::Error);
+            }
+        });
+        if self.filter == Filter::Library && !narrow {
+            if let Some(i) = self.game_grid(ui, clean) {
+                self.open_program(i);
+            }
+            return;
         }
-        if !narrow && let Some(msg) = self.grid.error.as_ref() {
-            status(ui, msg, Tone::Error);
+        if !narrow {
+            self.grid.errors(ui);
         }
         let driver = self.filter == Filter::Profiles;
-        if driver && let Some(e) = &self.driver_error {
-            status(ui, e, Tone::Error);
-        }
+        ui.scope(|ui| {
+            if driver && let Some(e) = &self.driver_error {
+                status(ui, e, Tone::Error);
+            }
+        });
         let q = self.query.trim().to_lowercase();
         let indices: Vec<_> = if driver {
             self.driver
@@ -481,7 +537,10 @@ impl Programs {
         };
         if !narrow {
             ui.horizontal(|ui| {
-                if self.scan.is_some() {
+                if self.opening.busy() {
+                    ui.spinner();
+                    ui.label(note("Opening the driver profile…"));
+                } else if self.scan.is_some() {
                     ui.spinner();
                     ui.label(note("Scanning programs and driver profiles…"));
                 } else {
@@ -567,22 +626,28 @@ impl Programs {
                         if !narrow && let Some(game) = crate::catalog::matched(p) {
                             ui.horizontal(|ui| {
                                 let width = ui.available_width() - 103.;
-                                let response = ui.allocate_ui_with_layout(
-                                    vec2(width, height),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(width);
-                                        program_row(ui, &p.name, exe, &p.source, icon, active)
-                                    },
-                                ).inner;
+                                let response = ui
+                                    .allocate_ui_with_layout(
+                                        vec2(width, height),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(width);
+                                            program_row(ui, &p.name, exe, &p.source, icon, active)
+                                        },
+                                    )
+                                    .inner;
                                 if regular(ui, "Presets")
-                                    .on_hover_text(format!("Browse graphics presets for {}", game.title))
+                                    .on_hover_text(format!(
+                                        "Browse graphics presets for {}",
+                                        game.title
+                                    ))
                                     .clicked()
                                 {
                                     self.preset = Some(game);
                                 }
                                 response
-                            }).inner
+                            })
+                            .inner
                         } else {
                             let source = if narrow { "" } else { &p.source };
                             program_row(ui, &p.name, exe, source, icon, active)
@@ -592,18 +657,15 @@ impl Programs {
                     if !driver {
                         let p = &self.local[i];
                         response.context_menu(|ui| {
-                            if !narrow {self.grid.actions(ui,p,false);}
+                            if !narrow {
+                                self.grid.actions(ui, p, false);
+                            }
                             if ui.button("Copy executable path").clicked() {
                                 ui.ctx().copy_text(p.exe.clone());
                                 ui.close();
                             }
-                            if p.source == "Added manually"
-                                && ui.button("Remove from list")
-                                    .on_hover_text("Forget the shortcut. The executable and its NVIDIA profile stay on disk.")
-                                    .clicked()
-                            {
+                            if p.source == "Added manually" && remove_item(ui) {
                                 remove = Some(i);
-                                ui.close();
                             }
                         });
                     }
@@ -615,33 +677,17 @@ impl Programs {
                 }
             });
         if let Some(i) = remove {
-            match forget(&self.local[i].exe) {
-                Ok(()) => {
-                    self.local.remove(i);
-                    self.installed_ids = None;
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(format!("Could not update the program list. {e:#}")),
-            }
-            return None;
+            self.remove(i);
+            return;
         }
         if let Some(i) = selected {
-            let (name, snapshot) = if driver {
-                let name = &self.driver[i].name;
-                (name, profiles::named(name))
+            if driver {
+                let name = self.driver[i].name.clone();
+                self.open(name.clone(), move || profiles::named(&name));
             } else {
-                let p = &self.local[i];
-                (&p.name, profiles::read(Some(&p.exe)))
-            };
-            match snapshot {
-                Ok(profile) => {
-                    result = Some((name.clone(), profile));
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(format!("Could not open {name}. {e:#}")),
+                self.open_program(i);
             }
         }
-        result
     }
 
     #[cfg(feature = "ui-smoke-test")]
@@ -861,5 +907,66 @@ mod tests {
         add_manual(&mut v, &exe.to_lowercase());
         assert_eq!(v.len(), 1);
         assert!(match_text(".exe", &v[0].exe));
+    }
+
+    #[test]
+    fn adding_a_detected_app_puts_it_in_the_library() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let entry = |source: &str, game: bool| Program {
+            steam_id: game.then_some(7),
+            name: "Found".into(),
+            exe: exe.into(),
+            source: source.into(),
+            game,
+        };
+        for source in ["Running", "Start menu"] {
+            let mut list = vec![entry(source, false)];
+            add_manual(&mut list, &exe.to_lowercase());
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].source, "Added manually");
+            assert_eq!(list[0].name, "Found");
+        }
+        let mut list = vec![entry("Steam", true)];
+        add_manual(&mut list, exe);
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            (list[0].source.as_str(), list[0].steam_id),
+            ("Steam", Some(7))
+        );
+    }
+
+    #[test]
+    fn a_damaged_program_list_is_kept_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("programs.json");
+        let bad = dir.path().join("programs.json.bad");
+        remember(&file, r"C:\One.exe").unwrap();
+        remember(&file, r"c:\one.EXE").unwrap();
+        assert_eq!(manual_paths(&file).unwrap(), [r"C:\One.exe"]);
+        assert!(!bad.exists());
+        std::fs::write(&file, b"[broken").unwrap();
+        assert!(manual_paths(&file).is_err());
+        remember(&file, r"C:\Two.exe").unwrap();
+        assert_eq!(manual_paths(&file).unwrap(), [r"C:\Two.exe"]);
+        assert_eq!(std::fs::read(&bad).unwrap(), b"[broken");
+        forget(&file, r"C:\TWO.exe").unwrap();
+        assert!(manual_paths(&file).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_during_a_scan_asks_for_another() {
+        let (_tx, rx) = mpsc::channel();
+        let mut programs = Programs {
+            scan: Some(rx),
+            loaded: true,
+            ..Default::default()
+        };
+        programs.manual_changed();
+        assert!(!programs.loaded);
+        programs.scan = None;
+        programs.loaded = true;
+        programs.manual_changed();
+        assert!(programs.loaded);
     }
 }

@@ -134,6 +134,7 @@ fn plan_record(text: &str, row: &OptionRecord<'_>, target: &str) -> Option<Mappi
         }
         return Some(Mapping {
             current: if enabled { "On" } else { "Off" }.into(),
+            target: target.into(),
             edits,
         });
     }
@@ -162,6 +163,7 @@ fn plan_record(text: &str, row: &OptionRecord<'_>, target: &str) -> Option<Mappi
     }
     Some(Mapping {
         current: names[old].clone(),
+        target: target.into(),
         edits,
     })
 }

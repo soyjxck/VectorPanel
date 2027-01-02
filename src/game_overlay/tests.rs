@@ -247,6 +247,34 @@ fn automatic_reconnects_after_a_heartbeat_timeout() {
 }
 
 #[test]
+fn an_interruption_ends_after_a_while_or_when_focus_changes() {
+    let game = Game::new();
+    let pid = Some(game.0);
+    let mut now = Instant::now();
+    let mut bridge = Bridge::default();
+    assert_eq!(bridge.poll_allowed(pid, Mode::Automatic, now), None);
+    assert!(!bridge.interrupted(now));
+    now += PROBE_INTERVAL;
+    game.pulse();
+    assert_eq!(bridge.poll_allowed(pid, Mode::Automatic, now), pid);
+    assert!(!bridge.interrupted(now));
+    now += TTL + Duration::from_millis(1);
+    assert_eq!(bridge.poll_allowed(pid, Mode::Automatic, now), None);
+    assert!(bridge.interrupted(now));
+    now += INTERRUPTION;
+    assert_eq!(bridge.poll_allowed(pid, Mode::Automatic, now), None);
+    assert!(!bridge.interrupted(now));
+    game.pulse();
+    now += PROBE_INTERVAL;
+    assert_eq!(bridge.poll_allowed(pid, Mode::Automatic, now), pid);
+    now += TTL + Duration::from_millis(1);
+    assert_eq!(bridge.poll_allowed(pid, Mode::Automatic, now), None);
+    assert!(bridge.interrupted(now));
+    assert_eq!(bridge.poll_allowed(None, Mode::Desktop, now), None);
+    assert!(!bridge.interrupted(now));
+}
+
+#[test]
 fn pulsing_but_invisible_menu_falls_back_and_waits_for_refocus() {
     let game = Game::new();
     let mut now = Instant::now();

@@ -5,17 +5,16 @@ use crate::{
     app_install::{self, Prepared},
     app_release::{self, Release},
     drivers::Branch,
-    updater::{Task, Updater},
+    updater::{Task, Updater, check_interval},
 };
 use chrono::Local;
 use std::{
     cmp::Ordering,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 enum Event {
@@ -37,6 +36,7 @@ fn release_badge(has_release: bool, error: Option<&str>) -> Option<(&'static str
 #[derive(Default)]
 pub(super) struct Updates {
     last_attempt: Option<Instant>,
+    failed_checks: u32,
     checked: Option<String>,
     release: Option<Release>,
     prepared: Option<Prepared>,
@@ -49,7 +49,9 @@ pub(super) struct Updates {
 
 impl App {
     pub(super) fn update_blocker(&self) -> Option<&'static str> {
-        if !self.editor.changes.is_empty() || self.editor.review {
+        if self.editor.saving() {
+            Some("Wait for the driver settings to finish saving before restarting.")
+        } else if !self.editor.changes.is_empty() || self.editor.review {
             Some("Apply or discard pending profile changes before restarting.")
         } else if self.overlay.saving() {
             Some("Wait for the screenshot to finish saving before restarting.")
@@ -115,9 +117,9 @@ impl Updates {
             && self.prepared.is_none()
             && !self.restarting
             && !self.confirm
-            && self
-                .last_attempt
-                .is_none_or(|t| now.saturating_duration_since(t) >= INTERVAL)
+            && self.last_attempt.is_none_or(|t| {
+                now.saturating_duration_since(t) >= check_interval(self.failed_checks)
+            })
     }
 
     pub(super) fn check_if_due(&mut self, automatic: bool) {
@@ -144,6 +146,8 @@ impl Updates {
             return;
         }
         self.last_attempt = Some(Instant::now());
+        // Counts as failed until an answer arrives.
+        self.failed_checks = self.failed_checks.saturating_add(1);
         // Only a successful refresh can offer an asset again. A failed download
         // can still retry the release from the most recent successful check.
         self.release = None;
@@ -177,6 +181,7 @@ impl Updates {
             };
             match event {
                 Event::Checked(release) => {
+                    self.failed_checks = 0;
                     self.checked = Some(Local::now().format("%d %b %Y at %H:%M").to_string());
                     self.release = release;
                 }
@@ -450,6 +455,8 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     #[test]
     fn update_failure_takes_priority_over_a_retryable_release() {
         let failure = Some("Invalid project signature");
@@ -471,18 +478,23 @@ mod tests {
     #[test]
     fn checks_require_opt_in_and_preserve_an_active_job() {
         let now = Instant::now();
+        let day = check_interval(0);
         let mut app = Updates::default();
         assert!(!app.due(false, now));
         assert!(app.due(true, now));
         app.last_attempt = Some(now);
-        assert!(!app.due(true, now + INTERVAL - Duration::from_millis(1)));
-        assert!(app.due(true, now + INTERVAL));
+        assert!(!app.due(true, now + day - Duration::from_millis(1)));
+        assert!(app.due(true, now + day));
+        app.failed_checks = 1;
+        assert!(!app.due(true, now + Duration::from_secs(59)));
+        assert!(app.due(true, now + Duration::from_secs(60)));
         let (tx, rx) = mpsc::channel();
         app.events = Some(rx);
-        assert!(!app.due(true, now + INTERVAL));
+        assert!(!app.due(true, now + day));
         tx.send(Event::Checked(None)).unwrap();
         app.poll();
         assert!(!app.busy() && app.checked.is_some());
+        assert!(!app.due(true, now + Duration::from_secs(60)));
         assert!(!app.confirm && !app.restarting());
     }
     #[test]

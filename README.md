@@ -44,9 +44,9 @@ VectorPanel works directly with the NVIDIA driver you already have. You can use 
 
 You'll need **Windows 10 or 11 x64**, a supported GeForce GPU and an installed NVIDIA display driver.
 
-1. Download `VectorPanel-<version>-windows-x64.zip` from the [latest release](https://github.com/soyjxck/vectorpanel/releases/latest). Extract all five files into a folder you can write to.
+1. Download `VectorPanel-<version>-windows-x64.zip` from the [latest release](https://github.com/soyjxck/vectorpanel/releases/latest). Extract all five files into a folder that only you can change, such as one in your user folder.
 2. Run `vector-panel.exe` as a standard user. Windows may show an unknown publisher. VectorPanel signs its update archives separately from Windows executable signing.
-3. Open **Games & apps** and pick a game. Choose **3D** for its driver profile or **Optimize** to compare supported in-game settings. Review the changes before applying them.
+3. Open **Games & apps** and pick a game. Choose **3D** for its driver profile or **Optimise** to compare supported in-game settings. Review the changes before applying them.
 
 **Already using VectorPanel?** Open **Updates → Download update → Update and restart**. The app verifies the signed ZIP and keeps your settings. You choose when to install each app or driver update. [How updates work](docs/guide.md#updates)
 
@@ -72,7 +72,8 @@ Enable **Settings → General → Open overlay with Alt+Z**. Choose a game windo
 | :---: | :---: |
 | [![Overlay with recording, replay, microphone and gallery controls](docs/images/overlay.png)](docs/images/overlay.png) | [![Highlights setup for game events and the clip delay](docs/images/highlights.png)](docs/images/highlights.png) |
 
-- **Save a clip.** Start Instant Replay, then press <kbd>Alt</kbd> + <kbd>F10</kbd> to save the buffer. [Set up automatic highlights](docs/game-highlights.md) for supported games or mark a moment manually.
+- **Show statistics.** Press <kbd>Alt</kbd> + <kbd>Z</kbd> and select **Statistics**, or turn on **Performance → Show overlay**. With PresentMon available, VectorPanel follows recognised foreground games by default.
+- **Save a clip.** Start Instant Replay, then press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F8</kbd> to save the buffer. To use <kbd>Alt</kbd> + <kbd>F10</kbd>, turn on **Save instant replay** under **Capture → Shortcuts**. [Set up automatic highlights](docs/game-highlights.md) for supported games or mark a moment manually.
 - **Choose the right display mode.** The desktop overlay runs outside the game and works with windowed and borderless DirectX 12 and Vulkan games. Exclusive fullscreen can hide it. Opening the menu takes focus and may pause the game.
 - **Add optional tools.** [Video and replay](docs/guide.md#recording-and-instant-replay) need a trusted [FFmpeg build](https://ffmpeg.org/download.html#build-windows). [Frame timing](docs/guide.md#game-frame-statistics) uses [PresentMon 2.5.1 x64](https://github.com/GameTechDev/PresentMon/releases/tag/v2.5.1). Both are separate downloads. SDR screenshots work out of the box.
 

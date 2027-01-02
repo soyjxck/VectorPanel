@@ -31,6 +31,11 @@ pub fn show(ui: &mut Ui) {
         ui.label(note(
             "Use Layout for scaling, Adaptive Sync, SDR calibration and custom resolutions. Open the original controls below for additional settings.",
         ));
+        ui.scope(|ui| {
+            if let Some(e) = ui.data(|d| d.get_temp::<String>(id)) {
+                status(ui, &e, Tone::Error);
+            }
+        });
         ui.add_space(6.);
         for (name, detail, uri) in [
             (
@@ -96,9 +101,6 @@ pub fn show(ui: &mut Ui) {
                         });
                     });
                 });
-        }
-        if let Some(e) = ui.data(|d| d.get_temp::<String>(id)) {
-            status(ui, &e, Tone::Error);
         }
     });
 }

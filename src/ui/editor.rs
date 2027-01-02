@@ -1,5 +1,6 @@
 use super::{
     draft::{Action, Draft, resettable},
+    job::Job,
     programs::search,
     theme::*,
 };
@@ -9,6 +10,7 @@ use crate::{
     profiles::{self, Change, Group, Setting, Snapshot, Spec},
     updater::data_dir,
 };
+use anyhow::Context as _;
 
 #[derive(Default)]
 pub struct Editor {
@@ -21,7 +23,16 @@ pub struct Editor {
     pub group: Option<Group>,
     pub(super) draft: Draft,
     pub(super) label: Option<String>,
-    pub(super) saved: bool,
+    /// Overrides in the staged backup that this driver or GPU doesn't offer.
+    pub(super) skipped: Vec<&'static str>,
+    loading: Job<Loaded>,
+    saving: Job<(Snapshot, bool)>,
+}
+
+struct Loaded {
+    snapshot: Snapshot,
+    /// Open it as another profile with this search text, instead of a reload.
+    search: Option<String>,
 }
 
 impl Editor {
@@ -38,18 +49,78 @@ impl Editor {
         if !self.changes.is_empty() {
             return;
         }
-        let result = self
-            .current
-            .as_ref()
-            .map_or_else(|| profiles::read(None), profiles::reload);
+        let current = self.current.clone();
         self.message = None;
-        match result {
-            Ok(snapshot) => {
-                self.current = Some(snapshot);
-                self.error = None;
+        self.loading = Job::read(move || {
+            let snapshot = current
+                .as_ref()
+                .map_or_else(|| profiles::read(None), profiles::reload)
+                .context("Could not reload the profile")?;
+            Ok(Loaded {
+                snapshot,
+                search: None,
+            })
+        });
+    }
+    /// Open the profile of a program, or the global one, with a search filled in.
+    pub(super) fn find(&mut self, exe: Option<String>, search: &str) {
+        let search = Some(search.to_owned());
+        self.loading = Job::read(move || {
+            let snapshot =
+                profiles::read(exe.as_deref()).context("Could not read the driver profile")?;
+            Ok(Loaded { snapshot, search })
+        });
+    }
+    pub(super) fn loading(&self) -> bool {
+        self.loading.busy()
+    }
+    pub(super) fn saving(&self) -> bool {
+        self.saving.busy()
+    }
+    /// Call every frame, also while hidden. True when a save created a profile.
+    pub(super) fn poll(&mut self, ctx: &Context) -> bool {
+        // An edit made during a reload belongs to the values it was made on.
+        if let Some(result) = self.loading.take(ctx)
+            && self.changes.is_empty()
+        {
+            match result {
+                Ok(Loaded {
+                    snapshot,
+                    search: Some(search),
+                }) => {
+                    self.open(snapshot.profile.clone(), snapshot);
+                    self.filter = search;
+                }
+                Ok(Loaded { snapshot, .. }) => {
+                    self.current = Some(snapshot);
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(format!("{e:#}")),
             }
-            Err(e) => self.error = Some(format!("Could not reload profile. {e:#}")),
         }
+        match self.saving.take(ctx) {
+            Some(Ok((updated, created))) => {
+                self.current = Some(updated);
+                self.discard();
+                self.message = Some(
+                    "Changes verified. Restart affected applications to use the new settings."
+                        .into(),
+                );
+                created
+            }
+            Some(Err(e)) => {
+                self.error = Some(format!("{e:#}"));
+                false
+            }
+            None => false,
+        }
+    }
+    fn discard(&mut self) {
+        self.changes.clear();
+        self.draft = Draft::default();
+        self.skipped.clear();
+        self.error = None;
+        self.message = None;
     }
     fn global(&mut self) {
         if self.changes.is_empty() {
@@ -63,17 +134,17 @@ impl Editor {
         };
         backups::save(&data_dir()?.join("backups"), driver, snapshot, automatic)
     }
-    fn apply(&mut self, driver: &str) -> anyhow::Result<()> {
-        self.backup(driver, true)?;
-        let updated = profiles::apply(self.current.as_ref().unwrap(), &self.changes)?;
-        self.current = Some(updated);
-        self.changes.clear();
-        self.draft = Draft::default();
-        self.saved = true;
+    fn apply(&mut self, driver: &str) {
+        let Some(snapshot) = self.current.clone() else {
+            return;
+        };
+        let (driver, changes) = (driver.to_owned(), self.changes.clone());
         self.error = None;
-        self.message =
-            Some("Changes verified. Restart affected applications to use the new settings.".into());
-        Ok(())
+        self.message = None;
+        self.saving = Job::write(move || {
+            backups::save(&data_dir()?.join("backups"), &driver, &snapshot, true)?;
+            profiles::apply(&snapshot, &changes)
+        });
     }
 
     pub fn show(
@@ -83,6 +154,10 @@ impl Editor {
         programs: &mut super::programs::Programs,
         dsr: &mut super::dsr::Panel,
     ) -> bool {
+        // The save works on a copy of the staged edits, so they can't change now.
+        if self.saving() {
+            ui.disable();
+        }
         let mut browse = false;
         let clean = self.changes.is_empty();
         let global = self
@@ -120,17 +195,26 @@ impl Editor {
                     .clicked()
                     && !global
                 {
+                    programs.cancel_open();
                     self.global();
                 }
             })
             .response
             .on_disabled_hover_text("Review or discard pending changes first.");
         });
-        if let Some(e) = &self.error {
-            status(ui, e, Tone::Error);
-        } else if let Some(msg) = &self.message {
-            status(ui, msg, Tone::Success);
-        }
+        // Always one scope, so the ids below it stay the same and a drag or the
+        // scroll position survives a message that appears or goes away.
+        ui.scope(|ui| {
+            if self.saving() {
+                status(ui, "Saving driver settings…", Tone::Info);
+            } else if let Some(e) = &self.error {
+                status(ui, e, Tone::Error);
+            } else if let Some(msg) = &self.message {
+                status(ui, msg, Tone::Success);
+            } else if self.current.is_none() && self.loading() {
+                status(ui, "Opening the driver profile…", Tone::Info);
+            }
+        });
         let per_game = self
             .current
             .as_ref()
@@ -182,6 +266,7 @@ impl Editor {
             right(ui, |ui| {
                 if group == Some(Group::Dsr) {
                     if regular(ui, "Refresh displays").clicked() {
+                        dsr.reset();
                         dsr.refresh();
                     }
                 } else {
@@ -272,6 +357,7 @@ impl Editor {
                     if flat(ui, "Discard").clicked() {
                         self.changes.clear();
                         self.draft = Default::default();
+                        self.skipped.clear();
                     }
                 });
             } else if snap.named {
@@ -404,6 +490,7 @@ impl Editor {
                     if !clean && flat(ui, "Discard").clicked() {
                         self.changes.clear();
                         self.draft = Draft::default();
+                        self.skipped.clear();
                         self.error = None;
                         self.message = None;
                     }
@@ -476,6 +563,9 @@ impl Editor {
                     ui.label(note(format!("{before}{source}    →    {after}")));
                 }
             });
+            if !self.skipped.is_empty() {
+                status(ui, &unavailable(&self.skipped), Tone::Warning);
+            }
             ui.add_space(8.);
             ui.label(note(
                 "VectorPanel will back up your settings before applying changes. Resetting an override restores the NVIDIA preset or inherited value.",
@@ -493,10 +583,18 @@ impl Editor {
         if dismissed || apply_now {
             self.review = false;
         }
-        if apply_now && let Err(e) = self.apply(driver) {
-            self.error = Some(format!("{e:#}"));
+        if apply_now {
+            self.apply(driver);
         }
     }
+}
+
+/// For a backup with overrides that can't be restored here.
+pub(super) fn unavailable(skipped: &[&str]) -> String {
+    format!(
+        "Not available with this driver or GPU, so not restored: {}.",
+        skipped.join(", ")
+    )
 }
 
 fn describe(spec: &Spec, value: u32) -> String {

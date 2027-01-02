@@ -290,6 +290,27 @@ pub fn regular(ui: &mut Ui, text: &str) -> Response {
 pub fn flat(ui: &mut Ui, text: &str) -> Response {
     ui.add(Button::new(heading(text, 13.5).color(palette(ui).muted)).frame(false))
 }
+/// A flat button for something that can't be undone. The first click changes
+/// its text to `sure`, and only a second click within four seconds counts.
+pub fn flat_twice(ui: &mut Ui, text: &str, sure: &str) -> bool {
+    use std::time::{Duration, Instant};
+    const WAIT: Duration = Duration::from_secs(4);
+    let id = ui.id().with(("confirm", text));
+    let armed = ui
+        .ctx()
+        .data(|d| d.get_temp::<Instant>(id))
+        .is_some_and(|at| at.elapsed() < WAIT);
+    let clicked = flat(ui, if armed { sure } else { text }).clicked();
+    if clicked && armed {
+        ui.ctx().data_mut(|d| d.remove::<Instant>(id));
+        return true;
+    }
+    if clicked {
+        ui.ctx().data_mut(|d| d.insert_temp(id, Instant::now()));
+        ui.ctx().request_repaint_after(WAIT);
+    }
+    false
+}
 pub fn badge(ui: &mut Ui, text: &str, tone: Tone) {
     let color = tone.color(ui);
     let label = ui

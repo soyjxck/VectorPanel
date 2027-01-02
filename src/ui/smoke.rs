@@ -11,7 +11,11 @@ pub(super) struct Smoke {
 impl App {
     pub(super) fn capture(&mut self, ctx: &Context) {
         ctx.request_repaint_after(Duration::from_millis(40));
-        if self.driver.task().is_some() || self.page == Page::Programs && !self.programs.ready() {
+        if self.driver.task().is_some()
+            || self.editor.loading()
+            || self.page == Page::Programs && !self.programs.ready()
+            || self.page == Page::Displays && self.displays.reading()
+        {
             return;
         }
         self.smoke.frame += 1;

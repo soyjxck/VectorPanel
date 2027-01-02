@@ -3,12 +3,15 @@ name: Deploy VectorPanel website
 on:
   workflow_dispatch:
   release:
-    types: [published]
+    # "released" also covers a prerelease that becomes stable. Removing a
+    # release must take its download off the site.
+    types: [released, unpublished, deleted]
   push:
     branches: [main]
     paths:
       - website/public/**
       - website/update_release.py
+      - website/test_update_release.py
       - website/generate-games.py
       - .github/workflows/pages.yml
 
@@ -27,12 +30,15 @@ jobs:
         with:
           ref: refs/heads/main
           persist-credentials: false
+      - name: Check Windows download links
+        run: python3 -m unittest discover -s website
       - name: Refresh Windows download
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 website/update_release.py
       - name: Read the catalogue from the version offered for download
+        if: steps.release.outputs.tag != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ steps.release.outputs.tag }}
@@ -44,6 +50,7 @@ jobs:
             /src/game_settings.rs
             /src/game_settings/unreal.rs
       - name: Refresh game search and counts
+        if: steps.release.outputs.tag != ''
         run: python3 website/generate-games.py --source stable
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

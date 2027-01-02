@@ -393,6 +393,15 @@ impl Ui {
             self.layer,
         );
         response.rect = rect;
+        if self.in_scroll && self.enabled && sense.click {
+            let in_column = rect.left() < self.clip.right() && rect.right() > self.clip.left();
+            if !area.is_positive() && rect.is_positive() && in_column {
+                self.ctx.tab_stop(id, self.layer);
+            }
+            if self.ctx.take_reveal(id) {
+                response.scroll_to_focus();
+            }
+        }
         response
     }
     pub fn allocate_exact_size(&mut self, size: Vec2, sense: Sense) -> (Rect, Response) {

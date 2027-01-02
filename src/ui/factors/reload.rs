@@ -13,11 +13,13 @@ pub(super) use windows::adapter_path;
 
 type Size = (u32, u32);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Target {
     key: String,
     native: Size,
     desktop: Mode,
+    /// Factors turned off here. Windows may still list their sizes.
+    removed: Vec<f64>,
 }
 
 #[derive(Debug)]
@@ -26,6 +28,8 @@ pub(super) struct Report {
     pub message: String,
     pub warning: bool,
     pub refresh_attempted: bool,
+    /// Removed factors whose size the monitor doesn't provide itself.
+    pub leftover: Vec<f64>,
 }
 
 pub(super) fn dimensions(native: Size, area: f64) -> Size {
@@ -51,21 +55,51 @@ pub(super) fn sizes_changed(before: &[Factor], after: &[Factor]) -> bool {
             .any(|old| !after.iter().any(|new| new.multiplier == old.multiplier))
 }
 
-fn discrepancies(native: Size, modes: &[Mode], desired: &[Factor]) -> Vec<String> {
-    // Check both additions and removals, including turning everything off.
-    // A custom resolution can coincide with a standard factor, so describe
-    // only what Windows lists. Other above-native sizes are unrelated.
-    let mut differences = vec![];
+fn selected(factors: &[Factor], area: f64) -> bool {
+    factors.iter().any(|f| f.multiplier == area)
+}
+
+/// Keep what an earlier change removed until that factor is on again.
+fn removed(earlier: &[f64], before: &[Factor], after: &[Factor]) -> Vec<f64> {
+    CLASSIC
+        .iter()
+        .copied()
+        .filter(|area| {
+            !selected(after, *area) && (earlier.contains(area) || selected(before, *area))
+        })
+        .collect()
+}
+
+/// The monitor reports sizes unrotated.
+fn provided(advertised: &[Size], size: Size) -> bool {
+    let near = |(w, h): Size| w.abs_diff(size.0) <= 2 && h.abs_diff(size.1) <= 2;
+    advertised
+        .iter()
+        .any(|&(w, h)| near((w, h)) || near((h, w)))
+}
+
+/// Differences that the last changes explain, and other sizes that match a
+/// factor. Those can belong to the monitor or to a custom resolution, so they
+/// prove nothing. Other above-native sizes are unrelated.
+fn discrepancies(
+    native: Size,
+    modes: &[Mode],
+    desired: &[Factor],
+    leftover: &[f64],
+) -> (Vec<String>, Vec<String>) {
+    let (mut differences, mut others) = (vec![], vec![]);
     for &area in CLASSIC {
-        let wanted = desired.iter().any(|f| f.multiplier == area);
         let size = dimensions(native, area);
-        match (wanted, listed(modes, size)) {
+        match (selected(desired, area), listed(modes, size)) {
             (true, None) => differences.push(format!("missing {} × {}", size.0, size.1)),
-            (false, Some(mode)) => differences.push(format!("also listed {}", mode.resolution())),
+            (false, Some(mode)) if leftover.contains(&area) => {
+                differences.push(format!("also listed {}", mode.resolution()));
+            }
+            (false, Some(mode)) => others.push(mode.resolution()),
             _ => {}
         }
     }
-    differences
+    (differences, others)
 }
 
 impl Target {
@@ -74,16 +108,45 @@ impl Target {
             key: out.key.clone(),
             native: out.native,
             desktop: out.screen.current,
+            removed: vec![],
         }
     }
 
-    pub(super) fn detect(&self, edid: &str) -> Result<Output> {
+    pub(super) fn monitor(&self) -> &str {
+        &self.key
+    }
+
+    /// Adopt the current desktop mode and orientation of the same monitor.
+    pub(super) fn follow(&mut self, out: &Output) {
+        *self = Self {
+            removed: std::mem::take(&mut self.removed),
+            ..Self::new(out)
+        };
+    }
+
+    pub(super) fn saved(&mut self, before: &State, after: &State) {
+        self.removed = removed(&self.removed, &before.factors(), &after.factors());
+    }
+
+    /// Start a request from the present desktop mode and orientation. They may
+    /// have changed in Windows since the snapshot, but not during the request.
+    pub(super) fn renew(&self, edid: &str) -> Result<Self> {
+        let mut target = self.clone();
+        target.follow(&self.find(edid)?);
+        Ok(target)
+    }
+
+    fn find(&self, edid: &str) -> Result<Output> {
         // detect() resolves unique monitor/EDID pairs, excludes clones and
         // calls EnumDisplaySettingsExW from index zero, rebuilding the cache.
-        let out = supersampling::detect()?
+        supersampling::detect()?
             .into_iter()
             .find(|out| out.key == self.key && out.edid.as_deref() == Some(edid))
-            .context("The original display could not be identified.")?;
+            .context("The original display could not be identified.")
+    }
+
+    pub(super) fn detect(&self, edid: &str) -> Result<Output> {
+        let out = self.find(edid)?;
         ensure!(out.native == self.native, "The native resolution changed.");
         ensure!(
             out.screen.current == self.desktop,
@@ -141,8 +204,9 @@ impl Target {
                 return Report {
                     output: None,
                     refresh_attempted: false,
+                    leftover: vec![],
                     message: format!(
-                        "Mode verification pending. {e:#} Refresh displays and check the snapshot again."
+                        "Mode verification pending. {e:#} Choose Check Windows modes to try again."
                     ),
                     warning: true,
                 };
@@ -153,6 +217,7 @@ impl Target {
                 return Report {
                     output: None,
                     refresh_attempted: false,
+                    leftover: vec![],
                     message: "Windows returned an incomplete mode list. Check Windows modes again."
                         .into(),
                     warning: true,
@@ -160,9 +225,14 @@ impl Target {
             }
             Ok(out) => out,
         };
-        let differences = discrepancies(self.native, &out.modes, desired);
+        let mut leftover = self.removed.clone();
+        if !leftover.is_empty() {
+            let own = supersampling::advertised(&self.key);
+            leftover.retain(|&area| !provided(&own, dimensions(self.native, area)));
+        }
+        let (differences, others) = discrepancies(self.native, &out.modes, desired, &leftover);
         let warning = !differences.is_empty();
-        let message = if warning {
+        let mut message = if warning {
             format!(
                 "Mode verification pending. Windows reports {}. Power the display off and on, \
                  then choose Check Windows modes. If needed, restart Windows and check again.",
@@ -173,11 +243,18 @@ impl Target {
              or distinguish DSR from DLDSR. If needed, power the display off and on."
                 .into()
         };
+        if !others.is_empty() {
+            message.push_str(&format!(
+                " Windows also lists {}, which the monitor or a custom resolution may provide.",
+                others.join(", ")
+            ));
+        }
         Report {
             output: Some(Box::new(out)),
             message,
             warning,
             refresh_attempted: false,
+            leftover,
         }
     }
 }
@@ -208,13 +285,39 @@ mod tests {
     }
 
     #[test]
-    fn checks_all_selected_and_deselected_sizes() {
+    fn only_missing_and_just_removed_sizes_are_differences() {
         let pair = [mode(5120, 2880), mode(5760, 3240)];
-        assert!(discrepancies(UHD, &pair, &BOTH).is_empty());
-        assert_eq!(discrepancies(UHD, &pair, &[]).len(), 2);
-        assert_eq!(discrepancies(UHD, &pair[..1], &BOTH).len(), 1);
-        assert_eq!(discrepancies(UHD, &pair[..1], &BOTH[1..]).len(), 2);
-        assert!(discrepancies(UHD, &[mode(6400, 3600)], &[]).is_empty());
+        let count = |modes: &[Mode], desired: &[Factor], leftover: &[f64]| {
+            let (differences, others) = discrepancies(UHD, modes, desired, leftover);
+            (differences.len(), others.len())
+        };
+        assert_eq!(count(&pair, &BOTH, &[]), (0, 0));
+        assert_eq!(count(&pair, &[], &[1.78, 2.25]), (2, 0));
+        assert_eq!(count(&pair, &[], &[2.25]), (1, 1));
+        assert_eq!(count(&pair, &[], &[]), (0, 2));
+        assert_eq!(count(&pair[..1], &BOTH, &[]), (1, 0));
+        assert_eq!(count(&pair[..1], &BOTH[1..], &[1.78]), (2, 0));
+        assert_eq!(count(&[], &[], &[1.78]), (0, 0));
+        assert_eq!(count(&[mode(6400, 3600)], &[], &[]), (0, 0));
+    }
+
+    #[test]
+    fn a_removed_factor_is_remembered_until_it_is_selected_again() {
+        let first = removed(&[], &BOTH, &BOTH[..1]);
+        assert_eq!(first, [2.25]);
+        // A later smoothness change keeps the same factors.
+        assert_eq!(removed(&first, &BOTH[..1], &BOTH[..1]), [2.25]);
+        assert_eq!(removed(&first, &BOTH[..1], &[]), [1.78, 2.25]);
+        assert!(removed(&first, &BOTH[..1], &BOTH).is_empty());
+    }
+
+    #[test]
+    fn monitor_sizes_match_in_either_orientation() {
+        let own = [(2560, 1440), UHD];
+        assert!(provided(&own, dimensions((2560, 1440), 2.25)));
+        assert!(provided(&own, dimensions((1440, 2560), 2.25)));
+        assert!(!provided(&own, dimensions((2560, 1440), 1.78)));
+        assert!(!provided(&[], UHD));
     }
 
     #[test]
@@ -236,7 +339,11 @@ mod tests {
             multiplier: 1.2,
             dl: false,
         }];
-        assert!(discrepancies(UHD, &[mode(4206, 2366)], &classic).is_empty());
+        assert!(
+            discrepancies(UHD, &[mode(4206, 2366)], &classic, &[])
+                .0
+                .is_empty()
+        );
         assert_eq!(dimensions((2160, 3840), 1.78), (2880, 5120));
         assert!(listed(&[mode(5122, 2878)], (5120, 2880)).is_some());
         assert!(listed(&[mode(5120, 2884)], (5120, 2880)).is_none());
@@ -250,7 +357,7 @@ mod tests {
             .iter()
             .find(|out| out.native == UHD)
             .context("No 4K output")?;
-        let target = Target::new(original);
+        let mut target = Target::new(original);
         let edid = original.edid.as_deref().context("Missing unique EDID")?;
         let report = target.compare(edid, &BOTH);
         assert!(!report.warning, "{}", report.message);
@@ -265,6 +372,9 @@ mod tests {
             );
         }
         // Compare the same live listing with a hypothetical removal. No write.
+        let unchanged = target.compare(edid, &BOTH[..1]);
+        assert!(!unchanged.warning && unchanged.message.contains("5760 × 3240"));
+        target.removed = removed(&[], &BOTH, &BOTH[..1]);
         let pending = target.compare(edid, &BOTH[..1]);
         assert!(pending.warning && pending.message.contains("5760 × 3240"));
         assert!(target.compare("unmatched", &BOTH).output.is_none());

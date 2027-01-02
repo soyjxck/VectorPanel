@@ -1,5 +1,6 @@
 //! These PC games interpret .txt presets in their own console. We only
 //! generate built-in photo commands. No Windows commands or simulated input.
+use super::super::picker::Picker;
 use super::{Game, Tone, Ui, flat, heading, note, regular, rule, status, toggle};
 use anyhow::{Context as _, Result, ensure};
 use std::{
@@ -23,6 +24,8 @@ pub(super) struct Panel {
     freeze: bool,
     hide: bool,
     message: Option<(String, Tone)>,
+    // Changing the game resets the panel, so a choice always fits the game.
+    picker: Picker,
 }
 
 impl Panel {
@@ -54,6 +57,21 @@ impl Panel {
         Ok(path)
     }
 
+    pub(super) fn finish_dialog(&mut self, game: Game) {
+        if let Some(path) = self.picker.take() {
+            self.message = Some(match self.export(game, &path) {
+                Ok(path) => (
+                    format!(
+                        "Saved {}. Remove that text file to uninstall.",
+                        path.display()
+                    ),
+                    Tone::Success,
+                ),
+                Err(err) => (format!("{err:#}"), Tone::Error),
+            });
+        }
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui, game: Game) {
         let Some(exe) = executable(game) else { return };
         ui.label(heading("Free camera", 18.));
@@ -76,21 +94,15 @@ impl Panel {
         }
         ui.monospace(self.commands().trim());
         ui.label(note(format!("Select {exe} to create vpPhoto.txt beside it. Type bat vpPhoto in the game console once to enter and again to exit. Only use this preset from the normal camera and HUD.")));
-        if regular(ui, "Save preset beside game…").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title(format!("Select {exe} to save vpPhoto.txt"))
-                .add_filter("Game", &["exe"])
-                .pick_file()
-        {
-            self.message = Some(match self.export(game, &path) {
-                Ok(path) => (
-                    format!(
-                        "Saved {}. Remove that text file to uninstall.",
-                        path.display()
-                    ),
-                    Tone::Success,
-                ),
-                Err(err) => (format!("{err:#}"), Tone::Error),
+        let save = ui.add_enabled_ui(!self.picker.busy(), |ui| {
+            regular(ui, "Save preset beside game…").clicked()
+        });
+        if save.inner {
+            self.picker.open(ui.ctx(), move || {
+                rfd::FileDialog::new()
+                    .set_title(format!("Select {exe} to save vpPhoto.txt"))
+                    .add_filter("Game", &["exe"])
+                    .pick_file()
             });
         }
         if let Some((s, t)) = &self.message {

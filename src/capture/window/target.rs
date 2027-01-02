@@ -23,7 +23,7 @@ use windows::{
 };
 
 const CHANGED: &str =
-    "The selected window closed, changed, was minimized or became unavailable. Choose it again.";
+    "The selected window closed, changed, was minimised or became unavailable. Choose it again.";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Identity {
@@ -195,7 +195,7 @@ impl Choice {
     }
 
     fn bind(self) -> Result<(Apartment, Arc<Binding>)> {
-        let apartment = Apartment::worker().context("Cannot initialize the window picker.")?;
+        let apartment = Apartment::worker().context("Cannot initialise the window picker.")?;
         ensure!(
             capture_supported()?,
             "Windows Graphics Capture is unavailable on this system."
@@ -243,11 +243,11 @@ impl Choice {
         read_image: impl FnOnce() -> Option<String>,
     ) -> bool {
         // Games can update their caption every frame. For followed games, the
-        // normalized executable path must still match at every startup check.
+        // normalized executable path must match instead.
         current == Some(&self.identity)
             && match &self.follow_path {
                 Some(expected) => read_image().as_ref() == Some(expected),
-                None => read_title().as_ref() == Some(&self.title),
+                None => read_title().is_some_and(|title| stable(&title).eq(stable(&self.title))),
             }
     }
 
@@ -293,6 +293,13 @@ impl Choice {
             follow_path: None,
         })
     }
+}
+
+/// A caption without its numbers, so a live FPS counter doesn't block selection.
+fn stable(title: &[u16]) -> impl Iterator<Item = &u16> {
+    title
+        .iter()
+        .filter(|c| !matches!(u8::try_from(**c), Ok(b'0'..=b'9' | b'.' | b',')))
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
@@ -384,10 +391,22 @@ impl Target {
         crate::capture::video::check_window_hdr(self)
     }
 
+    /// The caption may have changed since the window was pinned. Its identity
+    /// and, when known, its executable may not.
     pub(crate) fn before_start(&self) -> Result<()> {
-        ensure!(!self.closed(), CHANGED);
-        self.binding.choice.recheck()
+        self.check()?;
+        ensure!(
+            same_image(self.image(), || {
+                crate::running::track_image(self.pid()).map(|(_, path)| path)
+            }),
+            CHANGED
+        );
+        Ok(())
     }
+}
+
+fn same_image(pinned: Option<&str>, current: impl FnOnce() -> Option<String>) -> bool {
+    pinned.is_none_or(|path| current().as_deref() == Some(path))
 }
 
 pub(super) struct Binding {
@@ -459,6 +478,21 @@ mod tests {
         assert!(manual.matches(current, || Some(manual.title.clone()), same_game));
         assert!(!manual.matches(current, || Some(vec![1]), same_game));
         assert!(!manual.matches(current, || None, same_game));
+        // Only the numbers in a caption may differ while choosing.
+        let counter = || Some("Example · 59.9 FPS".encode_utf16().collect());
+        assert!(manual.matches(current, counter, same_game));
+        let other = || Some("Another · 120 FPS".encode_utf16().collect());
+        assert!(!manual.matches(current, other, same_game));
+    }
+
+    #[test]
+    fn a_pinned_window_keeps_its_executable_when_known() {
+        assert!(same_image(None, || panic!("no executable to compare")));
+        assert!(same_image(Some(GAME), || Some(GAME.into())));
+        assert!(!same_image(Some(GAME), || Some(
+            r"f:\other\play.exe".into()
+        )));
+        assert!(!same_image(Some(GAME), || None));
     }
 
     #[test]

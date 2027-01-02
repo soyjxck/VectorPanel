@@ -42,6 +42,8 @@ use windows_sys::Win32::{
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const RECEIPT: &str = ".vectorpanel-driver.json";
+/// Leftovers stay at least this long. Another copy may still be using them.
+pub const KEEP_LEFTOVERS: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub fn check_directory(dir: &Path) -> Result<()> {
     use std::path::{Component, Prefix};
@@ -237,6 +239,52 @@ pub fn clear_downloads(root: &Path, reviewed: &[CachedInstaller]) -> Result<()> 
         remove_checked(marker)?;
         // remove_dir only succeeds if the directory is empty.
         let _ = fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
+/// True for a time in the future as well.
+pub fn recent(info: &fs::Metadata, keep: Duration) -> bool {
+    !info
+        .modified()
+        .is_ok_and(|time| time.elapsed().is_ok_and(|age| age >= keep))
+}
+
+fn remove_unfinished_download(dir: &Path, keep: Duration) -> Result<()> {
+    check_directory(dir)?;
+    ensure!(!recent(&fs::symlink_metadata(dir)?, keep), "Still recent");
+    let mut parts = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let name = item?.file_name();
+        ensure!(
+            name.to_str()
+                .is_some_and(|n| n.starts_with(".tmp") && n.ends_with(".part")),
+            "Not an unfinished download"
+        );
+        // Fails while a download still writes to it.
+        let file = open_cache_file(&dir.join(name), true)?;
+        ensure!(!recent(&file.metadata()?, keep), "Still recent");
+        parts.push(file);
+    }
+    for file in parts {
+        remove_checked(file)?;
+    }
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+/// Delete partial downloads left by a crash or shutdown. Folders with a
+/// receipt, an installer or any other file stay. Call from a worker thread.
+pub fn remove_unfinished(root: &Path) -> Result<()> {
+    remove_unfinished_after(root, KEEP_LEFTOVERS)
+}
+
+fn remove_unfinished_after(root: &Path, keep: Duration) -> Result<()> {
+    check_directory(root)?;
+    for item in fs::read_dir(root)?.flatten() {
+        if item.file_name().to_str().is_some_and(managed_folder) {
+            let _ = remove_unfinished_download(&item.path(), keep);
+        }
     }
     Ok(())
 }
@@ -536,7 +584,7 @@ pub fn launch(path: &Path) -> Result<()> {
         );
         ensure!(
             hr >= 0 || hr == RPC_E_CHANGED_MODE,
-            "Cannot initialize Windows shell (0x{hr:08X})"
+            "Cannot initialise Windows shell (0x{hr:08X})"
         );
         let result = if ShellExecuteExW(&mut params) == 0 {
             Err(std::io::Error::last_os_error())
@@ -591,6 +639,44 @@ mod tests {
         assert_eq!(cached_package(dir, URL, true), Some(old_dir.join(&name)));
         assert!(cached_package(dir, URL, false).is_none());
         assert!(downloads(dir)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_old_partial_downloads_are_removed_at_startup() -> Result<()> {
+        let holder = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))?;
+        let dir = holder.path();
+        let folder = |name: &str, files: &[&str]| -> Result<PathBuf> {
+            let path = dir.join(name);
+            fs::create_dir(&path)?;
+            for file in files {
+                fs::write(path.join(file), b"partial")?;
+            }
+            Ok(path)
+        };
+        let partial = folder("NVIDIA-abc123456781", &[".tmpAb12Cd.part"])?;
+        let locked = folder("NVIDIA-abc123456782", &[".tmpAb12Cd.part"])?;
+        let kept = [
+            download_fixture(dir, "NVIDIA-abc123456783")?,
+            folder("NVIDIA-abc123456784", &[".tmpAb12Cd.part", "notes.txt"])?,
+            folder("NVIDIA-abc123456785", &[".tmpAb12Cd.part", RECEIPT])?,
+            folder("NVIDIA-abc123", &[".tmpAb12Cd.part"])?,
+            folder("Other", &[".tmpAb12Cd.part"])?,
+        ];
+        let nested = folder("NVIDIA-abc123456786", &[])?;
+        fs::create_dir(nested.join(".tmpAb12Cd.part"))?;
+        remove_unfinished(dir)?;
+        assert!(partial.exists());
+        let writer = File::options()
+            .write(true)
+            .open(locked.join(".tmpAb12Cd.part"))?;
+        remove_unfinished_after(dir, Duration::ZERO)?;
+        assert!(!partial.exists() && locked.exists() && nested.exists());
+        assert!(kept.iter().all(|path| path.exists()));
+        for folder in &kept[1..] {
+            assert!(folder.join(".tmpAb12Cd.part").is_file());
+        }
+        drop(writer);
         Ok(())
     }
 

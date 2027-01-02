@@ -17,6 +17,8 @@ pub struct Saved {
     pub csv: PathBuf,
     pub fps: f64,
     pub count: usize,
+    /// What went wrong around a report that was still saved.
+    pub warning: Option<String>,
 }
 
 #[derive(Default)]
@@ -156,6 +158,11 @@ impl Session {
         frames.persist_noclobber(&csv)?;
         info.persist_noclobber(json)
             .with_context(|| format!("Only the frame CSV was saved to {}", csv.display()))?;
-        Ok(Some(Saved { csv, fps, count }))
+        Ok(Some(Saved {
+            csv,
+            fps,
+            count,
+            warning: None,
+        }))
     }
 }

@@ -101,10 +101,17 @@ impl Screens {
         self.attached.iter().find(|s| s.key == key)
     }
 
-    pub(super) fn on_primary(&self, choice: Option<&str>) -> bool {
-        choice
-            .and_then(|key| self.find(key))
-            .is_none_or(|screen| screen.geometry.pixels.min == Pos2::ZERO)
+    /// The primary display counts as the game's own, also when the game is on
+    /// another one. Any other display must be the one with the game.
+    pub(super) fn covers_game(
+        &self,
+        choice: Option<&str>,
+        game: impl FnOnce() -> Option<Rect>,
+    ) -> bool {
+        choice.and_then(|key| self.find(key)).is_none_or(|screen| {
+            let pixels = screen.geometry.pixels;
+            pixels.min == Pos2::ZERO || game() == Some(pixels)
+        })
     }
 
     pub(super) fn geometry(&self, choice: Option<&str>) -> Geometry {
@@ -231,6 +238,40 @@ mod tests {
     }
 
     #[test]
+    fn the_hud_moves_into_a_game_on_the_same_display() {
+        let screens = Screens {
+            attached: vec![
+                screen("1", Pos2::ZERO, 1.),
+                screen("2", pos2(2560., 0.), 1.),
+            ],
+            next: None,
+        };
+        let [first, second] = [0, 1].map(|i| Some(screens.attached[i].geometry.pixels));
+        for choice in [None, Some("1"), Some("missing")] {
+            assert!(screens.covers_game(choice, || second));
+        }
+        assert!(screens.covers_game(Some("2"), || second));
+        assert!(!screens.covers_game(Some("2"), || first));
+        assert!(!screens.covers_game(Some("2"), || None));
+    }
+
+    #[test]
+    fn a_hud_switched_on_from_a_game_starts_on_its_own_display() {
+        let mut state = State::default();
+        // No real monitor has this place and size, so the game is never on it.
+        state.screens.attached = vec![screen("2", pos2(99_999., 0.), 1.)];
+        state.hud.display = Some("2".into());
+        for (desktop, in_game_hud) in [(true, false), (false, true)] {
+            state.overlay = false;
+            state.place_hud(desktop, true);
+            state.toggle_overlay();
+            let mut frame = crate::game_overlay::Frame::default();
+            state.write_game_stats(42, &mut frame);
+            assert_eq!(frame.flags & crate::game_overlay::HUD != 0, in_game_hud);
+        }
+    }
+
+    #[test]
     fn mixed_dpi_moves_use_the_hud_scale_and_restore_after_reconnect() {
         let ctx = Context::default();
         let id = ViewportId::from_hash_of("vectorpanel-performance-overlay");
@@ -241,7 +282,7 @@ mod tests {
                 .entry(id)
                 .or_default()
                 .native_pixels_per_point = Some(native);
-            let output = ctx.run(input, |ctx| state.viewport(ctx));
+            let output = ctx.run(input, |ctx| state.viewport(ctx, false));
             let view = &output.viewport_output[&id].builder;
             assert_eq!(view.mouse_passthrough, Some(true));
             assert_eq!(view.active, Some(false));

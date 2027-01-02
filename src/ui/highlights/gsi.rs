@@ -1,7 +1,7 @@
 //! Valve Game State Integration. Each game has a separate local endpoint and
 //! token. Configuration is written only via the explicit Create file action.
 use super::Moment;
-use crate::ui::theme::*;
+use crate::ui::{picker::Picker, theme::*};
 use crate::widgets::{Context, Ui};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,7 @@ pub(super) struct Integration {
     monitor: Option<http::Monitor>,
     status: Status,
     cfg: Option<PathBuf>,
+    picker: Picker,
     setup: Option<Result<(), String>>,
 }
 
@@ -195,6 +196,7 @@ impl Integration {
             monitor: None,
             status: Status::Waiting,
             cfg: None,
+            picker: Default::default(),
             setup: None,
         }
     }
@@ -321,14 +323,18 @@ impl Integration {
         ui.label(note(format!(
             "Keep {FILENAME} private. To pair again, move the old file out of this folder first."
         )));
-        ui.add_enabled_ui(!cfg!(any(test, feature = "ui-smoke-test")), |ui| {
-            if regular(ui, "Choose cfg folder…").clicked()
-                && let Some(cfg) = rfd::FileDialog::new()
-                    .set_title(format!("Choose {}", game.folder()))
-                    .pick_folder()
-            {
-                self.cfg = Some(cfg);
-                self.setup = None;
+        if let Some(cfg) = self.picker.take() {
+            self.cfg = Some(cfg);
+            self.setup = None;
+        }
+        let enabled = !cfg!(any(test, feature = "ui-smoke-test")) && !self.picker.busy();
+        ui.add_enabled_ui(enabled, |ui| {
+            if regular(ui, "Choose cfg folder…").clicked() {
+                self.picker.open(ui.ctx(), move || {
+                    rfd::FileDialog::new()
+                        .set_title(format!("Choose {}", game.folder()))
+                        .pick_folder()
+                });
             }
             if let Some(cfg) = &self.cfg {
                 ui.label(note(game.destination(cfg).display().to_string()));

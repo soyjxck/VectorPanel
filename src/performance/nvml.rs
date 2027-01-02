@@ -43,7 +43,9 @@ fn check(status: Status) -> Result<()> {
     match status {
         0 => Ok(()),
         3 => bail!("This driver or GPU does not support the request."),
-        4 => bail!("NVIDIA denied permission. No elevation was requested."),
+        4 => bail!(
+            "NVIDIA denied permission. It normally requires administrator rights for this change."
+        ),
         15 => bail!("The GPU is no longer accessible. Check your display driver."),
         other => bail!("NVIDIA returned NVML error {other}."),
     }
@@ -286,6 +288,7 @@ impl Board<'_> {
             power_range: self.range(),
             fan_percent: (0..count).map(|i| self.indexed(d.fan_speed, i)).collect(),
             automatic_fans: self.automatic_fans(count),
+            boost_left: false,
         })
     }
 

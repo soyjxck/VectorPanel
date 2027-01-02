@@ -16,9 +16,11 @@ The demo uses a generated racing still and simulated statistics. It has no scree
 2. Push the site and [workflow](../.github/workflows/pages.yml) to `main`. GitHub publishes only `website/public/`.
 3. When the [deployment](https://github.com/soyjxck/vectorpanel/actions/workflows/pages.yml) succeeds, open [soyjxck.github.io/vectorpanel/](https://soyjxck.github.io/vectorpanel/).
 
-Publishing a stable release or pushing changes to the public site, its Python scripts or the workflow on `main` redeploys the site. The `github-pages` environment allows the `main` branch and `v*.*.*` tags.
+Publishing a stable release, turning a prerelease into a stable one, or unpublishing or deleting a stable release redeploys the site. So does pushing changes to the public site, its Python scripts or the workflow on `main`. The `github-pages` environment allows the `main` branch and `v*.*.*` tags.
 
 Each deployment uses the website from `main`. It checks [the latest stable release](https://github.com/soyjxck/vectorpanel/releases/latest), refreshes the version, download links and ZIP size, then rebuilds the game search and counts from that release’s tag. This keeps unreleased games out of the public list. If the Windows ZIP is missing, upload it and rerun **Actions → Deploy VectorPanel website → Run workflow** on `main`.
+
+If the last stable release is removed, both buttons link to the releases page. The site hides the version and ZIP size and keeps the checked-in game catalogue. Run `python -m unittest discover -s website` to check both paths locally.
 
 ## Refresh the local preview
 

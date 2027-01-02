@@ -2,19 +2,23 @@
 use crate::widgets::*;
 use crate::{
     game_overlay::policy::{Catalog, Mode},
-    ui::{programs, theme::*},
+    ui::{picker::Picker, programs, theme::*},
 };
 use std::path::{Path, PathBuf};
 
 const APPROVAL: &str =
     "I’ve confirmed this game includes and permits VectorPanel’s native renderer.";
 
-#[derive(Default)]
 pub(super) enum Rules {
-    #[default]
-    List,
+    List(Picker),
     Library(String),
     Edit(Draft),
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self::List(Picker::default())
+    }
 }
 
 pub(super) struct Draft {
@@ -116,7 +120,7 @@ impl Rules {
         match self {
             Self::Edit(draft) => {
                 if let Some(changed) = draft.edit(ui, rules) {
-                    *self = Self::List;
+                    *self = Self::default();
                     return changed;
                 }
             }
@@ -125,26 +129,34 @@ impl Rules {
                 if let Some(path) = library_picker(ui, entries, query) {
                     *self = Self::Edit(Draft::new(path, rules));
                 } else if regular(ui, "Cancel").clicked() {
-                    *self = Self::List;
+                    *self = Self::default();
                 }
             }
-            Self::List => {
-                ui.horizontal_wrapped(|ui| {
-                    if regular(ui, "Choose from Games & apps").clicked() {
-                        *self = Self::Library(String::new());
-                    }
-                    if regular(ui, "Browse for .exe").clicked()
-                        && !cfg!(feature = "ui-smoke-test")
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("Choose the game executable")
-                            .add_filter("Game executable", &["exe"])
-                            .pick_file()
-                    {
-                        *self = Self::Edit(Draft::new(path, rules));
-                    }
-                });
-                if let Some(path) = saved_choices(ui, rules) {
+            Self::List(picker) => {
+                let mut library = false;
+                // Leaving the list would lose the choice made in the dialog.
+                let chosen = ui
+                    .add_enabled_ui(!picker.busy(), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            library = regular(ui, "Choose from Games & apps").clicked();
+                            if regular(ui, "Browse for .exe").clicked()
+                                && !cfg!(feature = "ui-smoke-test")
+                            {
+                                picker.open(ui.ctx(), || {
+                                    rfd::FileDialog::new()
+                                        .set_title("Choose the game executable")
+                                        .add_filter("Game executable", &["exe"])
+                                        .pick_file()
+                                });
+                            }
+                        });
+                        saved_choices(ui, rules)
+                    })
+                    .inner;
+                if let Some(path) = picker.take().or(chosen) {
                     *self = Self::Edit(Draft::new(path, rules));
+                } else if library {
+                    *self = Self::Library(String::new());
                 }
             }
         }

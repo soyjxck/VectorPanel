@@ -4,6 +4,7 @@ pub(crate) mod audio;
 pub(crate) mod hdr;
 pub(crate) mod platform;
 mod profiles;
+pub(crate) mod recovery;
 mod replay;
 pub(crate) mod storage;
 mod video;
@@ -18,7 +19,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -131,40 +132,42 @@ impl Default for Options {
 }
 
 impl Options {
-    pub fn load() -> Self {
-        let file = crate::updater::data_dir().and_then(|p| Ok(fs::read(p.join("capture.json"))?));
-        let mut config = if let Err(error) = &file
-            && error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            Self::default()
-        } else {
-            Self::decode(file.as_deref().unwrap_or_default())
-        };
-        if config
-            .ffmpeg
-            .as_deref()
-            .is_some_and(|p| check_ffmpeg(p).is_err())
-        {
+    /// The settings to use, and what to tell the user if the file is unreadable.
+    pub fn load() -> (Self, Option<String>) {
+        let (mut config, error) = Self::read(settings_file());
+        if config.ffmpeg.as_deref().is_some_and(encoder_gone) {
             config.ffmpeg = None;
         }
         if config.ffmpeg.is_none() && !config.ignore_bundled_encoder {
             config.ffmpeg = bundled_encoder();
+        } else {
+            // Checked here so the page and later saves need not wait for it.
+            let _ = thread::Builder::new().spawn(bundled_encoder);
         }
-        config
+        (config, error)
     }
 
-    fn decode(bytes: &[u8]) -> Self {
-        // Never turn a malformed window selection into a global shortcut
-        // that silently screenshots the entire desktop.
-        serde_json::from_slice::<Self>(bytes)
-            .ok()
-            .filter(|c| c.validate_values().is_ok())
-            .unwrap_or(Self {
-                window_only: true,
-                ..Self::default()
-            })
+    fn read(path: Result<PathBuf>) -> (Self, Option<String>) {
+        match path.and_then(|path| crate::settings::load_with(&path, Self::decode)) {
+            Ok(saved) => (saved.unwrap_or_default(), None),
+            // Never turn a malformed window selection into a global shortcut
+            // that silently screenshots the entire desktop.
+            Err(error) => (
+                Self {
+                    window_only: true,
+                    ..Self::default()
+                },
+                Some(format!(
+                    "Capture settings could not be read, so defaults are in use. Your next change keeps the old file as capture.json.bad. {error:#}"
+                )),
+            ),
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let config: Self = serde_json::from_slice(bytes)?;
+        config.validate_values()?;
+        Ok(config)
     }
 
     pub fn playback(&self) -> bool {
@@ -221,24 +224,23 @@ impl Options {
     }
 
     pub fn persist(&self) -> Result<()> {
+        self.write(&settings_file()?)
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
         self.validate_values()?;
-        let dir = crate::updater::data_dir()?;
-        fs::create_dir_all(&dir)?;
-        let file = tempfile::NamedTempFile::new_in(&dir)?;
         let mut saved = self.clone();
         saved.restore_quality();
         // Resolve the signed package's encoder relative to the running build
         // on every launch, including after a portable copy moves.
-        if saved.ffmpeg.as_deref().is_some_and(is_packaged_path) {
+        if saved.ffmpeg.as_deref().is_some_and(is_adjacent) && bundled_encoder().is_some() {
             saved.ffmpeg = None;
             saved.ignore_bundled_encoder = false;
         }
-        serde_json::to_writer(&file, &saved)?;
-        file.as_file().sync_all()?;
-        file.persist(dir.join("capture.json"))?;
-        Ok(())
+        crate::settings::save(path, &saved)
     }
 
+    // The folder's drive may be away right now. A capture checks that itself.
     fn validate_values(&self) -> Result<()> {
         ensure!(
             Quality::from(self).valid()
@@ -251,7 +253,7 @@ impl Options {
                 && (1..=200).contains(&self.mic.gain),
             "Unsupported capture quality or duration."
         );
-        platform::local_path(&self.folder)
+        platform::path_form(&self.folder)
     }
 
     pub fn buffer_mb(&self) -> u64 {
@@ -300,16 +302,41 @@ pub fn check_folder(path: &Path) -> Result<()> {
     platform::local_path(path)
 }
 
-fn is_packaged_path(path: &Path) -> bool {
-    option_env!("VECTOR_PANEL_FFMPEG_SHA256").is_some()
-        && std::env::current_exe().is_ok_and(|exe| {
-            exe.with_file_name("ffmpeg.exe")
-                .as_os_str()
-                .eq_ignore_ascii_case(path.as_os_str())
-        })
+fn settings_file() -> Result<PathBuf> {
+    Ok(crate::updater::data_dir()?.join("capture.json"))
+}
+
+// A saved encoder is forgotten only when its drive is there without it.
+fn encoder_gone(path: &Path) -> bool {
+    platform::path_form(path).is_err()
+        || (platform::local_path(path).is_ok()
+            && path.try_exists().is_ok()
+            && check_encoder_path(path).is_err())
+}
+
+fn adjacent_encoder() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name("ffmpeg.exe"))
+}
+
+fn is_adjacent(path: &Path) -> bool {
+    adjacent_encoder()
+        .is_some_and(|adjacent| adjacent.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
 }
 
 pub fn check_ffmpeg(path: &Path) -> Result<()> {
+    check_encoder_path(path)?;
+    // An automatically chosen encoder is trusted by content. Check it again
+    // before use in case it was replaced while the app was open.
+    if is_adjacent(path) && bundled_encoder().is_some() {
+        ensure!(
+            matches_bundle(path)?,
+            "The bundled FFmpeg changed. Restore a supported bundle or choose another encoder."
+        );
+    }
+    Ok(())
+}
+
+fn check_encoder_path(path: &Path) -> Result<()> {
     platform::local_path(path)?;
     ensure!(
         path.file_name()
@@ -317,25 +344,34 @@ pub fn check_ffmpeg(path: &Path) -> Result<()> {
             && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.is_symlink()),
         "Choose a trusted local copy of ffmpeg.exe."
     );
-    if let Some(expected) = option_env!("VECTOR_PANEL_FFMPEG_SHA256")
-        && is_packaged_path(path)
-    {
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
-        std::io::copy(&mut fs::File::open(path)?, &mut digest)?;
-        ensure!(
-            format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected),
-            "The bundled FFmpeg does not match this build of VectorPanel."
-        );
-    }
     Ok(())
 }
 
+// The updater never replaces a bundled ffmpeg.exe, so a new build must know
+// the SHA-256 of every one that was handed out.
+fn bundled_hashes(list: &str) -> impl Iterator<Item = &str> {
+    list.lines()
+        .filter_map(|line| line.split('#').next()?.split_whitespace().next())
+}
+
+fn matches_bundle(path: &Path) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut digest)?;
+    let digest = format!("{:x}", digest.finalize());
+    Ok(bundled_hashes(include_str!("../assets/bundled-ffmpeg.txt"))
+        .any(|hash| hash.eq_ignore_ascii_case(&digest)))
+}
+
+/// The ffmpeg.exe beside the app, if it came with a media bundle. Any other
+/// copy there is used only when the user picks it.
 pub fn bundled_encoder() -> Option<PathBuf> {
-    option_env!("VECTOR_PANEL_FFMPEG_SHA256")?;
-    let path = std::env::current_exe().ok()?.with_file_name("ffmpeg.exe");
-    check_ffmpeg(&path).ok()?;
-    Some(path)
+    static BUNDLED: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+        let path = adjacent_encoder()?;
+        check_encoder_path(&path).ok()?;
+        matches_bundle(&path).ok()?.then_some(path)
+    });
+    BUNDLED.clone()
 }
 
 pub enum Event {
@@ -357,7 +393,37 @@ pub enum Event {
     },
     SaveFailed(String),
     StorageWarning(String),
+    AudioWarning(String),
 }
+
+/// Why a capture ended with an error. Other errors from starting up, and from an
+/// encoder that never produced video, have none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Stopped by hand, even if something failed afterwards.
+    Stopped,
+    /// Windows interrupted the display, which is still connected.
+    Display,
+    /// The window was minimized, resized or closed, perhaps before the first frame.
+    Window,
+    Failed,
+}
+
+impl End {
+    pub fn of(error: &anyhow::Error) -> Option<Self> {
+        error.downcast_ref::<Ended>().map(|ended| ended.0)
+    }
+}
+
+#[derive(Debug)]
+struct Ended(End, String);
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for Ended {}
 
 enum Action {
     Change(Mode),
@@ -376,12 +442,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(options: Options, mode: Mode) -> Result<Self> {
-        Self::launch(options, mode, Source::Primary)
+    pub fn start(options: Options, mode: Mode, muted: bool) -> Result<Self> {
+        Self::launch(options, mode, Source::Primary, muted)
     }
 
-    fn launch(mut options: Options, mode: Mode, source: Source) -> Result<Self> {
+    fn launch(mut options: Options, mode: Mode, source: Source, muted: bool) -> Result<Self> {
         options.validate_values()?;
+        check_folder(&options.folder)?;
         hdr::validate(&options)?;
         if options.window_only {
             options
@@ -398,7 +465,8 @@ impl Session {
         }
         let (actions, requests) = mpsc::channel();
         let (notify, events) = mpsc::channel();
-        let mic_muted = Arc::new(AtomicBool::new(false));
+        // A restarted session must already be muted before its first audio packet.
+        let mic_muted = Arc::new(AtomicBool::new(muted));
         let mute = mic_muted.clone();
         let worker = thread::Builder::new()
             .name("video-capture".into())
@@ -461,7 +529,11 @@ enum Source {
 }
 
 pub(crate) fn output(dir: &Path, name: &str) -> Result<PathBuf> {
-    let date = chrono::Local::now().format("%Y-%m-%d %H-%M-%S");
+    output_at(dir, name, chrono::Local::now())
+}
+
+fn output_at(dir: &Path, name: &str, date: chrono::DateTime<chrono::Local>) -> Result<PathBuf> {
+    let date = date.format("%Y-%m-%d %H-%M-%S");
     let suffix =
         getrandom::u32().map_err(|e| anyhow::anyhow!("Cannot choose a unique filename. {e}"))?;
     Ok(dir.join(format!("{name} {date} {suffix:08x}.mkv")))
@@ -496,7 +568,8 @@ fn capture(
         "The selected folder has too little free space for this capture."
     );
     // The child must be dropped before either producer to unblock pipe writes on failure.
-    let gpu_window = video::gpu_window(options, ffmpeg)?;
+    let lost = |error| window_lost(options, error);
+    let gpu_window = video::gpu_window(options, ffmpeg).map_err(lost)?;
     let mut window = options
         .window
         .clone()
@@ -510,35 +583,32 @@ fn capture(
                 options.hdr,
             )
         })
-        .transpose()?;
+        .transpose()
+        .map_err(lost)?;
     let mut audio = (options.playback() || options.mic.enabled)
-        .then(|| audio::Audio::prepare(source, options, mic_muted))
+        .then(|| audio::Audio::prepare(source, options, mic_muted, events.clone()))
         .transpose()?;
     let (mut cmd, target) = video::input(
         options,
         ffmpeg,
         source,
-        audio.as_ref().map(|a| a.format),
+        audio.as_mut(),
         window.as_ref(),
         gpu_window,
-    )?;
+    )
+    .map_err(lost)?;
     let mut buffer = replay::Buffer::configure(&mut cmd, options, budget, mode)?;
     if let Some(target) = &options.window {
-        target.before_start()?;
+        target.before_start().map_err(lost)?;
     }
     let mut child = Process::spawn(&mut cmd, dir)?;
     if let Some(feed) = &mut window {
-        feed.start(child.process.id())
-            .with_context(|| format!("Cannot start window capture. {}", child.diagnostic()))?;
+        feed.start(&child.job)
+            .with_context(|| format!("Cannot start window capture. {}", child.diagnostic()))
+            .map_err(lost)?;
     }
     if let Some(audio) = &mut audio {
-        audio.connect(
-            child
-                .process
-                .stdin
-                .take()
-                .context("Missing FFmpeg audio input")?,
-        )?;
+        audio.connect(&mut child)?;
     }
     let stop = (source == Source::Primary).then(Hotkey::stop).flatten();
     let mut save = (source == Source::Primary && mode.replaying())
@@ -552,6 +622,7 @@ fn capture(
     let mut stopping = None;
     let mut check = Instant::now();
     let mut warning: Option<String> = None;
+    let mut end = None;
     loop {
         if let Some(exit) = child.process.try_wait()? {
             // Even after device loss, salvage all closed segments.
@@ -561,13 +632,26 @@ fn capture(
                     if gpu_window.is_some()
                         && options.window.as_ref().is_some_and(|t| t.check().is_err())
                     {
+                        end.get_or_insert(End::Window);
                         "Window capture stopped. The selected window is no longer available.".into()
+                    } else if stopping.is_none()
+                        && buffer.has_video()
+                        && target.as_ref().is_some_and(|t| t.connected(options))
+                    {
+                        end = Some(End::Display);
+                        "Display capture was interrupted. A UAC prompt, the lock screen or a display mode change can cause this.".into()
                     } else {
                         format!("FFmpeg stopped. {}", child.diagnostic())
                     },
                 );
             }
-            return finish_result(finished, warning);
+            // The shortcut may have been pressed while the files were finished.
+            while let Some(action) = Hotkey::poll(stop.as_ref(), save.as_ref()) {
+                if matches!(action, Action::Stop) {
+                    end = Some(End::Stopped);
+                }
+            }
+            return end_result(finished, warning, end);
         }
         let delay = if buffer.copying() { 2 } else { 60 };
         let mut timeout = Duration::from_millis(delay);
@@ -576,10 +660,22 @@ fn capture(
         {
             timeout = timeout.min(feed.wait());
         }
-        let request = match requests.recv_timeout(timeout) {
+        let received = if stopping.is_none() && window.is_some() {
+            // A channel timeout can overshoot by a 15.6 ms system tick, which is
+            // too coarse to pace frames. Sleep uses a high-resolution timer.
+            thread::sleep(timeout);
+            requests
+                .try_recv()
+                .map_err(|e| e == mpsc::TryRecvError::Disconnected)
+        } else {
+            requests
+                .recv_timeout(timeout)
+                .map_err(|e| e == mpsc::RecvTimeoutError::Disconnected)
+        };
+        let request = match received {
             Ok(action) => Some(action),
-            Err(mpsc::RecvTimeoutError::Timeout) => Hotkey::poll(stop.as_ref(), save.as_ref()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Action::Stop),
+            Err(false) => Hotkey::poll(stop.as_ref(), save.as_ref()),
+            Err(true) => Some(Action::Stop),
         };
         if stopping.is_none()
             && let Some(reason) = audio.as_mut().and_then(audio::Audio::failure)
@@ -592,6 +688,11 @@ fn capture(
             && let Some(feed) = &mut window
             && let Err(error) = feed.tick()
         {
+            if error.is::<window::Resized>()
+                || options.window.as_ref().is_some_and(|t| t.check().is_err())
+            {
+                end = Some(End::Window);
+            }
             warning = Some(format!("Window capture stopped. {error:#}"));
         }
         if stopping.is_none()
@@ -599,14 +700,18 @@ fn capture(
             && let Some(target) = options.window.as_ref()
             && let Err(error) = target.check()
         {
+            end = Some(End::Window);
             warning = Some(format!("Window capture stopped. {error:#}"));
         }
         if check.elapsed() >= Duration::from_secs(1) {
             check = Instant::now();
-            if !matches!(free_bytes(dir), Ok(bytes) if bytes > DISK_RESERVE + buffer.reserved()) {
+            if !matches!(free_bytes(dir), Ok(bytes) if bytes > DISK_RESERVE + buffer.unwritten()) {
                 warning =
                     Some("Capture stopped because the video drive is full or unavailable.".into());
-            } else if target.as_ref().is_some_and(|t| !t.unchanged(options)) {
+            } else if let Some(target) = target.as_ref().filter(|t| !t.unchanged(options)) {
+                if end.is_none() && target.connected(options) {
+                    end = Some(End::Display);
+                }
                 warning = Some(
                     "Capture stopped because the selected display changed or disconnected.".into(),
                 );
@@ -626,9 +731,12 @@ fn capture(
             // The ring must survive until the writer exits.
             buffer.cancel();
         }
-        if stopping.is_none()
-            && (matches!(request, Some(Action::Stop | Action::Close)) || warning.is_some())
-        {
+        if matches!(request, Some(Action::Stop | Action::Close)) {
+            // Also when the source was just lost and capture is already stopping.
+            end = Some(End::Stopped);
+        }
+        if stopping.is_none() && (end == Some(End::Stopped) || warning.is_some()) {
+            end.get_or_insert(End::Failed);
             if let Some(audio) = &audio {
                 audio.stop();
             }
@@ -659,7 +767,7 @@ fn capture(
                 Err(error) if was_recording && !buffer.recording() => {
                     // The transition already handed off our recording. Do not
                     // keep the UI claiming it is still collecting frames.
-                    warning = Some(format!("Could not finalize recording. {error:#}"));
+                    warning = Some(format!("Could not finalise recording. {error:#}"));
                 }
                 Err(error) => {
                     let _ = events.send(Event::ChangeFailed(format!("{error:#}")));
@@ -677,6 +785,27 @@ fn capture(
             bail!("FFmpeg did not finish in time. Check the recording before using it.");
         }
     }
+}
+
+fn window_lost(options: &Options, error: anyhow::Error) -> anyhow::Error {
+    let window = options.window.as_ref();
+    if error.is::<window::Resized>() || window.is_some_and(|t| t.check().is_err()) {
+        Ended(End::Window, format!("{error:#}")).into()
+    } else {
+        error
+    }
+}
+
+fn end_result(finished: Result<()>, warning: Option<String>, end: Option<End>) -> Result<()> {
+    // A video that could not be saved needs the user, not another capture.
+    let end = match end {
+        Some(End::Display | End::Window) if finished.is_err() => Some(End::Failed),
+        end => end,
+    };
+    finish_result(finished, warning).map_err(|error| match end {
+        Some(end) => Ended(end, format!("{error:#}")).into(),
+        None => error,
+    })
 }
 
 fn finish_result(finished: Result<()>, warning: Option<String>) -> Result<()> {

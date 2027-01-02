@@ -246,7 +246,7 @@ impl Editor {
         self.texture.as_ref()
     }
 
-    pub fn controls(&mut self, ui: &mut Ui) -> Option<Edit> {
+    pub fn controls(&mut self, ui: &mut Ui, can_save: bool) -> Option<Edit> {
         let size = self.source.as_ref()?.source_size;
         let (w, h) = (size.x as u32, size.y as u32);
         let old = self.edit;
@@ -346,7 +346,7 @@ impl Editor {
             .region(w, h)
             .is_some_and(|r| r.width != w || r.height != h);
         ui.add_enabled_ui(
-            self.edit.upscale || cropped || self.edit.color != Adjustments::default(),
+            can_save && (self.edit.upscale || cropped || self.edit.color != Adjustments::default()),
             |ui| primary(ui, "Save PNG copy").clicked(),
         )
         .inner
@@ -464,7 +464,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    assert!(editor.controls(ui).is_none());
+                    assert!(editor.controls(ui, true).is_none());
                     assert!(
                         ui.min_rect().width() <= width + 1.,
                         "{width} / {:?}",

@@ -36,6 +36,7 @@ impl Session {
         }
         let bytes = serde_json::to_vec(request)?;
         ensure!(bytes.len() <= LIMIT, "Review request too large");
+        keep_own_pipes();
         let mut viewer = Command::new(env::current_exe()?)
             .arg("--review-stdin")
             .stdin(Stdio::piped())
@@ -53,6 +54,22 @@ impl Session {
         Ok(
             json!({"status":"review_requested","message":"Only a person in the VectorPanel window can approve this. Check the settings again afterwards."}),
         )
+    }
+}
+
+/// A child inherits every inheritable handle. The review window would hold the
+/// caller's pipe open, and the caller would wait until that window closes.
+fn keep_own_pipes() {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        System::Console::*,
+    };
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: this only changes a flag on our own handles. It fails
+        // harmlessly for a missing one.
+        unsafe {
+            SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0);
+        }
     }
 }
 

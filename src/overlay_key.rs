@@ -1,6 +1,7 @@
 //! Independent opt-in shortcuts. Each enabled chord owns a sleeping Windows queue.
 //! Disabling one drops its pending press and releases only that registration.
 mod chord;
+mod elevation;
 pub mod game;
 use crate::widgets;
 use anyhow::{Context, Result};
@@ -12,20 +13,23 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HWND, WAIT_OBJECT_0},
-    System::Threading::{CreateEventW, INFINITE, SetEvent},
+    System::{
+        SystemInformation::GetTickCount64,
+        Threading::{CreateEventW, INFINITE, SetEvent},
+    },
     UI::{
         Input::{
-            GetCurrentInputMessageSource, IMO_INJECTED, INPUT_MESSAGE_SOURCE,
+            GetCurrentInputMessageSource, IMO_HARDWARE, IMO_INJECTED, INPUT_MESSAGE_SOURCE,
             KeyboardAndMouse::{
-                GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-                UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+                GetAsyncKeyState, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+                RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
             },
         },
         WindowsAndMessaging::{
@@ -34,6 +38,21 @@ use windows_sys::Win32::{
         },
     },
 };
+
+// A press the UI could not handle in time must not act later.
+const MAX_DELAY_MS: u64 = 1500;
+
+fn now() -> u64 {
+    // SAFETY: no pointers or external preconditions.
+    unsafe { GetTickCount64() }
+}
+
+// MSG.time wraps after about 49 days. Count any delay in the worker queue
+// against the same deadline as time spent waiting for the UI thread.
+fn press_time(tick: u64, stamp: u32) -> Option<u64> {
+    let age = u64::from((tick as u32).wrapping_sub(stamp));
+    (age <= MAX_DELAY_MS).then(|| tick.saturating_sub(age))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Action {
@@ -61,12 +80,7 @@ fn matches_press(
     down: impl Fn(u16) -> bool,
 ) -> bool {
     let modifiers = chord.modifiers.mask();
-    !injected
-        && msg.hwnd.is_null()
-        && msg.message == WM_HOTKEY
-        && msg.wParam == id as usize
-        && (msg.lParam as usize & !(MOD_NOREPEAT as usize))
-            == ((usize::from(chord.key) << 16) | modifiers as usize)
+    matches_message(msg, id, chord, injected)
         && down(chord.key)
         && down(VK_MENU) == (modifiers & MOD_ALT != 0)
         && down(VK_CONTROL) == (modifiers & MOD_CONTROL != 0)
@@ -75,15 +89,55 @@ fn matches_press(
         && !down(VK_RWIN)
 }
 
-fn verified(msg: &MSG, id: i32, chord: Chord) -> bool {
+fn matches_message(msg: &MSG, id: i32, chord: Chord, injected: bool) -> bool {
+    !injected
+        && msg.hwnd.is_null()
+        && msg.message == WM_HOTKEY
+        && msg.wParam == id as usize
+        && (msg.lParam as usize & !(MOD_NOREPEAT as usize))
+            == ((usize::from(chord.key) << 16) | chord.modifiers.mask() as usize)
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Verification {
+    Ignore,
+    Confirmed,
+    Unconfirmed,
+}
+
+fn verify(msg: &MSG, id: i32, chord: Chord) -> Verification {
     let mut source = INPUT_MESSAGE_SOURCE::default();
     // SAFETY: source is writable. Only check the active chord in direct response
     // to a matching message. Never sample keys on a timer or use the sticky bit.
-    let injected = unsafe { GetCurrentInputMessageSource(&mut source) } != 0
-        && source.originId == IMO_INJECTED;
-    matches_press(msg, id, chord, injected, |key| unsafe {
+    let known = unsafe { GetCurrentInputMessageSource(&mut source) } != 0;
+    let injected = known && source.originId == IMO_INJECTED;
+    if !matches_message(msg, id, chord, injected) {
+        return Verification::Ignore;
+    }
+    if matches_press(msg, id, chord, injected, |key| unsafe {
         GetAsyncKeyState(i32::from(key)) < 0
-    })
+    }) {
+        return Verification::Confirmed;
+    }
+    if !elevation::foreground_outranks_us() {
+        return Verification::Ignore;
+    }
+    // An elevated game can hide asynchronous key state. Require Windows to
+    // corroborate the registered message, either by hardware origin or by
+    // the keyboard state associated with this worker's message queue.
+    if (known && source.originId == IMO_HARDWARE)
+        || matches_press(msg, id, chord, injected, |key| unsafe {
+            GetKeyState(i32::from(key)) < 0
+        })
+    {
+        Verification::Confirmed
+    } else {
+        Verification::Unconfirmed
+    }
+}
+
+fn verified(msg: &MSG, id: i32, chord: Chord) -> bool {
+    verify(msg, id, chord) == Verification::Confirmed
 }
 
 // Like rustcap's Hotkey guard, this never leaves the owning worker.
@@ -96,8 +150,25 @@ impl Drop for Registration {
     }
 }
 
+// The time of the newest unhandled press, or 0.
+#[derive(Default)]
+struct Pending(AtomicU64);
+
+impl Pending {
+    /// True when the UI has to be woken for this press.
+    fn set(&self, tick: u64) -> bool {
+        self.0.swap(tick.max(1), Ordering::AcqRel) == 0
+    }
+
+    fn take(&self, tick: impl FnOnce() -> u64) -> bool {
+        let time = self.0.swap(0, Ordering::AcqRel);
+        time != 0 && tick().saturating_sub(time) <= MAX_DELAY_MS
+    }
+}
+
 pub struct Shortcut {
-    pending: Arc<AtomicBool>,
+    pending: Arc<Pending>,
+    unconfirmed: Arc<Pending>,
     stop: Arc<OwnedHandle>,
     worker: Option<JoinHandle<()>>,
 }
@@ -138,8 +209,10 @@ impl Shortcut {
         }
         let stop = Arc::new(unsafe { OwnedHandle::from_raw_handle(event) });
         let signal = stop.clone();
-        let pending = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(Pending::default());
         let flag = pending.clone();
+        let unconfirmed = Arc::new(Pending::default());
+        let warning = unconfirmed.clone();
         let ctx = ctx.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -180,12 +253,18 @@ impl Shortcut {
                             break;
                         }
                         // SAFETY: only inspect this worker's own thread messages.
-                        if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0
-                            || !verified(&msg, id, chord)
-                        {
+                        if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0 {
                             continue;
                         }
-                        if !flag.swap(true, Ordering::AcqRel) {
+                        let Some(pressed) = press_time(now(), msg.time) else {
+                            continue;
+                        };
+                        let event = match verify(&msg, id, chord) {
+                            Verification::Confirmed => &flag,
+                            Verification::Unconfirmed => &warning,
+                            Verification::Ignore => continue,
+                        };
+                        if event.set(pressed) {
                             wake(&ctx, hwnd);
                         }
                     }
@@ -193,6 +272,7 @@ impl Shortcut {
             })?;
         let this = Self {
             pending,
+            unconfirmed,
             stop,
             worker: Some(worker),
         };
@@ -207,7 +287,11 @@ impl Shortcut {
     }
 
     pub fn pressed(&self) -> bool {
-        self.registered() && self.pending.swap(false, Ordering::AcqRel)
+        self.registered() && self.pending.take(now)
+    }
+
+    pub fn unconfirmed(&self) -> bool {
+        self.registered() && self.unconfirmed.take(now)
     }
 }
 

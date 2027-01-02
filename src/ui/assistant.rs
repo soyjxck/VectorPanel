@@ -25,6 +25,17 @@ fn local_name(model: &str) -> bool {
         && !name.starts_with("ollama.com/")
 }
 
+/// Why `model` can't be asked. `ask` refuses the same names.
+fn model_problem(model: &str) -> Option<&'static str> {
+    if local_name(model) {
+        None
+    } else if model.trim().is_empty() {
+        Some("Choose a local model first.")
+    } else {
+        Some("Cloud models aren’t supported.")
+    }
+}
+
 fn installed(port: u16) -> Result<Vec<String>> {
     let request = reqwest::blocking::Client::builder()
         .no_proxy()
@@ -54,6 +65,15 @@ fn installed(port: u16) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn send_error(error: reqwest::Error) -> anyhow::Error {
+    let advice = if error.is_timeout() && !error.is_connect() {
+        "The model took too long to answer. Try again or choose a smaller model."
+    } else {
+        "Start Ollama on this PC and check the local model name."
+    };
+    anyhow::Error::new(error).context(advice)
+}
+
 fn ask(port: u16, model: &str, question: &str, stats: Value, mode: &str) -> Result<String> {
     ensure!(local_name(model), "Choose a local Ollama model.");
     let instructions = "You are VectorPanel's gaming assistant. Answer the player's question briefly. Measurements are a single snapshot. Null means unavailable. DLSS evaluation flags are driver feedback. Frame generation count is a target, not delivered frames. Distinguish measured data from hypotheses. You cannot change settings or perform actions. For controls, use Recording, Instant replay, Gallery, Game filters, Performance or Broadcast in Alt+Z.";
@@ -65,13 +85,15 @@ fn ask(port: u16, model: &str, question: &str, stats: Value, mode: &str) -> Resu
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(80))
+        // The reply arrives only once it is complete. A model that has to load
+        // from disk or run on the CPU can need minutes.
+        .timeout(Duration::from_secs(180))
         .build()?;
     let response = client
         .post(format!("http://127.0.0.1:{port}/api/chat"))
         .json(&prompt)
         .send()
-        .context("Start Ollama on this PC and check the local model name.")?;
+        .map_err(send_error)?;
     let code = response.status();
     let mut body = Vec::new();
     response.take(256 * 1024 + 1).read_to_end(&mut body)?;
@@ -92,6 +114,7 @@ fn ask(port: u16, model: &str, question: &str, stats: Value, mode: &str) -> Resu
 
 impl App {
     pub(super) fn assistant_panel(&mut self, ui: &mut Ui) {
+        self.wake_statistics(ui.ctx());
         let panel = &mut self.assistant;
         if let Some(job) = panel.pending.take_if(|job| job.is_finished()) {
             panel.reply = Some(
@@ -100,7 +123,7 @@ impl App {
             );
         }
         ui.label(heading("Ask about performance", 17.));
-        ui.label(note("Enter an installed local Ollama model. Ask sends the question, available HUD readings and capture mode to Ollama on this PC."));
+        ui.label(note("Enter an installed local Ollama model. Ask sends the question, current GPU, CPU and game readings and capture mode to Ollama on this PC."));
         if let Some(worker) = panel.discovery.take_if(|w| w.is_finished()) {
             match worker
                 .join()
@@ -137,9 +160,12 @@ impl App {
                     });
             }
         });
-        if let Some(error) = &panel.discovery_error {
-            status(ui, error, Tone::Warning);
-        }
+        // Always present, so a message doesn't change the text fields' ids.
+        ui.scope(|ui| {
+            if let Some(error) = &panel.discovery_error {
+                status(ui, error, Tone::Warning);
+            }
+        });
         let model_edit = ui.add(
             TextEdit::singleline(model)
                 .char_limit(128)
@@ -174,8 +200,13 @@ impl App {
                     .desired_width(ui.available_width())
                     .desired_rows(3),
             );
+            if let Some(text) = self.performance.missing_frames() {
+                ui.label(note(text));
+            }
             let model = self.driver.app.assistant_model.trim().to_owned();
-            let ready = !panel.draft.trim().is_empty() && local_name(&model);
+            let asked = !panel.draft.trim().is_empty();
+            let problem = model_problem(&model);
+            let ready = asked && problem.is_none();
             if ui
                 .add_enabled_ui(ready, |ui| primary(ui, "Ask"))
                 .inner
@@ -194,6 +225,9 @@ impl App {
                 }));
                 panel.reply = None;
                 ui.ctx().request_repaint();
+            }
+            if asked && let Some(problem) = problem {
+                ui.label(note(problem));
             }
         }
         if let Some(result) = &panel.reply {
@@ -222,6 +256,12 @@ mod tests {
         assert!(!local_name("Model:Cloud"));
         assert!(!local_name("gpt-oss:120b-cloud "));
         assert!(!local_name("https://example.com/model"));
+        assert!(model_problem("qwen2.5:0.5b").is_none());
+        assert_eq!(model_problem(" "), Some("Choose a local model first."));
+        assert_eq!(
+            model_problem("gpt-oss:120b-cloud"),
+            Some("Cloud models aren’t supported.")
+        );
     }
 
     #[test]
@@ -241,6 +281,20 @@ mod tests {
             reply.contains("73"),
             "Expected the synthetic FPS in the reply. Received {reply:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_model_is_not_reported_as_a_stopped_service() -> Result<()> {
+        let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let error = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(300))
+            .build()?
+            .get(format!("http://{}/", server.local_addr()?))
+            .send()
+            .unwrap_err();
+        assert!(send_error(error).to_string().contains("too long"));
         Ok(())
     }
 

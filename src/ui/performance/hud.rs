@@ -179,7 +179,18 @@ impl Default for Layout {
 }
 
 impl Layout {
-    pub(super) fn controls(&mut self, ui: &mut Ui, screens: &Screens) {
+    /// Only sizes, spacing or colours differ. These change at every step of a
+    /// drag.
+    pub(super) fn restyled(&self, before: &Self) -> bool {
+        *self != *before
+            && *before
+                == Self {
+                    appearance: before.appearance,
+                    ..self.clone()
+                }
+    }
+
+    pub(super) fn controls(&mut self, ui: &mut Ui, screens: &Screens, cpu_sensors: bool) {
         card(ui)
             .inner_margin(Margin::symmetric(18, 10))
             .show(ui, |ui| {
@@ -197,7 +208,7 @@ impl Layout {
                     ui.checkbox(&mut self.graph, "History graph").on_hover_text(
                         "Shows frame time if selected and live, otherwise GPU usage when enabled.",
                     );
-                    if flat(ui, "Reset").clicked() {
+                    if flat_twice(ui, "Reset overlay", "Reset all overlay options?") {
                         *self = Self::default();
                     }
                 });
@@ -224,6 +235,12 @@ impl Layout {
                         ui.checkbox(show, name);
                     }
                 });
+                let [.., temperature, power] = self.system;
+                if (temperature || power) && !cpu_sensors {
+                    ui.label(note(
+                        "CPU temperature and power need Read RustBurner CPU sensors below.",
+                    ));
+                }
                 self.appearance.controls(ui);
                 ui.label(note("Native integrations show the first eight readings."));
             });
@@ -405,7 +422,7 @@ impl Contents {
 impl State {
     pub(in crate::ui) fn write_game_stats(&self, pid: u32, out: &mut crate::game_overlay::Frame) {
         use crate::game_overlay as wire;
-        if !self.overlay || !self.game_hud() {
+        if !self.overlay || self.beside_game {
             return;
         }
         // A monitor may be attached to another process. Never label that
@@ -448,7 +465,7 @@ impl State {
         )
     }
 
-    pub(super) fn viewport(&mut self, ctx: &Context) {
+    pub(super) fn viewport(&mut self, ctx: &Context, hide: bool) {
         let Some(contents) = self.overlay_contents() else {
             return;
         };
@@ -475,6 +492,7 @@ impl State {
             .with_transparent(true)
             .with_position(origin / (current * ctx.zoom_factor()))
             .with_inner_size(size)
+            .with_capture_excluded(hide)
             .with_always_on_top()
             .with_active(false)
             .with_taskbar(false)
@@ -524,10 +542,25 @@ mod tests {
             frame.flags,
             wire::HUD | wire::LOCAL_FPS | wire::RIGHT | wire::BOTTOM
         );
-        s.hud.frames[0] = false;
+        s.beside_game = true;
         let mut frame = wire::Frame::default();
         s.write_game_stats(42, &mut frame);
         assert_eq!(frame.flags, 0);
+        s.beside_game = false;
+        s.hud.frames[0] = false;
+        s.write_game_stats(42, &mut frame);
+        assert_eq!(frame.flags, 0);
+    }
+
+    #[test]
+    fn only_style_changes_wait_for_the_end_of_a_drag() {
+        let before = Layout::default();
+        let mut after = before.clone();
+        assert!(!after.restyled(&before));
+        after.appearance.accent[0] ^= 1;
+        assert!(after.restyled(&before));
+        after.graph = !after.graph;
+        assert!(!after.restyled(&before));
     }
 
     #[test]
@@ -535,7 +568,11 @@ mod tests {
         let ctx = Context::default();
         install(&ctx);
         let mut state = State::default();
-        for width in [285., 300., 410., 800.] {
+        let widths = [285., 300., 410., 800.];
+        // Following hides the PresentMon path, the game picker and its buttons.
+        for (width, follow) in widths.into_iter().flat_map(|w| [(w, true), (w, false)]) {
+            state.game.automatic = follow;
+            state.hud.system = [follow; 5];
             state.hud.display = (width == 300.).then(|| "missing".to_owned());
             state.game.path = Some(std::path::PathBuf::from(
                 r"F:\Games\PresentMon\A folder with a very long name\PresentMon-2.5.1-x64.exe",

@@ -135,6 +135,7 @@ impl<'a> Ini<'a> {
             .collect();
         Some(Mapping {
             current: current.to_owned(),
+            target: target.to_owned(),
             edits,
         })
     }

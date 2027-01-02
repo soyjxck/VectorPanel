@@ -6,16 +6,11 @@ mod scaling;
 mod sync;
 mod windows;
 
-use crate::display::Lease;
+use crate::display::Preview;
 use anyhow::{Context, Result, ensure};
 pub use calibration::{Calibration, Levels};
 pub use custom::{CustomMode, Timing, check_timing};
 pub use scaling::{Scaling, ScalingState};
-use std::{
-    sync::mpsc,
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
-};
 pub use sync::AdaptiveSync;
 pub use windows::Signal;
 
@@ -132,92 +127,37 @@ pub fn make_primary(rects: &mut [Region], index: usize) -> Result<()> {
     Ok(())
 }
 
-const TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Keep the reservation and the native API call sequence on one worker.
-pub struct Preview {
-    pub until: Instant,
-    decision: Option<mpsc::Sender<bool>>,
-    worker: Option<JoinHandle<Result<bool>>>,
-}
-
 impl Preview {
     pub fn layout(screens: Vec<Monitor>, rects: Vec<Region>) -> Result<Self> {
-        Self::start(move || windows::trial(screens, rects))
+        Self::trial(move || windows::trial(screens, rects))
     }
 
     pub fn custom(screen: Monitor, mode: CustomMode) -> Result<Self> {
-        Self::start(move || custom::trial(screen, mode))
+        Self::trial(move || custom::trial(screen, mode))
     }
 
     pub fn scaling(screen: Monitor, original: ScalingState, choice: Scaling) -> Result<Self> {
-        Self::start(move || scaling::trial(screen, original, choice))
+        Self::trial(move || scaling::trial(screen, original, choice))
     }
 
     pub fn calibration(state: Calibration, levels: Levels) -> Result<Self> {
-        Self::start(move || calibration::trial(state, levels))
+        Self::trial(move || calibration::trial(state, levels))
     }
 
     pub fn adaptive_sync(screen: Monitor, previous: AdaptiveSync, enabled: bool) -> Result<Self> {
-        Self::start(move || sync::trial(screen, previous, enabled))
+        Self::trial(move || sync::trial(screen, previous, enabled))
     }
 
-    fn start<F>(start: impl FnOnce() -> Result<F> + Send + 'static) -> Result<Self>
+    fn trial<F>(start: impl FnOnce() -> Result<F> + Send + 'static) -> Result<Self>
     where
         F: FnOnce(bool) -> Result<()>,
     {
-        let lease = Lease::acquire()?;
-        let (tx, rx) = mpsc::channel();
-        let (ready, started) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("layout-trial".into())
-            .spawn(move || {
-                let _reservation = lease;
-                let finish = match start() {
-                    Ok(finish) => finish,
-                    Err(err) => {
-                        let _ = ready.send(Err(err));
-                        return Ok(false);
-                    }
-                };
-                let until = Instant::now() + TIMEOUT;
-                let _ = ready.send(Ok(until));
-                let keep = decision(rx, until);
-                finish(keep)?;
-                Ok(keep)
-            })?;
-        Ok(Self {
-            until: started.recv()??,
-            decision: Some(tx),
-            worker: Some(worker),
+        Self::start("layout-trial", move |watchdog| {
+            let finish = start()?;
+            let keep = watchdog.confirm();
+            finish(keep)?;
+            Ok(keep)
         })
-    }
-
-    pub fn finish(mut self, keep: bool) -> Result<bool> {
-        let _ = self
-            .decision
-            .take()
-            .unwrap()
-            .send(keep && Instant::now() < self.until);
-        self.worker
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| anyhow::anyhow!("Display trial interrupted."))?
-    }
-}
-
-fn decision(rx: mpsc::Receiver<bool>, until: Instant) -> bool {
-    rx.recv_timeout(until.saturating_duration_since(Instant::now())) == Ok(true)
-        && Instant::now() < until
-}
-
-impl Drop for Preview {
-    fn drop(&mut self) {
-        self.decision.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -259,25 +199,5 @@ mod tests {
             layout,
             [panel(-1920, -300), panel(0, 0), panel(-3840, -400)]
         );
-    }
-
-    #[test]
-    fn confirmation_requires_explicit_yes_before_deadline() {
-        for (response, remaining, expected) in [
-            (None, 5, false),
-            (Some(true), 0, false),
-            (Some(false), 5, false),
-            (Some(true), 5, true),
-        ] {
-            let (tx, rx) = mpsc::channel();
-            if let Some(keep) = response {
-                tx.send(keep).unwrap();
-            }
-            drop(tx);
-            assert_eq!(
-                decision(rx, Instant::now() + Duration::from_secs(remaining)),
-                expected
-            );
-        }
     }
 }

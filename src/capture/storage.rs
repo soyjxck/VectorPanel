@@ -32,7 +32,7 @@ fn directory(folder: &Path, create: bool) -> Result<()> {
         if let Component::Normal(name) = component {
             ensure!(
                 !name.to_string_lossy().contains([':', '"', '\0']),
-                "Invalid capture folder."
+                "Invalid folder name."
             );
         }
     }
@@ -52,7 +52,7 @@ fn directory(folder: &Path, create: bool) -> Result<()> {
         };
         ensure!(
             meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "Choose a local capture folder without links or junctions."
+            "Choose a local folder without links or junctions."
         );
     }
     Ok(())
@@ -134,17 +134,24 @@ pub(super) struct Budget {
 
 impl Budget {
     pub fn open(opts: &Options) -> Result<Option<Self>> {
+        let budget = Self::attach(opts)?;
+        ensure!(
+            budget
+                .as_ref()
+                .is_none_or(|b| b.cleanup || b.used() < b.limit),
+            "Video storage limit reached. Move old videos or raise the limit in Capture."
+        );
+        Ok(budget)
+    }
+
+    /// Like `open`, for a finished recording that is kept even at the limit.
+    pub fn attach(opts: &Options) -> Result<Option<Self>> {
         if opts.limit_gib == 0 {
             return Ok(None);
         }
         let folder = crate::updater::data_dir()?.join("capture-storage");
         let limit = u64::from(opts.limit_gib) << 30;
-        let budget = Self::load(&opts.folder, &folder, limit, opts.cleanup)?;
-        ensure!(
-            budget.cleanup || budget.used() < limit,
-            "Video storage limit reached. Move old videos or raise the limit in Capture."
-        );
-        Ok(Some(budget))
+        Self::load(&opts.folder, &folder, limit, opts.cleanup).map(Some)
     }
 
     fn load(base: &Path, folder: &Path, limit: u64, cleanup: bool) -> Result<Self> {
@@ -160,8 +167,15 @@ impl Budget {
             .create(true)
             .truncate(false)
             .open(index.with_extension("lock"))?;
-        lock.try_lock()
-            .context("Another session is managing this folder.")?;
+        // Saving a recovered recording holds the index only for a moment.
+        let mut attempts = 0;
+        while let Err(error) = lock.try_lock() {
+            attempts += 1;
+            if attempts == 10 {
+                return Err(error).context("Another session is managing this folder.");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let mut entries: Vec<Entry> = match fs::read(&index) {
             Ok(data) => {
                 serde_json::from_slice(&data).context("Unreadable capture storage index.")?

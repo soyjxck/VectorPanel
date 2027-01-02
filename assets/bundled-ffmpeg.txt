@@ -1,0 +1,4 @@
+# SHA-256 of every ffmpeg.exe handed out in a media bundle, one per line.
+# Updates keep the old ffmpeg.exe, so never remove a line.
+# tools\package-media.ps1 adds the one it packages.
+a033e0a0a503660e23991ad66623c7d0eefd295839eae864da4522863b27ffef  # 0.13.0 through 0.15.0

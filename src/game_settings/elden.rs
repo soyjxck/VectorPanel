@@ -70,6 +70,7 @@ pub(super) fn plan(id: &str, text: &str, choices: &[(&str, &str)]) -> Result<Vec
             let wanted = options.find(|(label, _)| *label == target)?.1;
             Some(Mapping {
                 current: current.into(),
+                target: target.into(),
                 edits: (old != wanted)
                     .then(|| Edit {
                         range,

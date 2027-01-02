@@ -1,12 +1,12 @@
 //! Driver downloads have their own cache. No app updates or backups live here.
-use super::theme::*;
+use super::{picker::Picker, theme::*};
 use crate::widgets::*;
 use crate::{
     installer::{self, CachedInstaller},
     updater::{Updater, data_dir},
 };
-use anyhow::{Context as _, Result, ensure};
-use std::{fs, path::PathBuf, process::Command};
+use anyhow::{Result, ensure};
+use std::{fs, path::PathBuf};
 
 #[derive(Default)]
 pub(super) struct Downloads {
@@ -14,6 +14,7 @@ pub(super) struct Downloads {
     package: Option<PathBuf>,
     entries: Vec<CachedInstaller>,
     review: bool,
+    picker: Picker,
     message: Option<(String, Tone)>,
 }
 
@@ -32,11 +33,7 @@ fn open_folder(driver: &Updater) -> Result<()> {
         fs::create_dir_all(&folder)?;
     }
     installer::check_directory(&folder)?;
-    Command::new("explorer.exe")
-        .arg(folder)
-        .spawn()
-        .context("Could not open the download folder")?;
-    Ok(())
+    crate::explorer::open(&folder)
 }
 
 impl Downloads {
@@ -82,20 +79,24 @@ impl Downloads {
         {
             self.load(folder.clone(), driver);
         }
-        let mut action = None;
+        let mut action = self
+            .picker
+            .take()
+            .map(|dir| driver.set_download_dir(Some(dir)));
         ui.horizontal(|ui| {
             ui.label(heading("Driver download folder", 14.));
             right(ui, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
+                ui.add_enabled_ui(!busy && !self.picker.busy(), |ui| {
                     if regular(ui, "Choose folder…").clicked() {
-                        let mut dialog =
-                            rfd::FileDialog::new().set_title("Choose a driver download folder");
-                        if folder.is_dir() {
-                            dialog = dialog.set_directory(&folder);
-                        }
-                        if let Some(dir) = dialog.pick_folder() {
-                            action = Some(driver.set_download_dir(Some(dir)));
-                        }
+                        let folder = folder.clone();
+                        self.picker.open(ui.ctx(), move || {
+                            let mut dialog =
+                                rfd::FileDialog::new().set_title("Choose a driver download folder");
+                            if folder.is_dir() {
+                                dialog = dialog.set_directory(&folder);
+                            }
+                            dialog.pick_folder()
+                        });
                     }
                     if custom && flat(ui, "Use default").clicked() {
                         action = Some(driver.set_download_dir(None));

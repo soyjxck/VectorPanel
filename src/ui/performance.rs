@@ -7,7 +7,7 @@ mod hud;
 mod preferences;
 mod profiles;
 mod screens;
-use super::{App, Page, theme::*};
+use super::{App, Page, picker::Picker, theme::*};
 use crate::performance::{Action, Change, Monitor, Report, Sample, system::Readings};
 use crate::widgets::*;
 pub(super) use screens::Geometry;
@@ -31,9 +31,15 @@ pub(super) struct State {
     last: Option<Instant>,
     history: VecDeque<Sample>,
     overlay: bool,
+    /// The HUD stays on its own display while a game draws in-game.
+    beside_game: bool,
     hud: hud::Layout,
     profiles: profiles::Profiles,
+    /// The layout and the game chosen for it.
+    link: Picker<(String, String)>,
     foreground: Option<(u32, PathBuf)>,
+    /// The foreground game is in the library, not just in a game folder.
+    listed: bool,
     burner: Option<u32>,
     system: Readings,
     last_system: Option<Instant>,
@@ -41,6 +47,7 @@ pub(super) struct State {
     game: game::Panel,
     dlss: dlss::Panel,
     preferences_error: Option<String>,
+    unsaved: preferences::Unsaved,
     error: Option<String>,
     message: Option<Result<String, String>>,
     boost: Option<(String, Instant)>,
@@ -50,14 +57,41 @@ pub(super) struct State {
 }
 
 impl App {
+    /// The page stays selected and is still laid out while the window is in the
+    /// tray or minimised. Nobody can see the readings then.
+    fn page_visible(&self, ctx: &Context, page: Page) -> bool {
+        self.page == page
+            && !self.background.hidden
+            && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+    }
+
+    pub(super) fn reads_statistics(&self, ctx: &Context) -> bool {
+        self.page_visible(ctx, Page::Performance)
+            || self.preferences.shows_assistant() && self.page_visible(ctx, Page::Preferences)
+            || self.overlay.reads_statistics()
+    }
+
+    /// Start reading now if a visible page needs it and nothing has so far.
+    pub(super) fn wake_statistics(&self, ctx: &Context) {
+        if self.performance.next.is_none() && self.reads_statistics(ctx) {
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn performance_tick(&mut self, ctx: &Context) {
+        let visible = self.reads_statistics(ctx);
+        let desktop = self.overlay.desktop_allowed();
+        let in_game = self.overlay.in_game() || self.overlay.game_interrupted();
         let s = &mut self.performance;
-        let visible = self.page == Page::Performance && !self.background.hidden;
+        s.apply_picked();
+        s.save_when_due(ctx);
+        // Also while the HUD is off. A game can switch it on later in this update.
+        s.place_hud(desktop, in_game);
         let foreground = s
             .foreground
             .as_ref()
             .map(|(pid, path)| (*pid, path.as_path()));
-        s.game.tick(ctx, visible || s.overlay, foreground);
+        s.game.tick(ctx, visible || s.overlay, foreground, s.listed);
         s.dlss.tick(
             ctx,
             &s.game,
@@ -89,15 +123,17 @@ impl App {
                 .map(|next| next.saturating_duration_since(Instant::now()))
                 .unwrap_or(INTERVAL)
         });
-        if s.overlay {
-            s.screens.refresh();
-            if self.overlay.desktop_allowed() && (!self.overlay.in_game() || !s.game_hud()) {
-                s.viewport(ctx);
-            }
+        if s.overlay && desktop && (!in_game || s.beside_game) && !self.overlay.clearing_display() {
+            s.viewport(ctx, self.driver.app.hide_overlay_in_captures);
         }
     }
 
     pub(super) fn performance_page(&mut self, ui: &mut Ui) {
+        // The cards start the readings they show and ask for the next frame.
+        // Out of sight, that would undo performance_tick and never settle.
+        if !self.page_visible(ui.ctx(), Page::Performance) {
+            return;
+        }
         let s = &mut self.performance;
         title(ui, "Performance", "", |ui| {
             ui.add_enabled_ui(
@@ -217,7 +253,7 @@ impl State {
             .unwrap_or_else(|error| {
                 let mut state = Self {
                     preferences_error: Some(format!(
-                        "Cannot load performance preferences. {error:#}"
+                        "Cannot load performance preferences. Your next change keeps the old file as performance.json.bad. {error:#}"
                     )),
                     ..Self::default()
                 };
@@ -232,6 +268,16 @@ impl State {
 
     pub(super) fn tuning_busy(&self) -> bool {
         self.review.is_some() || self.writing || self.boost.is_some()
+    }
+
+    fn apply_picked(&mut self) {
+        let mut changed = self.game.picked();
+        if let Some((layout, game)) = self.link.take() {
+            changed |= self.profiles.link(layout, game);
+        }
+        if changed {
+            self.save_preferences();
+        }
     }
 
     fn game_card(&mut self, ui: &mut Ui) {
@@ -264,14 +310,27 @@ impl State {
     pub(super) fn overlay_controls(&mut self, ui: &mut Ui) {
         self.screens.refresh();
         let game = self.foreground.as_ref().map(|(_, p)| p.as_path());
-        let mut changed = self.profiles.controls(ui, game, &mut self.hud);
+        let mut changed = self
+            .profiles
+            .controls(ui, game, &mut self.hud, &mut self.link);
         let current = self.profiles.edit(game, &mut self.hud);
         let before = current.clone();
-        current.controls(ui, &self.screens);
-        changed |= *current != before;
-        changed |= self.system_controls(ui);
+        current.controls(ui, &self.screens, self.burner.is_some());
+        let mut dragged = current.restyled(&before);
+        changed |= *current != before && !dragged;
+        let burner = self.burner;
+        self.system_controls(ui);
+        if burner != self.burner {
+            let index = burner.is_some() && self.burner.is_some();
+            dragged |= index;
+            changed |= !index;
+        }
         if changed {
             self.save_preferences();
+        } else if dragged {
+            self.save_later(ui.ctx());
+        }
+        if changed || dragged {
             ui.ctx().request_repaint_of(ViewportId::ROOT);
         }
         if let Some(error) = &self.preferences_error {
@@ -279,19 +338,43 @@ impl State {
         }
     }
 
-    pub(super) fn follows_games(&self) -> bool {
-        self.game.automatic || self.dlss.follow || !self.profiles.bindings.is_empty()
+    /// Following is on by default. Watch the foreground only while the readings
+    /// are visible or recorded, so an idle app in the tray stays asleep.
+    pub(super) fn follows_games(&self, visible: bool) -> bool {
+        let frames = self.game.following();
+        let layouts = !self.profiles.bindings.is_empty();
+        (visible || self.overlay) && (frames || self.dlss.follow || layouts)
+            || frames && self.game.reports
     }
 
-    pub(super) fn matches_game(&self, key: &str) -> bool {
-        self.profiles.bindings.contains_key(key)
+    pub(super) fn linked_games(&self) -> impl Iterator<Item = &String> {
+        self.profiles.bindings.keys()
     }
 
-    pub(super) fn foreground(&mut self, game: Option<(u32, &Path)>) {
+    /// The process a report is being written for.
+    pub(super) fn reporting(&self) -> Option<u32> {
+        self.game.reporting()
+    }
+
+    pub(super) fn foreground(&mut self, game: Option<(u32, &Path)>, listed: bool) {
+        self.listed = listed;
         if self.foreground.as_ref().map(|(pid, p)| (*pid, p.as_path())) != game {
             self.foreground = game.map(|(pid, p)| (pid, p.to_owned()));
             self.dlss.foreground =
                 game.and_then(|(pid, p)| crate::performance::frames::Game::known(pid, p));
+        }
+    }
+
+    /// Why the Assistant has no frame rate.
+    pub(super) fn missing_frames(&self) -> Option<&'static str> {
+        if self.game.readings().is_some() {
+            None
+        } else if self.game.monitoring() {
+            Some("No recent frames from the monitored game. Return to the game to measure its FPS.")
+        } else if self.game.following() {
+            Some("No FPS reading yet. It starts when a recognised game runs.")
+        } else {
+            Some("No FPS reading. Start game monitoring in Performance.")
         }
     }
 
@@ -340,7 +423,7 @@ impl State {
             .map(|_| &self.system)
     }
 
-    fn system_controls(&mut self, ui: &mut Ui) -> bool {
+    fn system_controls(&mut self, ui: &mut Ui) {
         let previous = self.burner;
         card(ui)
             .inner_margin(Margin::symmetric(18, 10))
@@ -383,9 +466,7 @@ impl State {
             self.next = None;
             self.system.power = None;
             self.system.temperature = None;
-            return true;
         }
-        false
     }
 
     pub(super) fn primary_display(&mut self) -> Geometry {
@@ -413,9 +494,18 @@ impl State {
         self.overlay
     }
 
-    pub(super) fn game_hud(&self) -> bool {
+    fn place_hud(&mut self, desktop: bool, in_game: bool) {
+        self.beside_game = desktop && in_game && {
+            self.screens.refresh();
+            !self.hud_covers_game()
+        };
+    }
+
+    fn hud_covers_game(&self) -> bool {
         self.screens
-            .on_primary(self.active_hud().display.as_deref())
+            .covers_game(self.active_hud().display.as_deref(), || {
+                Geometry::foreground().map(|game| game.pixels)
+            })
     }
 
     pub(super) fn toggle_overlay(&mut self) {
@@ -583,6 +673,7 @@ impl State {
                         });
                     });
                 });
+                rights(ui);
             });
     }
 
@@ -598,6 +689,10 @@ impl State {
                             self.request(Some(Change::new(board, Action::Automatic)));
                         }
                         ui.label(note(format!("{} s remaining", deadline.saturating_duration_since(Instant::now()).as_secs())));
+                    } else if board.boost_left {
+                        if ui.add_enabled_ui(!self.reading, |ui| regular(ui, "Restore automatic control")).inner.clicked() {
+                            self.request(Some(Change::new(board, Action::Automatic)));
+                        }
                     } else if board.automatic_fans == Some(true) && regular(ui, "Boost for 30 seconds").clicked() {
                         self.review = Some(Change::new(board, Action::Boost { fans: board.fan_percent.len() }));
                     }
@@ -605,11 +700,15 @@ impl State {
             });
             let label = match (self.boost.is_some(),board.automatic_fans) {
                 (true,_) => "All fans requested at 100%. VectorPanel restores automatic control after the timer or on normal exit.",
+                _ if board.boost_left => "VectorPanel closed before it could end its last boost. Fans are still at 100%.",
                 (_,Some(true)) => "Automatic control is active. A temporary boost runs every fan at 100%.",
                 (_,Some(false)) => "A fan is already under manual control. Restore automatic control in the other tool first.",
                 (_,None) => "This GPU or driver does not report support for a verified full-speed boost.",
             };
             ui.label(note(label));
+            if self.boost.is_none() && board.automatic_fans == Some(true) {
+                rights(ui);
+            }
         });
     }
 
@@ -674,6 +773,12 @@ impl State {
     }
 }
 
+fn rights(ui: &mut Ui) {
+    if !crate::performance::elevated() {
+        ui.label(note("NVIDIA normally requires administrator rights for this change. VectorPanel is running without them, so the driver may refuse."));
+    }
+}
+
 fn watts(mw: u32) -> String {
     format!("{} W", mw as f64 / 1000.)
 }
@@ -735,11 +840,45 @@ mod tests {
     }
 
     #[test]
+    fn following_waits_until_statistics_are_visible_or_recorded() {
+        let mut state = State::default();
+        assert!(!state.follows_games(false));
+        // DLSS feedback doesn't need PresentMon.
+        assert!(state.follows_games(true) && !state.game.following());
+        state.game.path = Some("PresentMon-2.5.1-x64.exe".into());
+        assert!(state.game.following() && !state.follows_games(false));
+        state.toggle_overlay();
+        assert!(state.follows_games(false));
+        state.toggle_overlay();
+        state.game.reports = true;
+        assert!(state.follows_games(false));
+        state.game.automatic = false;
+        state.dlss.follow = false;
+        assert!(!state.follows_games(false) && !state.follows_games(true));
+    }
+
+    #[test]
+    fn the_assistant_says_why_it_has_no_frame_rate() {
+        let mut state = State::default();
+        assert!(state.missing_frames().unwrap().contains("Performance"));
+        state.game.path = Some("PresentMon-2.5.1-x64.exe".into());
+        assert!(state.missing_frames().unwrap().contains("recognised game"));
+        // Monitoring without recent frames, followed or started by hand.
+        let exe = std::env::current_exe().unwrap();
+        let game = crate::performance::frames::Game::known(std::process::id(), &exe).unwrap();
+        // The worker refuses a relative path before it starts anything.
+        state.game.start("missing.exe".into(), game, false);
+        assert!(state.missing_frames().unwrap().contains("Return to"));
+        state.game.automatic = false;
+        assert!(state.missing_frames().unwrap().contains("Return to"));
+    }
+
+    #[test]
     fn overlay_is_a_pass_through_window_without_focus_or_taskbar_presence() {
         let ctx = Context::default();
         let mut state = State::default();
         state.accept(report("GPU-A"));
-        let output = ctx.run(Default::default(), |ctx| state.viewport(ctx));
+        let output = ctx.run(Default::default(), |ctx| state.viewport(ctx, false));
         let id = ViewportId::from_hash_of("vectorpanel-performance-overlay");
         let viewport = &output.viewport_output[&id];
         assert!(viewport.class == ViewportClass::Deferred);
@@ -751,7 +890,7 @@ mod tests {
             Some(WindowLevel::AlwaysOnTop)
         );
         state.fail("No sensors".into());
-        let output = ctx.run(Default::default(), |ctx| state.viewport(ctx));
+        let output = ctx.run(Default::default(), |ctx| state.viewport(ctx, false));
         assert!(!output.viewport_output.contains_key(&id));
     }
 }

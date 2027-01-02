@@ -2,8 +2,8 @@
 //! the same verified, independently timed rollback as Displays → Desktop colour.
 use crate::widgets::*;
 use crate::{
-    desktop::{Desktop, HUE_RANGE, Levels, Preview},
-    display::{self, Screen},
+    desktop::{Desktop, HUE_RANGE, Levels},
+    display::{self, Preview, Screen},
     ui::{displays, theme::*},
 };
 use std::{
@@ -119,7 +119,7 @@ impl State {
             }
             if requested {
                 self.message = None;
-                match Preview::begin(&edit.desktop, edit.pending) {
+                match Preview::desktop(&edit.desktop, edit.pending) {
                     Ok(preview) => {
                         edit.preview = Some(preview);
                         ui.ctx().request_repaint();
@@ -135,27 +135,30 @@ impl State {
 
     fn confirm(&mut self, ui: &mut Ui) {
         let Some(edit) = &mut self.edit else { return };
-        let Some(preview) = &edit.preview else { return };
+        let Some(preview) = &mut edit.preview else {
+            return;
+        };
         let Some(screen) = self.screens.as_ref().and_then(|v| v.get(self.selected)) else {
             self.edit = None;
             return;
         };
         let decision = ui
             .push_id("review-display-colour", |ui| {
+                let until = displays::preview_deadline(ui, preview)?;
                 review(
                     ui,
                     &screen.name,
                     edit.desktop.current,
                     edit.pending,
-                    preview.until,
+                    until,
                     Instant::now(),
                 )
             })
             .inner;
-        if let Some(keep) = decision
-            && let Some(preview) = edit.preview.take()
-        {
-            let result = preview.finish(keep);
+        if let Some(keep) = decision {
+            preview.decide(keep);
+        }
+        if let Some(result) = preview.result() {
             self.select(self.selected);
             match result {
                 Ok(kept) if self.edit.is_some() => {

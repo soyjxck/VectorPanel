@@ -43,6 +43,7 @@ mod dlss;
 mod extended;
 mod graphics;
 mod index;
+pub use dlss::mode_for;
 pub use index::{DriverProfile, driver_profiles};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,6 +66,8 @@ pub struct Spec {
     pub extended: bool,
     pub default: Option<u32>,
     pub hidden: bool,
+    /// Older driver branches lack it, and the settings linked to it still work.
+    pub optional: bool,
     pub id: u32,
     pub name: &'static str,
     pub description: &'static str,
@@ -96,6 +99,7 @@ impl Spec {
             extended: false,
             default: None,
             hidden: false,
+            optional: false,
         }
     }
     const fn range(mut self, min: u32, max: u32, unit: &'static str) -> Self {
@@ -125,6 +129,10 @@ impl Spec {
     }
     const fn internal(mut self) -> Self {
         self.hidden = true;
+        self
+    }
+    const fn optional(mut self) -> Self {
+        self.optional = true;
         self
     }
     pub fn allows(&self, value: u32) -> bool {
@@ -325,6 +333,20 @@ pub(crate) fn program_name(exe: &str) -> Result<&str> {
         .context("Invalid executable name")
 }
 
+/// Name for a new profile. Another executable with the same file name can own
+/// the plain one. The suffix depends only on the path, so an earlier backup
+/// still matches once the profile exists.
+fn new_profile_name(exe: &str, taken: impl FnOnce(&str) -> bool) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let name = format!("VectorPanel - {}", program_name(exe)?);
+    if !taken(&name) {
+        return Ok(name);
+    }
+    let path = crate::running::key(exe).unwrap_or_else(|| exe.to_lowercase());
+    let hash = format!("{:x}", Sha256::digest(path));
+    Ok(format!("{name} ({})", &hash[..8]))
+}
+
 fn validate_executable(exe: &str) -> Result<nv::NvAPI_UnicodeString> {
     program_name(exe)?;
     let path = Path::new(exe);
@@ -426,6 +448,17 @@ impl Session {
         }
         check(status, "Looking up the application profile")?;
         Ok(Some(handle))
+    }
+
+    fn has_profile(&self, name: &str) -> bool {
+        let mut handle = null_mut();
+        wide(name).is_ok_and(|mut text| {
+            // SAFETY: the name and output pointer live through this call.
+            unsafe {
+                nv::NvAPI_DRS_FindProfileByName(self.0, text.as_mut_ptr(), &mut handle)
+                    == nv::NVAPI_OK
+            }
+        })
     }
 
     fn profile_name(&self, handle: Profile) -> Result<String> {
@@ -560,13 +593,13 @@ impl Session {
             match exe {
                 None => (Some(global), self.profile_name(global)?),
                 Some(path) => {
-                    let filename = program_name(path)?;
+                    program_name(path)?;
                     match self.find(path)? {
                         Some(handle) => {
                             ensure!(handle != global, "Executable mapped to the global profile");
                             (Some(handle), self.profile_name(handle)?)
                         }
-                        None => (None, format!("VectorPanel - {filename}")),
+                        None => (None, new_profile_name(path, |name| self.has_profile(name))?),
                     }
                 }
             }
@@ -702,7 +735,8 @@ pub fn reload(snap: &Snapshot) -> Result<Snapshot> {
     }
 }
 
-pub fn apply(expected: &Snapshot, changes: &[Change]) -> Result<Snapshot> {
+/// The saved profile, and whether it had to be created.
+pub fn apply(expected: &Snapshot, changes: &[Change]) -> Result<(Snapshot, bool)> {
     let pending = validate(expected, changes)?;
     let _guard = DRS
         .lock()
@@ -716,8 +750,9 @@ pub fn apply(expected: &Snapshot, changes: &[Change]) -> Result<Snapshot> {
         "Driver settings changed elsewhere. Reload the profile before applying edits."
     );
     if pending.is_empty() {
-        return Ok(current);
+        return Ok((current, false));
     }
+    let created = handle.is_none();
     let handle = match handle {
         Some(handle) => handle,
         None => session.create(exe.context("Missing executable")?, &current.profile)?,
@@ -744,7 +779,7 @@ pub fn apply(expected: &Snapshot, changes: &[Change]) -> Result<Snapshot> {
         verify(setting, change)
             .context("Driver settings were saved but verification failed. Refresh to verify.")?;
     }
-    Ok(result)
+    Ok((result, created))
 }
 
 #[cfg(test)]
@@ -826,6 +861,18 @@ mod tests {
             .is_err()
         );
         assert!(validate(&snapshot(true, 1023), &[fps(None)]).is_err());
+    }
+
+    #[test]
+    fn same_file_name_in_another_folder_gets_its_own_profile_name() {
+        let plain = "VectorPanel - Game.exe";
+        let name = |exe, used: &[&str]| new_profile_name(exe, |n| used.contains(&n)).unwrap();
+        assert_eq!(name(r"C:\Games\A\Game.exe", &[]), plain);
+        let moved = name(r"D:\Games\A\Game.exe", &[plain]);
+        assert!(moved.starts_with("VectorPanel - Game.exe ("));
+        assert_eq!(moved, name(r"d:\games\a\Game.exe", &[plain]));
+        assert_ne!(moved, name(r"E:\Games\A\Game.exe", &[plain]));
+        assert!(new_profile_name("notes.txt", |_| false).is_err());
     }
 
     #[test]

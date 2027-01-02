@@ -3,7 +3,7 @@
 use crate::display::{self, Mode, Rotation, Screen};
 use anyhow::{Result, bail, ensure};
 use std::{cmp::Reverse, collections::HashMap, ptr::null_mut};
-use windows_registry::{LOCAL_MACHINE, Type};
+use windows_registry::{Key, LOCAL_MACHINE, Type};
 use windows_sys::Win32::{
     Devices::Display::*,
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
@@ -204,7 +204,7 @@ fn edid_name(model: &str, bytes: &[u8]) -> Option<String> {
     ))
 }
 
-fn edid_key(key: &str) -> Option<String> {
+fn device_parameters(key: &str) -> Option<(&str, Key)> {
     let mut parts = key.strip_prefix(r"\\?\display#")?.split('#');
     let (model, instance) = (parts.next()?, parts.next()?);
     if model.len() != 7
@@ -218,7 +218,11 @@ fn edid_key(key: &str) -> Option<String> {
     }
     let path =
         format!(r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{model}\{instance}\Device Parameters");
-    let key = LOCAL_MACHINE.open(path).ok()?;
+    Some((model, LOCAL_MACHINE.open(path).ok()?))
+}
+
+fn edid_key(key: &str) -> Option<String> {
+    let (model, key) = device_parameters(key)?;
     let base = key.get_value("EDID").ok()?;
     if base.ty() != Type::Bytes {
         return None;
@@ -246,6 +250,136 @@ fn edid_key(key: &str) -> Option<String> {
             Some(id)
         }
         _ => None,
+    }
+}
+
+/// Sizes the monitor itself accepts according to its EDID, including blocks that
+/// Windows was told to replace. Empty when it can't be read.
+pub fn advertised(key: &str) -> Vec<(u32, u32)> {
+    let Some((_, key)) = device_parameters(key) else {
+        return vec![];
+    };
+    let mut edid = key
+        .get_value("EDID")
+        .map(|data| data.to_vec())
+        .unwrap_or_default();
+    if let Ok(replaced) = key.open("EDID_OVERRIDE") {
+        for index in 0..8 {
+            if let Ok(data) = replaced.get_value(index.to_string())
+                && data.len() == 128
+            {
+                let end = (index + 1) * 128;
+                edid.resize(edid.len().max(end), 0);
+                edid[end - 128..end].copy_from_slice(&data);
+            }
+        }
+    }
+    edid_sizes(&edid)
+}
+
+// Only progressive modes, like the Windows list. CTA-861 numbers the common TV
+// formats, and only those above the lowest native size matter here.
+fn vic_size(code: u8) -> Option<(u32, u32)> {
+    // Codes up to 64 use the top bit to mark a native format.
+    let code = if (129..=192).contains(&code) {
+        code & 127
+    } else {
+        code
+    };
+    Some(match code {
+        16 | 31..=34 | 63 | 64 | 72..=78 | 111 | 112 => (1920, 1080),
+        93..=97 | 103..=107 | 114 | 116..=120 => (3840, 2160),
+        121..=127 | 193 => (5120, 2160),
+        194..=209 => (7680, 4320),
+        _ => return None,
+    })
+}
+
+fn detailed_size(timing: &[u8]) -> Option<(u32, u32)> {
+    let side =
+        |low: usize, high: usize| u32::from(timing[low]) | (u32::from(timing[high]) & 0xF0) << 4;
+    let clock = timing[0] != 0 || timing[1] != 0;
+    let interlaced = timing[17] & 0x80 != 0;
+    (clock && !interlaced).then(|| (side(2, 4), side(5, 7)))
+}
+
+fn edid_sizes(edid: &[u8]) -> Vec<(u32, u32)> {
+    let mut sizes = vec![];
+    for (index, block) in edid.as_chunks::<128>().0.iter().enumerate() {
+        let timings = match (index, block[0]) {
+            (0, _) => 54,
+            (_, 0x02) => {
+                let end = usize::from(block[2]).min(127);
+                cta_sizes(block.get(4..end).unwrap_or_default(), &mut sizes);
+                if end < 4 { 127 } else { end }
+            }
+            (_, 0x70) => {
+                let end = (5 + usize::from(block[2])).min(127);
+                display_id_sizes(&block[5..end], &mut sizes);
+                continue;
+            }
+            _ => continue,
+        };
+        let end = if index == 0 { 126 } else { 127 };
+        sizes.extend(
+            block[timings..end]
+                .as_chunks::<18>()
+                .0
+                .iter()
+                .filter_map(|timing| detailed_size(timing)),
+        );
+    }
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes
+}
+
+fn cta_sizes(mut data: &[u8], sizes: &mut Vec<(u32, u32)>) {
+    while let [head, rest @ ..] = data {
+        let Some((payload, next)) = rest.split_at_checked(usize::from(head & 31)) else {
+            return;
+        };
+        data = next;
+        match (head >> 5, payload) {
+            (2, codes) | (7, [14, codes @ ..]) => {
+                sizes.extend(codes.iter().copied().filter_map(vic_size));
+            }
+            // HDMI 1.4 lists its first 4K formats separately, after optional
+            // latency fields.
+            (3, [0x03, 0x0C, 0x00, _, _, _, _, flags, rest @ ..]) if flags & 0x20 != 0 => {
+                let skip = 2 * usize::from(flags >> 7) + 2 * usize::from(flags >> 6 & 1);
+                if let Some([_, lengths, codes @ ..]) = rest.get(skip..)
+                    && codes
+                        .iter()
+                        .take(usize::from(lengths >> 5))
+                        .any(|code| (1..=3).contains(code))
+                {
+                    sizes.push((3840, 2160));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn display_id_sizes(mut data: &[u8], sizes: &mut Vec<(u32, u32)>) {
+    while let [tag, revision, len, rest @ ..] = data {
+        let Some((payload, next)) = rest.split_at_checked(usize::from(*len)) else {
+            return;
+        };
+        data = next;
+        // Detailed timings of version 1 and 2. The latter can be longer.
+        let width = match tag {
+            0x03 => 20,
+            0x22 => 20 + usize::from(revision >> 4 & 7),
+            _ => continue,
+        };
+        for timing in payload.chunks_exact(width) {
+            let side = |i: usize| u32::from(u16::from_le_bytes([timing[i], timing[i + 1]])) + 1;
+            if timing[3] & 0x10 == 0 {
+                sizes.push((side(4), side(12)));
+            }
+        }
     }
 }
 
@@ -407,6 +541,64 @@ mod tests {
         assert_eq!(edid_name("ABCABCD", &data[..127]), None);
         data[50] ^= 1;
         assert_eq!(edid_name("ABCABCD", &data), None);
+    }
+
+    #[test]
+    fn monitor_sizes_come_from_every_kind_of_edid_block() {
+        fn timing(w: u32, h: u32, interlaced: bool) -> [u8; 18] {
+            let mut t = [0; 18];
+            t[0] = 1;
+            (t[2], t[4]) = (w as u8, (w >> 4) as u8 & 0xF0);
+            (t[5], t[7]) = (h as u8, (h >> 4) as u8 & 0xF0);
+            t[17] = u8::from(interlaced) << 7;
+            t
+        }
+        let mut base = vec![0u8; 128];
+        base[54..72].copy_from_slice(&timing(2560, 1440, false));
+        base[72..90].copy_from_slice(&timing(1920, 540, true));
+        // A monitor name has no pixel clock.
+        base[90..108].copy_from_slice(b"\0\0\0\xFC\0MONITOR NAME\n");
+        assert_eq!(edid_sizes(&base), [(2560, 1440)]);
+        assert_eq!(edid_sizes(&base[..100]), []);
+
+        let extension = |bytes: &[u8]| {
+            let mut edid = base.clone();
+            edid.extend_from_slice(bytes);
+            edid.resize(256, 0);
+            edid_sizes(&edid)
+        };
+        let native = (2560, 1440);
+        let uhd = (3840, 2160);
+        // Native 1080p60 and 4K60 as CTA codes, then a detailed timing.
+        let mut cta = vec![2, 3, 7, 0, 0x42, 0x90, 97];
+        cta.extend(timing(3440, 1440, false));
+        assert_eq!(extension(&cta), [(1920, 1080), native, (3440, 1440), uhd]);
+        // 4K only with reduced chroma.
+        assert_eq!(extension(&[2, 3, 7, 0, 0xE2, 14, 96]), [native, uhd]);
+        // HDMI 1.4 with one pair of latency fields.
+        let hdmi = [
+            2, 3, 17, 0, 0x6C, 3, 12, 0, 0x10, 0, 0, 60, 0xA0, 1, 1, 0, 0x20,
+        ];
+        assert_eq!(extension(&hdmi), [native]);
+        let hdmi = [
+            2, 3, 18, 0, 0x6D, 3, 12, 0, 0x10, 0, 0, 60, 0xA0, 1, 1, 0, 0x20, 1,
+        ];
+        assert_eq!(extension(&hdmi), [native, uhd]);
+        // A DisplayID detailed timing holds each side minus one.
+        let mut id = vec![0x70, 0x12, 23, 0, 0, 3, 0, 20];
+        let mut detail = [0u8; 20];
+        detail[4..6].copy_from_slice(&5119u16.to_le_bytes());
+        detail[12..14].copy_from_slice(&2879u16.to_le_bytes());
+        id.extend(detail);
+        assert_eq!(extension(&id), [native, (5120, 2880)]);
+        // Lengths that run past the block are ignored.
+        for bad in [
+            vec![2, 3, 255, 0, 0x5F],
+            vec![2, 3, 1],
+            vec![0x70, 0x12, 255, 0, 0, 3, 0, 255],
+        ] {
+            assert_eq!(extension(&bad), [native]);
+        }
     }
 
     #[test]

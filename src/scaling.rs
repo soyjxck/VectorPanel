@@ -5,6 +5,7 @@ mod broker;
 mod change;
 mod format;
 mod registry;
+mod trust;
 use crate::{hardware, supersampling, updater};
 pub use access::handle_command;
 use anyhow::{Context, Result, ensure};
@@ -28,6 +29,8 @@ pub struct Backup {
     pub stamp: String,
     pub automatic: bool,
     pub state: State,
+    /// Whether apply() would accept it over the snapshot it was listed for.
+    pub restorable: bool,
 }
 
 // Captures contain only the NVIDIA scaling fields. No arbitrary registry
@@ -107,6 +110,7 @@ fn load(path: &Path, current: &State) -> Result<Backup> {
     Ok(Backup {
         stamp,
         automatic: f.automatic,
+        restorable: change::Change::new(current, &state).is_ok(),
         state,
     })
 }
@@ -135,6 +139,11 @@ fn list(dir: &Path, current: &State) -> Result<Vec<Backup>> {
 
 pub fn backups(current: &State) -> Result<Vec<Backup>> {
     list(&dir()?, current)
+}
+
+/// A snapshot describes the driver it was read from.
+pub fn same_driver(state: &State) -> bool {
+    hardware::driver_version().is_ok_and(|version| version == state.driver)
 }
 
 /// Match the adapter owning this output, not another GPU in the PC.
@@ -208,6 +217,8 @@ pub fn capture(current: &State) -> Result<()> {
 pub fn apply(current: &State, desired: &State) -> Result<()> {
     let change = change::Change::new(current, desired)?;
     verify_target(current, Some(desired))?;
+    // Fail before saving a backup for a request that can't be made.
+    trust::check(&std::env::current_exe()?)?;
     // The user process writes its own backup. No privileged process opens
     // a user-provided file. The helper checks these same bytes again.
     save(&dir()?, current, true).context("Backup failed. No scaling changes were made.")?;

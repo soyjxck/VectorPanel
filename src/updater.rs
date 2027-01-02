@@ -1,5 +1,4 @@
 use std::{
-    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -12,13 +11,28 @@ use std::{
 
 use crate::{
     drivers::{self, Branch, Release},
-    hardware, installer,
+    hardware, installer, settings,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-const DRIVER_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const SETTINGS: &str = "settings.json";
+/// How long NVIDIA setup can hold back the daily checks.
+const SETUP_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// Time from one automatic check to the next. One that fails, for example
+/// before the network is up after sign-in, is tried again sooner.
+pub fn check_interval(failed: u32) -> Duration {
+    const MINUTE: u64 = 60;
+    Duration::from_secs(match failed {
+        0 => 24 * 60 * MINUTE,
+        1 => MINUTE,
+        2 => 5 * MINUTE,
+        3 => 15 * MINUTE,
+        _ => 60 * MINUTE,
+    })
+}
 
 pub fn data_dir() -> Result<PathBuf> {
     let appdata = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA isn't set")?;
@@ -71,6 +85,42 @@ struct Job {
     events: Receiver<Event>,
 }
 
+/// NVIDIA setup runs on its own after a launch. `changed` receives the driver
+/// version once it is a different one.
+struct Setup {
+    opened: Instant,
+    /// An installer was downloaded since, which is a new pending decision.
+    superseded: bool,
+    changed: Receiver<String>,
+}
+
+fn watch_setup(installed: Option<String>) -> Setup {
+    let (tx, changed) = mpsc::channel();
+    let opened = Instant::now();
+    thread::spawn(move || {
+        while opened.elapsed() < SETUP_LIMIT {
+            thread::sleep(Duration::from_secs(60));
+            // Reading fails for a while as setup replaces the driver.
+            if let Ok(version) = hardware::driver_version()
+                && Some(&version) != installed.as_ref()
+            {
+                let _ = tx.send(version);
+                return;
+            }
+        }
+    });
+    Setup {
+        opened,
+        superseded: false,
+        changed,
+    }
+}
+
+fn preferred(gpus: &[hardware::Gpu], saved: Option<&str>, previous: Option<&str>) -> usize {
+    let find = |name: Option<&str>| gpus.iter().position(|gpu| Some(gpu.name.as_str()) == name);
+    find(saved).or_else(|| find(previous)).unwrap_or_default()
+}
+
 pub struct Updater {
     pub gpus: Vec<hardware::Gpu>,
     pub selected: usize,
@@ -89,24 +139,36 @@ pub struct Updater {
     pub progress: (u64, Option<u64>),
     pub error: Option<String>,
     pub message: Option<String>,
+    /// Shown in Settings when settings.json could not be read.
+    pub settings_error: Option<String>,
     job: Option<Job>,
+    setup: Option<Setup>,
     last_check: Option<Instant>,
+    failed_checks: u32,
 }
 
 impl Updater {
     pub fn new() -> Self {
-        let prefs = data_dir()
-            .ok()
-            .and_then(|p| fs::read(p.join("settings.json")).ok())
-            .and_then(|s| serde_json::from_slice::<Preferences>(&s).ok())
-            .unwrap_or_default();
-        let mut updater = Self::from_preferences(prefs);
+        let saved = data_dir().and_then(|dir| settings::load(&dir.join(SETTINGS)));
+        let mut updater = Self::from_saved(saved);
         if updater.automatic {
             updater.check();
         } else {
             updater.detect();
         }
         updater
+    }
+
+    fn from_saved(saved: Result<Option<Preferences>>) -> Self {
+        match saved {
+            Ok(prefs) => Self::from_preferences(prefs.unwrap_or_default()),
+            Err(error) => Self {
+                settings_error: Some(format!(
+                    "Your settings could not be read, so the defaults are in use. Changing a setting keeps the old file as {SETTINGS}.bad. {error:#}"
+                )),
+                ..Self::from_preferences(Preferences::default())
+            },
+        }
     }
 
     fn from_preferences(prefs: Preferences) -> Self {
@@ -131,8 +193,11 @@ impl Updater {
             progress: (0, None),
             error: None,
             message: None,
+            settings_error: None,
             job: None,
+            setup: None,
             last_check: None,
+            failed_checks: 0,
         }
     }
 
@@ -141,10 +206,8 @@ impl Updater {
         self.version = hardware::driver_version().ok();
         match hardware::adapters() {
             Ok(gpus) => {
-                self.selected = gpus
-                    .iter()
-                    .position(|g| Some(&g.name) == previous.as_ref())
-                    .unwrap_or_default();
+                self.selected =
+                    preferred(&gpus, self.app.driver_gpu.as_deref(), previous.as_deref());
                 self.gpus = gpus;
             }
             Err(e) => {
@@ -155,6 +218,28 @@ impl Updater {
         }
     }
 
+    /// Remove what an interrupted driver download or app update left behind.
+    /// Call once, after the check for another running copy.
+    pub fn remove_leftovers(&self) {
+        let downloads = self.download_dir();
+        thread::spawn(move || {
+            if let Ok(dir) = downloads {
+                let _ = installer::remove_unfinished(&dir);
+            }
+            let _ = crate::app_install::remove_leftovers();
+        });
+    }
+
+    pub fn select_gpu(&mut self, index: usize) {
+        if self.job.is_some() || index >= self.gpus.len() {
+            return;
+        }
+        self.selected = index;
+        self.app.driver_gpu = Some(self.gpus[index].name.clone());
+        self.check();
+        self.save_preferences();
+    }
+
     pub fn save_preferences(&mut self) {
         if let Err(e) = self.try_save_preferences() {
             self.error = Some(format!("Could not save preferences. {e:#}"));
@@ -162,11 +247,8 @@ impl Updater {
     }
 
     pub fn try_save_preferences(&self) -> Result<()> {
-        let dir = data_dir()?;
-        fs::create_dir_all(&dir)?;
-        let temp = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer(
-            &temp,
+        settings::save(
+            &data_dir()?.join(SETTINGS),
             &Preferences {
                 studio: self.branch == Branch::Studio,
                 automatic: self.automatic,
@@ -174,10 +256,7 @@ impl Updater {
                 light_mode: self.light_mode,
                 app: self.app.clone(),
             },
-        )?;
-        temp.as_file().sync_all()?;
-        temp.persist(dir.join("settings.json"))?;
-        Ok(())
+        )
     }
 
     pub fn download_dir(&self) -> Result<PathBuf> {
@@ -283,20 +362,57 @@ impl Updater {
     fn check_due(&self, now: Instant) -> bool {
         // Preserve a pending download or installer decision. A cached copy of
         // the installed version found on startup needn't block future checks.
+        // Nor does an installer that was opened long ago.
         let pending = self.package.is_some()
+            && self.setup.as_ref().is_none_or(|s| {
+                s.superseded || now.saturating_duration_since(s.opened) < SETUP_LIMIT
+            })
             && (self.message.is_some()
                 || self.release_index != 0
                 || self.latest_comparison().is_none_or(|order| order.is_gt()));
+        // A check selects the latest release again, so the quick retries wait
+        // while another one is selected.
+        let failed = if self.release_index == 0 {
+            self.failed_checks
+        } else {
+            0
+        };
         self.automatic
             && self.job.is_none()
             && !pending
             && self
                 .last_check
-                .is_none_or(|last| now.saturating_duration_since(last) >= DRIVER_CHECK_INTERVAL)
+                .is_none_or(|last| now.saturating_duration_since(last) >= check_interval(failed))
+    }
+
+    /// The new driver version after setup has replaced the driver.
+    fn driver_changed(&mut self) -> Option<String> {
+        if self.job.is_some() {
+            return None;
+        }
+        let version = self.setup.as_ref()?.changed.try_recv().ok()?;
+        self.setup = None;
+        (self.version.as_ref() != Some(&version)).then_some(version)
+    }
+
+    /// An older release is selected that isn't the one setup just installed.
+    fn another_selected(&self, installed: &str) -> bool {
+        self.release_index != 0
+            && self
+                .selected_release()
+                .is_some_and(|r| r.version != installed)
     }
 
     pub fn check_if_due(&mut self) {
-        if self.check_due(Instant::now()) {
+        if let Some(version) = self.driver_changed() {
+            if self.automatic && !self.another_selected(&version) {
+                self.check();
+            } else {
+                // Stay offline or keep the selection, but show the new version.
+                self.detect();
+                self.refresh_package();
+            }
+        } else if self.check_due(Instant::now()) {
             self.check();
         }
     }
@@ -341,15 +457,24 @@ impl Updater {
         // Both manual and automatic attempts reset the timer, including
         // failures before the network request (for example a missing GPU).
         self.last_check = Some(Instant::now());
+        // Counts as failed until releases arrive.
+        self.failed_checks = self.failed_checks.saturating_add(1);
         self.error = None;
-        self.release = None;
-        self.previous.clear();
         self.release_index = 0;
-        self.checked = None;
         self.package = None;
         self.message = None;
         self.progress = (0, None);
         self.detect();
+        // A failed check keeps what was found earlier for this GPU and channel.
+        if !self
+            .release
+            .as_ref()
+            .is_some_and(|r| self.matches_target(r))
+        {
+            self.release = None;
+            self.previous.clear();
+            self.checked = None;
+        }
         let Some(gpu) = self.gpus.get(self.selected) else {
             return;
         };
@@ -431,6 +556,7 @@ impl Updater {
     }
     pub fn poll(&mut self) {
         while let Some(job) = &self.job {
+            let kind = job.kind;
             let msg = match job.events.try_recv() {
                 Ok(msg) => msg,
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -445,6 +571,7 @@ impl Updater {
                 }
                 Event::Releases(releases) => {
                     if releases.is_empty() || !releases.iter().all(|r| self.matches_target(r)) {
+                        self.refresh_package();
                         self.error = Some(
                             "No matching drivers. Check the GPU and channel, then try again."
                                 .into(),
@@ -453,6 +580,7 @@ impl Updater {
                         return;
                     }
                     let mut releases = releases.into_iter();
+                    self.failed_checks = 0;
                     self.checked = Some(Local::now().format("%d %b %Y at %H:%M").to_string());
                     self.release = releases.next();
                     self.previous = releases.collect();
@@ -467,17 +595,26 @@ impl Updater {
                             release.version
                         ));
                         self.package = Some(path);
+                        if let Some(setup) = &mut self.setup {
+                            setup.superseded = true;
+                        }
                     } else {
                         self.error = Some("The downloaded installer does not match your selection. Check for updates again.".into());
                     }
                 }
                 Event::Launched => {
+                    self.setup = Some(watch_setup(self.version.clone()));
                     self.message = Some(
                         "Installer opened. After setup finishes, check for updates again.".into(),
                     )
                 }
                 Event::Failed(e) if e == "Download cancelled" => self.message = Some(e),
-                Event::Failed(e) => self.error = Some(e),
+                Event::Failed(e) => {
+                    if kind == Task::Lookup {
+                        self.refresh_package();
+                    }
+                    self.error = Some(e);
+                }
             }
             self.job = None;
         }
@@ -662,7 +799,7 @@ mod tests {
     fn automatic_driver_checks_are_independent_and_daily() {
         let mut updater = Updater::from_preferences(Preferences::default());
         let now = Instant::now();
-        let next = now + DRIVER_CHECK_INTERVAL;
+        let next = now + check_interval(0);
         assert!(updater.automatic_app && updater.check_due(now));
         updater.automatic_app = false;
         assert!(updater.check_due(now));
@@ -671,6 +808,130 @@ mod tests {
         assert!(updater.check_due(next));
         updater.automatic = false;
         assert!(!updater.check_due(next));
+    }
+
+    #[test]
+    fn failed_checks_are_retried_sooner_and_keep_the_known_release() {
+        let mut u = with_history();
+        let now = Instant::now();
+        u.last_check = Some(now);
+        for (failed, minutes) in [(1, 1), (2, 5), (3, 15), (4, 60), (9, 60)] {
+            u.failed_checks = failed;
+            let due = now + Duration::from_secs(minutes * 60);
+            assert!(!u.check_due(due - Duration::from_secs(1)));
+            assert!(u.check_due(due));
+        }
+        let lookup = |event| {
+            let (tx, events) = mpsc::channel();
+            tx.send(event).unwrap();
+            Some(Job {
+                kind: Task::Lookup,
+                cancel: Arc::new(AtomicBool::new(false)),
+                events,
+            })
+        };
+        u.job = lookup(Event::Failed("Offline".into()));
+        u.poll();
+        assert!(u.error.is_some() && u.failed_checks == 9 && u.update_available());
+        u.job = lookup(Event::Releases(vec![release("622.10")]));
+        u.poll();
+        assert_eq!(u.failed_checks, 0);
+        assert_eq!(u.release.unwrap().version, "622.10");
+    }
+
+    #[test]
+    fn a_finished_setup_is_noticed_and_an_old_one_stops_blocking_checks() {
+        let mut u = with_history();
+        let (tx, changed) = mpsc::channel();
+        let opened = Instant::now();
+        u.setup = Some(Setup {
+            opened,
+            superseded: false,
+            changed,
+        });
+        u.package = Some("installer.exe".into());
+        u.message = Some("Installer opened.".into());
+        assert!(!u.check_due(opened + SETUP_LIMIT - Duration::from_secs(1)));
+        assert!(u.check_due(opened + SETUP_LIMIT));
+        assert!(u.driver_changed().is_none() && u.setup.is_some());
+        tx.send("621.47".into()).unwrap();
+        assert_eq!(u.driver_changed().as_deref(), Some("621.47"));
+        assert!(u.setup.is_none());
+        // A manual check has already shown the new version.
+        let (tx, changed) = mpsc::channel();
+        u.setup = Some(Setup {
+            opened,
+            superseded: false,
+            changed,
+        });
+        tx.send("621.40".into()).unwrap();
+        assert!(u.driver_changed().is_none() && u.setup.is_none());
+    }
+
+    #[test]
+    fn a_download_during_setup_keeps_watching_and_waits_for_a_decision() {
+        let mut u = with_history();
+        let (setup, changed) = mpsc::channel();
+        let opened = Instant::now();
+        u.setup = Some(Setup {
+            opened,
+            superseded: false,
+            changed,
+        });
+        u.select_release(2);
+        let (tx, events) = mpsc::channel();
+        u.job = Some(Job {
+            kind: Task::Download,
+            cancel: Arc::new(AtomicBool::new(false)),
+            events,
+        });
+        setup.send("621.47".into()).unwrap();
+        assert!(u.driver_changed().is_none());
+        tx.send(Event::Ready(
+            installer::filename(&release("620.10").url).unwrap().into(),
+        ))
+        .unwrap();
+        u.poll();
+        assert!(u.package.is_some() && u.error.is_none());
+        assert!(!u.check_due(opened + SETUP_LIMIT));
+        assert_eq!(u.driver_changed().as_deref(), Some("621.47"));
+        // The rollback that was just downloaded stays selected.
+        assert!(u.another_selected("621.47"));
+        assert!(!u.another_selected("620.10"));
+        u.select_release(0);
+        assert!(!u.another_selected("620.10"));
+    }
+
+    #[test]
+    fn quick_retries_wait_while_another_release_is_selected() {
+        let mut u = with_history();
+        let now = Instant::now();
+        u.last_check = Some(now);
+        u.failed_checks = 1;
+        u.select_release(2);
+        assert!(!u.check_due(now + check_interval(4)));
+        assert!(u.check_due(now + check_interval(0)));
+        u.select_release(0);
+        assert!(u.check_due(now + check_interval(1)));
+    }
+
+    #[test]
+    fn the_saved_gpu_comes_first_if_it_is_present() {
+        let gpus = ["A", "B", "C"].map(|name| hardware::Gpu {
+            name: name.into(),
+            memory: 0,
+        });
+        assert_eq!(preferred(&gpus, Some("B"), Some("C")), 1);
+        assert_eq!(preferred(&gpus, Some("gone"), Some("C")), 2);
+        assert_eq!(preferred(&gpus, None, None), 0);
+    }
+
+    #[test]
+    fn unreadable_settings_are_reported_and_missing_ones_are_not() {
+        let u = Updater::from_saved(Ok(None));
+        assert!(u.settings_error.is_none() && u.automatic);
+        let u = Updater::from_saved(Err(anyhow::anyhow!("damaged")));
+        assert!(u.settings_error.unwrap().contains("settings.json.bad"));
     }
 
     #[test]

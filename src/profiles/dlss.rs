@@ -187,7 +187,8 @@ pub const SPECS: &[Spec] = &[
         "Select the Streamline integration for supported DLSS games.",
         COMPONENT,
     )
-    .since(20),
+    .since(20)
+    .optional(),
     Spec::new(
         FORCE_DLAA,
         Group::Dlss,
@@ -329,6 +330,31 @@ pub fn related(id: u32, value: u32) -> Vec<(u32, u32)> {
     edits.push((component, 1));
     edits.push((STREAMLINE, 1));
     edits
+}
+
+/// A scale or multiplier switches on a mode that means nothing without it.
+pub struct Mode {
+    pub id: u32,
+    pub on: u32,
+    pub off: u32,
+    /// The mode is still useful while one of these has a value.
+    pub needed_by: &'static [u32],
+}
+
+pub fn mode_for(id: u32) -> Option<Mode> {
+    let (id, on, off, needed_by): (_, _, _, &[u32]) = match id {
+        SR_RATIO => (SR_MODE, CUSTOM, GAME, &[SR_RATIO]),
+        RR_RATIO => (RR_MODE, CUSTOM, GAME, &[RR_RATIO]),
+        FIXED_COUNT => (FRAME_MODE, FIXED, 0, &[FIXED_COUNT]),
+        DYNAMIC_COUNT | DYNAMIC_FPS => (FRAME_MODE, DYNAMIC, 0, &[DYNAMIC_COUNT, DYNAMIC_FPS]),
+        _ => return None,
+    };
+    Some(Mode {
+        id,
+        on,
+        off,
+        needed_by,
+    })
 }
 
 #[cfg(test)]

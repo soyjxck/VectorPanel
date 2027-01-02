@@ -3,6 +3,7 @@ use crate::video::{Change, HdrDisplay, Snapshot};
 use crate::widgets::*;
 use std::{
     sync::{Arc, OnceLock},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -14,12 +15,16 @@ pub(super) struct Panel {
     reading: Option<ReadTask>,
     next: Option<Instant>,
     pending: Option<Change>,
+    applying: Option<JoinHandle<Result<Snapshot, String>>>,
     message: Option<(String, Tone)>,
 }
 
 impl App {
     pub(super) fn video_page(&mut self, ui: &mut Ui) {
-        self.video.show(ui);
+        // The page stays selected while the window is in the tray or minimised.
+        let visible =
+            !self.background.hidden && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+        self.video.show(ui, visible);
     }
 }
 
@@ -49,9 +54,57 @@ impl Panel {
         self.pending.is_some()
     }
 
+    fn due(&self) -> bool {
+        self.next
+            .is_none_or(|due| self.snapshot.is_some() && Instant::now() >= due)
+    }
+
+    /// Driver calls can take a while, so a confirmed change also runs on a
+    /// thread. `pending` stays set until it ends.
+    fn apply(
+        &mut self,
+        ctx: &Context,
+        run: impl FnOnce() -> Result<Snapshot, String> + Send + 'static,
+    ) {
+        let ctx = ctx.clone();
+        match thread::Builder::new()
+            .name("video-apply".into())
+            .spawn(move || {
+                let result = run();
+                ctx.request_repaint();
+                result
+            }) {
+            Ok(task) => self.applying = Some(task),
+            Err(e) => self.applied(Err(format!("Could not apply the video setting. {e}"))),
+        }
+    }
+
+    fn poll_apply(&mut self, ctx: &Context) {
+        if let Some(task) = self.applying.take_if(|task| task.is_finished()) {
+            self.applied(task.join().unwrap_or_else(|_| {
+                Err("The video change ended unexpectedly. Check its current value.".into())
+            }));
+            ctx.request_repaint();
+        } else if self.applying.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn applied(&mut self, result: Result<Snapshot, String>) {
+        self.message = Some(match result {
+            Ok(after) => {
+                self.snapshot = Some(after);
+                ("NVIDIA confirmed the video setting.".into(), Tone::Success)
+            }
+            Err(e) => (e, Tone::Error),
+        });
+        self.pending = None;
+        self.next = None;
+    }
+
     // Read off the UI thread only while the page is visible. No timer can
     // apply a change, and driver handles never enter GPUI's data store.
-    fn refresh(&mut self, ui: &Ui) {
+    fn refresh(&mut self, ui: &Ui, visible: bool) {
         if let Some(reading) = &self.reading {
             if let Some(result) = reading.get() {
                 match result {
@@ -64,14 +117,11 @@ impl Panel {
                 self.next = Some(Instant::now() + Duration::from_secs(2));
                 self.reading = None;
             }
-        } else if self
-            .next
-            .is_none_or(|due| self.snapshot.is_some() && Instant::now() >= due)
-        {
+        } else if visible && self.due() {
             let result = Arc::new(OnceLock::new());
             self.reading = Some(result.clone());
             let ctx = ui.ctx().clone();
-            if let Err(e) = std::thread::Builder::new()
+            if let Err(e) = thread::Builder::new()
                 .name("video-status".into())
                 .spawn(move || {
                     let _ = result.set(Snapshot::read().map_err(|e| format!("{e:#}")));
@@ -84,7 +134,8 @@ impl Panel {
                 self.message = Some((format!("Could not check RTX Video. {e}"), Tone::Error));
             }
         }
-        if self.reading.is_none()
+        if visible
+            && self.reading.is_none()
             && self.snapshot.is_some()
             && let Some(due) = self.next
         {
@@ -93,7 +144,8 @@ impl Panel {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui) {
+    fn show(&mut self, ui: &mut Ui, visible: bool) {
+        self.poll_apply(ui.ctx());
         title(
             ui,
             "RTX Video",
@@ -115,7 +167,7 @@ impl Panel {
             },
         );
         if self.pending.is_none() {
-            self.refresh(ui);
+            self.refresh(ui, visible);
         } else if self
             .reading
             .as_ref()
@@ -208,7 +260,8 @@ impl Panel {
                 status(ui, message, *tone);
             }
         });
-        if let (Some(change), Some(before)) = (self.pending, &self.snapshot) {
+        if let (Some(change), Some(before)) = (self.pending, self.snapshot.clone()) {
+            let busy = self.applying.is_some();
             let mut apply = false;
             let mut cancel = false;
             let closed = modal(ui.ctx(), "apply-video", |ui| {
@@ -223,27 +276,70 @@ impl Panel {
                 ui.horizontal(|ui| {
                     right(ui, |ui| {
                         apply = ui
-                            .add_enabled_ui(self.reading.is_none(), |ui| primary(ui, "Apply"))
+                            .add_enabled_ui(self.reading.is_none() && !busy, |ui| {
+                                primary(ui, if busy { "Applying…" } else { "Apply" })
+                            })
                             .inner
                             .clicked();
-                        cancel = regular(ui, "Cancel").clicked();
+                        cancel = ui
+                            .add_enabled_ui(!busy, |ui| regular(ui, "Cancel"))
+                            .inner
+                            .clicked();
                     })
                 });
             });
-            if apply && !closed && !cancel {
-                self.message = Some(match before.apply(change) {
-                    Ok(after) => {
-                        self.snapshot = Some(after);
-                        ("NVIDIA confirmed the video setting.".into(), Tone::Success)
-                    }
-                    Err(e) => (format!("{e:#}"), Tone::Error),
-                });
+            if busy {
+                return;
             }
-            if cancel || closed || apply {
+            if apply && !closed && !cancel {
+                self.apply(ui.ctx(), move || {
+                    before.apply(change).map_err(|e| format!("{e:#}"))
+                });
+                ui.ctx().request_repaint();
+            } else if cancel || closed {
                 self.pending = None;
                 self.next = None;
                 ui.ctx().request_repaint();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_stays_pending_until_its_thread_ends() {
+        let ctx = Context::default();
+        let mut panel = Panel {
+            pending: Some(Change::Hdr(true)),
+            next: Some(Instant::now()),
+            ..Default::default()
+        };
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        panel.apply(&ctx, move || {
+            let _ = wait.recv();
+            Err("Rejected".into())
+        });
+        panel.poll_apply(&ctx);
+        assert!(panel.confirming() && panel.message.is_none());
+        release.send(()).unwrap();
+        while panel.applying.is_some() {
+            thread::sleep(Duration::from_millis(1));
+            panel.poll_apply(&ctx);
+        }
+        assert!(!panel.confirming() && panel.due());
+        assert_eq!(panel.message.unwrap().0, "Rejected");
+    }
+
+    #[test]
+    fn nothing_is_read_while_the_window_is_hidden() {
+        let ctx = Context::default();
+        let mut panel = Panel::default();
+        ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| panel.refresh(ui, false));
+        });
+        assert!(panel.due() && panel.reading.is_none());
     }
 }

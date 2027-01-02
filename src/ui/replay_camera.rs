@@ -105,6 +105,11 @@ impl State {
         });
     }
 
+    /// Every frame, so a preset is written even after leaving the page.
+    pub(super) fn finish_dialog(&mut self) {
+        self.console.finish_dialog(self.game);
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui) {
         self.poll();
         let old = self.game;

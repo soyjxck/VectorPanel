@@ -133,7 +133,8 @@ pub fn list(dir: &Path) -> Result<(Vec<Backup>, usize)> {
     Ok((backups, skipped))
 }
 
-fn plan(saved: &Snapshot, current: &Snapshot) -> Result<Vec<Change>> {
+/// Also returns the saved overrides that this driver or GPU doesn't offer.
+fn plan(saved: &Snapshot, current: &Snapshot) -> Result<(Vec<Change>, Vec<&'static str>)> {
     ensure!(
         saved.named == current.named
             && saved.profile == current.profile
@@ -143,22 +144,41 @@ fn plan(saved: &Snapshot, current: &Snapshot) -> Result<Vec<Change>> {
     // Historical inherited values must remain inherited, even if the global
     // profile or NVIDIA's built-in defaults have since changed. Custom values
     // can be archived, but the editor only writes known, reversible values.
-    let changes: Vec<_> = saved
+    let (known, missing): (Vec<_>, Vec<_>) = saved
         .settings
         .iter()
+        .partition(|s| current.settings.iter().any(|c| c.id == s.id));
+    let changes: Vec<_> = known
+        .into_iter()
         .map(|s| Change {
             id: s.id,
             value: s.overridden.then_some(s.value),
         })
         .collect();
-    profiles::validate(current, &changes)
+    let skipped = missing
+        .into_iter()
+        .filter(|s| s.overridden)
+        .filter_map(|s| Some(profiles::spec(s.id)?.name))
+        .collect();
+    Ok((profiles::validate(current, &changes)?, skipped))
 }
 
-pub fn restore(backup: &Backup) -> Result<(Snapshot, Vec<Change>)> {
+pub struct Restore {
+    pub snapshot: Snapshot,
+    pub changes: Vec<Change>,
+    /// Saved overrides that this driver or GPU doesn't offer.
+    pub skipped: Vec<&'static str>,
+}
+
+pub fn restore(backup: &Backup) -> Result<Restore> {
     backup.validate()?;
-    let current = profiles::reload(&backup.snapshot)?;
-    let changes = plan(&backup.snapshot, &current)?;
-    Ok((current, changes))
+    let snapshot = profiles::reload(&backup.snapshot)?;
+    let (changes, skipped) = plan(&backup.snapshot, &snapshot)?;
+    Ok(Restore {
+        snapshot,
+        changes,
+        skipped,
+    })
 }
 
 #[cfg(test)]
@@ -243,7 +263,8 @@ mod tests {
             overridden: true,
             implicit: false,
         });
-        let changes = plan(&saved, &current)?;
+        let (changes, skipped) = plan(&saved, &current)?;
+        assert!(skipped.is_empty());
         assert_eq!(
             changes,
             vec![
@@ -259,7 +280,24 @@ mod tests {
         );
         let mut inherited = saved.clone();
         inherited.settings[1].value = SPECS[1].choices[1].0;
-        assert!(plan(&saved, &inherited)?.is_empty());
+        assert!(plan(&saved, &inherited)?.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_skips_settings_this_driver_lacks_and_names_lost_overrides() -> Result<()> {
+        let mut saved = snapshot();
+        let mut current = saved.clone();
+        current.settings[0].overridden = false;
+        // The second setting was never overridden, so nothing is lost.
+        current.settings.truncate(1);
+        let (changes, skipped) = plan(&saved, &current)?;
+        assert_eq!(changes.len(), 1);
+        assert!(skipped.is_empty());
+        saved.settings[1].overridden = true;
+        let (changes, skipped) = plan(&saved, &current)?;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(skipped, [SPECS[1].name]);
         Ok(())
     }
 
@@ -279,7 +317,7 @@ mod tests {
         changed.settings[0].value = u32::MAX;
         assert!(plan(&changed, &current).is_err());
         // A read-only custom override should never prevent an unrelated edit.
-        assert!(plan(&changed, &changed).unwrap().is_empty());
+        assert!(plan(&changed, &changed).unwrap().0.is_empty());
         assert!(plan(&current, &changed).is_err());
     }
 
@@ -291,9 +329,9 @@ mod tests {
         save(root.path(), "test", &global, false)?;
         let (backups, skipped) = list(root.path())?;
         assert_eq!(skipped, 0);
-        let (current, changes) = restore(&backups[0])?;
-        assert_eq!(current, global);
-        assert!(changes.is_empty());
+        let plan = restore(&backups[0])?;
+        assert_eq!(plan.snapshot, global);
+        assert!(plan.changes.is_empty() && plan.skipped.is_empty());
         Ok(())
     }
 }

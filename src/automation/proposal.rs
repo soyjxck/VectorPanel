@@ -11,6 +11,8 @@ pub(crate) struct Plan {
     pub snapshot: Snapshot,
     pub changes: Vec<Change>,
     pub draft: Draft,
+    /// Saved overrides a restore can't bring back on this driver or GPU.
+    pub skipped: Vec<&'static str>,
     pub backup_only: bool,
 }
 
@@ -92,10 +94,11 @@ pub(crate) fn build(request: &Value) -> Result<Plan> {
             .iter()
             .find(|b| backup_id(b).ok().as_deref() == id.as_str())
             .context("Backup unavailable")?;
-        let (snapshot, changes) = backups::restore(b)?;
+        let plan = backups::restore(b)?;
         return Ok(Plan {
-            snapshot,
-            changes,
+            snapshot: plan.snapshot,
+            changes: plan.changes,
+            skipped: plan.skipped,
             draft: Draft::default(),
             backup_only: false,
         });
@@ -142,6 +145,7 @@ pub(crate) fn build(request: &Value) -> Result<Plan> {
         snapshot,
         changes,
         draft,
+        skipped: vec![],
         backup_only,
     })
 }
@@ -154,7 +158,8 @@ impl Plan {
                 "before":s.filter(|s|!s.implicit).map(|s|s.value),"was_overridden":s.is_some_and(|s|s.overridden),
                 "new_override":c.value,"requested_by":self.draft.source(c.id)})
         }).collect::<Vec<_>>();
-        json!({"profile":self.snapshot.profile,"backup_only":self.backup_only,"changes":changes,"applied":false})
+        json!({"profile":self.snapshot.profile,"backup_only":self.backup_only,"changes":changes,
+            "unavailable":self.skipped,"applied":false})
     }
 }
 

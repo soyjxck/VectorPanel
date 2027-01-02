@@ -6,12 +6,13 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    cell::Cell,
     ops::Deref,
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
 use windows::{
-    Foundation::{IClosable, TypedEventHandler},
+    Foundation::{IClosable, TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureSession,
@@ -41,7 +42,19 @@ use windows::{
 };
 
 const BUFFERS: i32 = 2;
-const RESIZED: &str = "The selected window changed size. Restart capture at the new size.";
+/// A copy that takes longer than this means the graphics device has hung.
+const STALLED: Duration = Duration::from_secs(3);
+
+/// Typed, so capture can tell a resize from a failing encoder.
+#[derive(Debug)]
+pub struct Resized;
+
+impl std::fmt::Display for Resized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The selected window changed size. Restart capture at the new size.")
+    }
+}
+impl std::error::Error for Resized {}
 
 impl PixelFormat {
     fn dxgi(self) -> DXGI_FORMAT {
@@ -58,24 +71,48 @@ impl PixelFormat {
     }
 }
 
-pub struct FrameSource(Capture);
+pub struct FrameSource {
+    capture: Capture,
+    readback: Readback,
+}
 
 impl FrameSource {
     pub fn new(target: Target, cursor: bool) -> Result<Self> {
-        Capture::new(target, cursor, Destination::Cpu, PixelFormat::Bgra8).map(Self)
+        Self::open(target, cursor, PixelFormat::Bgra8)
     }
 
     pub fn hdr(target: Target, cursor: bool) -> Result<Self> {
-        Capture::new(target, cursor, Destination::Cpu, PixelFormat::Rgba16Float).map(Self)
+        Self::open(target, cursor, PixelFormat::Rgba16Float)
     }
 
+    fn open(target: Target, cursor: bool, format: PixelFormat) -> Result<Self> {
+        Ok(Self {
+            capture: Capture::new(target, cursor, Destination::Cpu, format)?,
+            readback: Readback::default(),
+        })
+    }
+
+    #[cfg(test)]
     pub fn next(&mut self, timeout: Duration) -> Result<Option<Frame>> {
-        if !self.0.next(timeout)? {
-            return Ok(None);
-        }
-        let pixels = self.0.gpu.read()?;
-        ensure!(!self.0.target.closed(), "The selected window has closed.");
-        Ok(Some(pixels))
+        self.fetch(timeout, timeout)
+    }
+
+    /// Wait up to `arrival` for a new frame and up to `copy` for its pixels. A
+    /// copy that is still running is picked up by a later call.
+    pub(crate) fn fetch(&mut self, arrival: Duration, copy: Duration) -> Result<Option<Frame>> {
+        let wait = if self.readback.pending() {
+            arrival
+        } else {
+            if !self.capture.next(arrival)? {
+                return Ok(None);
+            }
+            self.readback.started();
+            copy
+        };
+        let gpu = &self.capture.gpu;
+        let frame = self.readback.finish(&gpu.context, &gpu.texture, wait)?;
+        self.capture.check_open()?;
+        Ok(frame)
     }
 }
 
@@ -110,13 +147,17 @@ impl GpuSource {
         &self.0.gpu.context
     }
 
+    pub(crate) fn check_open(&self) -> Result<()> {
+        self.0.check_open()
+    }
+
     /// The returned COM reference owns the same texture on every call.
     /// Cache its shader view and finish issuing reads before the next update.
     pub(crate) fn next(&mut self, timeout: Duration) -> Result<Option<ID3D11Texture2D>> {
         if !self.0.next(timeout)? {
             return Ok(None);
         }
-        ensure!(!self.0.target.closed(), "The selected window has closed.");
+        self.check_open()?;
         Ok(Some(self.0.gpu.texture.clone()))
     }
 }
@@ -186,6 +227,13 @@ impl Capture {
         {
             return Err(e.into());
         }
+        // Since Windows 11 24H2 the default interval holds updates to about 60 a
+        // second. Zero has no effect on its early builds.
+        if let Err(e) = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 })
+            && e.code() != E_NOINTERFACE
+        {
+            return Err(e.into());
+        }
         // Keep the Windows capture border. A notification carries no frame
         // or COM object and a full channel simply coalesces notifications.
         let (tx, arrived) = mpsc::sync_channel(1);
@@ -213,19 +261,24 @@ impl Capture {
         Ok(source)
     }
 
+    fn check_open(&self) -> Result<()> {
+        ensure!(!self.target.closed(), "The selected window has closed.");
+        Ok(())
+    }
+
     /// Wait for the newest frame. A stationary window need not produce any
     /// frames, so check for loss even on a timeout. Never use a desktop source.
     fn next(&mut self, timeout: Duration) -> Result<bool> {
         let start = Instant::now();
         loop {
-            ensure!(!self.target.closed(), "The selected window has closed.");
+            self.check_open()?;
             let remaining = timeout.saturating_sub(start.elapsed());
             match self
                 .arrived
                 .recv_timeout(remaining.min(Duration::from_millis(100)))
             {
                 Err(RecvTimeoutError::Timeout) => {
-                    ensure!(self.target.binding.validate()? == self.gpu.size, RESIZED);
+                    ensure!(self.target.binding.validate()? == self.gpu.size, Resized);
                     if start.elapsed() >= timeout {
                         return Ok(false);
                     }
@@ -356,7 +409,7 @@ impl Surface {
         let content = frame.ContentSize()?;
         ensure!(
             Size::checked(content.Width, content.Height)? == self.size,
-            RESIZED
+            Resized
         );
         let access = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?;
         let area = D3D11_BOX {
@@ -384,18 +437,72 @@ impl Surface {
         }
         Ok(())
     }
+}
 
-    fn read(&self) -> Result<Frame> {
-        read_staging(&self.context, &self.texture)
+/// One copy into a staging texture. A busy GPU can take a while to finish it,
+/// so the same copy is polled again instead of queueing another.
+#[derive(Default)]
+pub(crate) struct Readback(Cell<Option<Instant>>);
+
+impl Readback {
+    pub(crate) fn started(&self) {
+        self.0.set(Some(Instant::now()));
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// Returns nothing if the copy is still running after `wait`.
+    pub(crate) fn finish(
+        &self,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        wait: Duration,
+    ) -> Result<Option<Frame>> {
+        let Some(started) = self.0.get() else {
+            return Ok(None);
+        };
+        let frame = read_staging(context, texture, started, wait)?;
+        if frame.is_some() {
+            self.0.set(None);
+        }
+        Ok(frame)
+    }
+}
+
+fn copied(
+    started: Instant,
+    wait: Duration,
+    mut map: impl FnMut() -> windows::core::Result<()>,
+) -> Result<bool> {
+    let asked = Instant::now();
+    loop {
+        match map() {
+            Ok(()) => return Ok(true),
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                ensure!(
+                    started.elapsed() < STALLED,
+                    "The graphics device did not return a frame in time."
+                );
+                if asked.elapsed() >= wait {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
 /// Read a whole staging texture. Derive bounds from the resource so
 /// both raw and filtered captures have identical row and timeout checks.
-pub(crate) fn read_staging(
+fn read_staging(
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
-) -> Result<Frame> {
+    started: Instant,
+    wait: Duration,
+) -> Result<Option<Frame>> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: the resource is live and the descriptor is writable.
     unsafe { texture.GetDesc(&mut desc) };
@@ -410,29 +517,18 @@ pub(crate) fn read_staging(
     };
     let size = Size::checked(desc.Width.try_into()?, desc.Height.try_into()?)?;
     let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-    let start = Instant::now();
-    loop {
-        // SAFETY: only this worker maps the staging resource, always read-only.
-        let result = unsafe {
-            context.Map(
-                texture,
-                0,
-                D3D11_MAP_READ,
-                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
-                Some(&mut map),
-            )
-        };
-        match result {
-            Ok(()) => break,
-            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
-                ensure!(
-                    start.elapsed() < Duration::from_millis(200),
-                    "The graphics device did not return a frame in time."
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(e) => return Err(e.into()),
-        }
+    // SAFETY: only this worker maps the staging resource, always read-only.
+    let ready = copied(started, wait, || unsafe {
+        context.Map(
+            texture,
+            0,
+            D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+            Some(&mut map),
+        )
+    })?;
+    if !ready {
+        return Ok(None);
     }
     let _guard = Mapped(context, texture);
     let pitch = map.RowPitch as usize;
@@ -454,12 +550,12 @@ pub(crate) fn read_staging(
             unsafe { std::slice::from_raw_parts(map.pData.cast::<u8>().add(y * pitch), bytes) };
         pixels.extend_from_slice(row);
     }
-    Ok(Frame {
+    Ok(Some(Frame {
         width: size.width as u32,
         height: size.height as u32,
         format,
         pixels,
-    })
+    }))
 }
 
 struct Mapped<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
@@ -468,5 +564,32 @@ impl Drop for Mapped<'_> {
     fn drop(&mut self) {
         // SAFETY: constructed only after a successful Map of this subresource.
         unsafe { self.0.Unmap(self.1, 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_copy_is_retried_and_only_a_hang_fails() {
+        let busy = || Err(DXGI_ERROR_WAS_STILL_DRAWING.into());
+        let mut polls = 0;
+        let pending = copied(Instant::now(), Duration::ZERO, || {
+            polls += 1;
+            busy()
+        });
+        assert!(!pending.unwrap());
+        assert_eq!(polls, 1);
+        let hung = Instant::now().checked_sub(STALLED).unwrap();
+        assert!(copied(hung, Duration::ZERO, busy).is_err());
+        assert!(copied(hung, Duration::ZERO, || Ok(())).unwrap());
+        assert!(copied(Instant::now(), Duration::ZERO, || Err(E_NOINTERFACE.into())).is_err());
+        let mut left = 3;
+        let waited = copied(Instant::now(), STALLED, || {
+            left -= 1;
+            if left == 0 { Ok(()) } else { busy() }
+        });
+        assert!(waited.unwrap());
     }
 }

@@ -5,6 +5,7 @@ pub mod shelf;
 mod shortcuts;
 mod steam;
 
+pub use games::in_library;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,

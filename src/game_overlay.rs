@@ -43,6 +43,8 @@ pub const LOCAL_FPS: u32 = 128;
 const MAGIC: u32 = 0x3150_4756;
 const TTL: Duration = Duration::from_millis(1500);
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
+/// How long a renderer that stopped drawing may take to come back.
+const INTERRUPTION: Duration = Duration::from_secs(5);
 
 // Keep the layout in sync with the native DLL. No pointers or variable-length
 // fields cross the process boundary. Change the namespace on any ABI change.
@@ -107,6 +109,7 @@ pub struct Bridge {
     link: Option<Link>,
     missed: Option<(u32, Instant)>,
     undrawn: Option<u32>,
+    connected: Option<(u32, Instant)>,
 }
 
 impl Bridge {
@@ -128,7 +131,22 @@ impl Bridge {
 
     fn poll_allowed(&mut self, pid: Option<u32>, mode: Mode, now: Instant) -> Option<u32> {
         // The full image path must be approved before looking for any event.
-        self.poll_at(pid.filter(|_| mode != Mode::Desktop), now)
+        let pid = pid.filter(|_| mode != Mode::Desktop);
+        let active = self.poll_at(pid, now);
+        if let Some(pid) = active {
+            self.connected = Some((pid, now));
+        } else if self.undrawn.is_some() || self.connected.map(|(last, _)| last) != pid {
+            self.connected = None;
+        }
+        active
+    }
+
+    /// The focused game's renderer stopped a moment ago and may come back.
+    pub fn interrupted(&self, now: Instant) -> bool {
+        self.link.is_none()
+            && self
+                .connected
+                .is_some_and(|(_, at)| now.duration_since(at) < INTERRUPTION)
     }
 
     pub fn menu_failed(&self) -> bool {

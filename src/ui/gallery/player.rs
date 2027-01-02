@@ -89,13 +89,15 @@ struct Request {
 }
 
 impl Request {
+    /// True when playback reached the end of the video, false when it stopped
+    /// early or showed a single frame.
     fn run(
         self,
         ffmpeg: &Path,
         item: &Item,
         frames: SyncSender<Frame>,
         heartbeat: Receiver<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // For an end-of-file scrub, request the last visible frame.
         let offset = self.position.min((self.length - 1. / FPS).max(0.));
         let input = || -> Result<Job> {
@@ -146,7 +148,7 @@ impl Request {
             match heartbeat.try_recv() {
                 Ok(()) => last_ui = Instant::now(),
                 Err(TryRecvError::Empty) if last_ui.elapsed() < Duration::from_secs(1) => {}
-                _ => return Ok(()),
+                _ => return Ok(false),
             }
             ensure!(
                 last_decode.elapsed() < Duration::from_secs(12),
@@ -162,7 +164,7 @@ impl Request {
                     index > 0,
                     "No frame at this position. Seek earlier in the video."
                 );
-                return Ok(());
+                return Ok(true);
             }
             // Prime the output before starting the shared playback clock.
             if let Some(output) = &mut audio {
@@ -184,10 +186,10 @@ impl Request {
                     // The UI can fall behind while resizing. Discard stale
                     // frames instead of blocking audio or growing a queue.
                     if let Err(mpsc::TrySendError::Disconnected(_)) = frames.try_send(frame) {
-                        return Ok(());
+                        return Ok(false);
                     }
                     if !self.playing {
-                        return Ok(());
+                        return Ok(false);
                     }
                     index += 1;
                     continue;
@@ -201,7 +203,7 @@ impl Request {
 struct Session {
     heartbeat: SyncSender<()>,
     frames: Receiver<Frame>,
-    worker: JoinHandle<Result<()>>,
+    worker: JoinHandle<Result<bool>>,
 }
 
 impl Session {
@@ -292,10 +294,10 @@ impl Player {
                     .worker
                     .join()
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("Playback worker stopped.")));
-                if let Err(e) = result {
-                    self.error = Some(format!("{e:#}"));
-                } else if self.playing {
-                    self.position = length;
+                match result {
+                    Ok(true) if self.playing => self.position = length,
+                    Ok(_) => {}
+                    Err(e) => self.error = Some(format!("{e:#}")),
                 }
                 self.playing = false;
             } else {
@@ -435,6 +437,42 @@ pub(super) fn check_decode(ffmpeg: &Path, item: &Item) {
             assert_ne!(frames[0].rgb, frames[20].rgb);
         } else {
             assert_eq!(frames.len(), 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_real_end_moves_the_position_to_the_end() {
+        for (ended, expected) in [(false, 20.), (true, 180.)] {
+            let (heartbeat, _pulse) = mpsc::sync_channel(1);
+            let (tx, frames) = mpsc::sync_channel(2);
+            tx.send(Frame {
+                position: 20.,
+                rgb: vec![0; RGB_BYTES],
+            })
+            .unwrap();
+            let mut player = Player {
+                session: Some(Session {
+                    heartbeat,
+                    frames,
+                    worker: thread::spawn(move || Ok(ended)),
+                }),
+                playing: true,
+                ..Default::default()
+            };
+            let ctx = Context::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while player.session.is_some() {
+                player.poll(&ctx, 180.);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!player.playing && player.error.is_none());
+            assert_eq!(player.position, expected);
         }
     }
 }

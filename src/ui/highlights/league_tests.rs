@@ -142,14 +142,14 @@ fn synthetic_event_reaches_replay_request_once_and_only_when_ready() {
     });
     let ctx = Context::default();
     tx.send((Instant::now(), Status::Watching, moment)).unwrap();
-    assert!(!state.tick(&ctx, true, true));
+    assert_eq!(state.tick(&ctx, true, true, None), Ok(false));
     let pending = state.pending.as_mut().unwrap();
     assert_eq!(pending.moment, Moment::Kill);
     pending.due = Instant::now();
-    assert!(!state.tick(&ctx, true, false));
-    assert!(state.tick(&ctx, true, true));
-    assert!(!state.tick(&ctx, true, true));
+    assert_eq!(state.tick(&ctx, true, false, None), Ok(false));
+    assert_eq!(state.tick(&ctx, true, true, None), Ok(true));
+    assert_eq!(state.tick(&ctx, true, true, None), Ok(false));
     tx.send((Instant::now(), Status::Watching, moment)).unwrap();
-    assert!(!state.tick(&ctx, false, false));
+    assert_eq!(state.tick(&ctx, false, false, None), Ok(false));
     assert!(state.monitor.is_none() && state.pending.is_none());
 }

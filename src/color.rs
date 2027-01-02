@@ -1,11 +1,11 @@
 //! NVIDIA display output via the public NvAPI_Disp_ColorControl API. A preview
 //! is a real change. A worker restores the previous output on timeout or close.
-use anyhow::{Context, Result, ensure};
+use crate::display::Preview;
+use anyhow::{Result, bail, ensure};
 use nvidia_profile_sys as nv;
 use std::{
     ffi::{CString, c_char},
-    sync::mpsc,
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -95,6 +95,21 @@ impl Output {
             && self.range == requested.range
             && self.policy == requested.policy
             && (requested.colorimetry == AUTO || self.colorimetry == requested.colorimetry)
+    }
+
+    /// How far a choice is from the current selection. A YCbCr range says
+    /// nothing about the RGB range, and PC monitors expect full-range RGB.
+    pub fn distance(self, from: Output) -> (bool, u32, bool) {
+        let range = if self.rgb() && !from.rgb() {
+            0
+        } else {
+            from.range
+        };
+        (
+            self.format != from.format,
+            self.bits().abs_diff(from.bits()),
+            self.range != range,
+        )
     }
 
     // Preserve the active colour space across bit depth and range changes.
@@ -262,93 +277,104 @@ impl Display {
     }
 }
 
-pub struct Preview {
-    _lease: crate::display::Lease,
-    pub until: Instant,
-    decision: Option<mpsc::Sender<bool>>,
-    worker: Option<JoinHandle<Result<bool>>>,
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Put the previous output back, also if it takes `retry` some time to get a
+/// monitor back that dropped off the connection. Only undo what `ours` accepts.
+fn rollback(
+    previous: Output,
+    target: Output,
+    ours: impl Fn(Output) -> bool,
+    read: impl Fn() -> Result<Output>,
+    write: impl Fn(Output) -> Result<()>,
+    mut retry: impl FnMut() -> bool,
+) -> Result<()> {
+    loop {
+        let result = match read() {
+            Ok(now) if now == previous => return Ok(()),
+            Ok(now) if ours(now) => write(previous),
+            Ok(now) => bail!(
+                "The display output changed again during the preview. {} is active.",
+                now.summary()
+            ),
+            Err(error) => Err(error),
+        };
+        let Err(error) = result else { return Ok(()) };
+        if !retry() {
+            return Err(error.context(format!(
+                "Could not restore the previous colours. {} may still be active",
+                target.summary()
+            )));
+        }
+    }
+}
+
+fn settle(
+    previous: Output,
+    target: Output,
+    keep: bool,
+    read: impl Fn() -> Result<Output>,
+    write: impl Fn(Output) -> Result<()>,
+    retry: impl FnMut() -> bool,
+) -> Result<bool> {
+    if keep && let Ok(now) = read() {
+        ensure!(
+            now.matches(target),
+            "The display output changed again during the preview. {} is active.",
+            now.summary()
+        );
+        return Ok(true);
+    }
+    let ours = |now: Output| now.matches(target);
+    rollback(previous, target, ours, read, write, retry)?;
+    ensure!(
+        !keep,
+        "NVIDIA could not report the new colours. The previous colours were restored."
+    );
+    Ok(false)
+}
+
+fn retry_for(time: Duration) -> impl FnMut() -> bool {
+    let end = Instant::now() + time;
+    move || {
+        thread::sleep(Duration::from_millis(500));
+        Instant::now() < end
+    }
 }
 
 impl Preview {
-    pub fn begin(display: &Display, target: Output) -> Result<Self> {
-        let lease = crate::display::Lease::acquire()?;
+    pub fn output(display: &Display, target: Output) -> Result<Self> {
         ensure!(
             display.current != target && display.choices.contains(&target),
             "Select a supported colour setting."
         );
-        let previous = display.current;
-        let driver = Driver::open(&display.device)?;
-        ensure!(
-            driver.id == display.id && driver.current()? == previous && driver.supported(previous),
-            "Display settings changed. Refresh before previewing colours."
-        );
-        let (tx, rx) = mpsc::channel();
-        let (ready, start) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("colour-preview".into())
-            .spawn(move || {
-                if let Err(error) = driver.set(target) {
-                    let status = if driver.current().ok() == Some(previous) {
-                        Err(error)
-                    } else {
-                        driver
-                            .set(previous)
-                            .context("Could not restore the previous colour settings")
-                            .and(Err(error))
-                    };
-                    let _ = ready.send(status);
-                    return Ok(false);
-                }
-                let until = Instant::now() + Duration::from_secs(15);
-                let _ = ready.send(Ok(until));
-                let keep =
-                    rx.recv_timeout(until.saturating_duration_since(Instant::now())) == Ok(true);
-                ensure!(
-                    driver.current()?.matches(target),
-                    "Display output changed again. Check your colour settings."
-                );
-                if !keep {
-                    driver
-                        .set(previous)
-                        .context("Could not restore the previous colour settings")?;
-                }
-                Ok(keep)
-            })?;
-        let until = start.recv()??;
-        Ok(Self {
-            until,
-            decision: Some(tx),
-            worker: Some(worker),
-            _lease: lease,
+        let display = display.clone();
+        Self::start("colour-preview", move |watchdog| {
+            let previous = display.current;
+            let driver = Driver::open(&display.device)?;
+            ensure!(
+                driver.id == display.id
+                    && driver.current()? == previous
+                    && driver.supported(previous),
+                "Display settings changed. Refresh before previewing colours."
+            );
+            let read = || driver.current();
+            let write = |output| driver.set(output);
+            if let Err(error) = write(target) {
+                watchdog.finishing();
+                rollback(previous, target, |_| true, read, write, retry_for(TIMEOUT))?;
+                return Err(error.context("The previous colours were restored"));
+            }
+            let keep = watchdog.confirm();
+            settle(previous, target, keep, read, write, retry_for(TIMEOUT))
         })
-    }
-
-    pub fn finish(mut self, keep: bool) -> Result<bool> {
-        let _ = self
-            .decision
-            .take()
-            .unwrap()
-            .send(keep && Instant::now() < self.until);
-        self.worker
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| anyhow::anyhow!("Colour preview ended unexpectedly."))?
-    }
-}
-
-impl Drop for Preview {
-    fn drop(&mut self) {
-        self.decision.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
 
     #[test]
     fn manual_colours_preserve_the_desktop_and_map_bt2020() {
@@ -367,6 +393,110 @@ mod tests {
         assert_eq!(yuv.desktop_depth, 0);
         assert!(!yuv.automatic());
         assert!(!original.matches(original.manual(RGB, 4, 0)));
+    }
+
+    const BEFORE: Output = Output {
+        format: RGB,
+        colorimetry: 0,
+        bpc: 2,
+        range: 0,
+        policy: USER,
+        desktop_depth: 0,
+    };
+    const TARGET: Output = Output {
+        format: 3,
+        colorimetry: 2,
+        bpc: 4,
+        range: 1,
+        ..BEFORE
+    };
+
+    /// A monitor that is missing for a number of reads, then shows `active`.
+    struct Fake {
+        active: Cell<Output>,
+        missing: Cell<u32>,
+        writes: RefCell<Vec<Output>>,
+    }
+
+    impl Fake {
+        fn new(active: Output, missing: u32) -> Self {
+            Self {
+                active: Cell::new(active),
+                missing: Cell::new(missing),
+                writes: RefCell::default(),
+            }
+        }
+        fn read(&self) -> Result<Output> {
+            let left = self.missing.get();
+            self.missing.set(left.saturating_sub(1));
+            ensure!(left == 0, "No display");
+            Ok(self.active.get())
+        }
+        fn write(&self, output: Output) -> Result<()> {
+            self.writes.borrow_mut().push(output);
+            self.active.set(output);
+            Ok(())
+        }
+        fn settle(&self, keep: bool, mut retries: u32) -> Result<bool> {
+            let retry = || {
+                retries = retries.saturating_sub(1);
+                retries > 0
+            };
+            let write = |output| self.write(output);
+            settle(BEFORE, TARGET, keep, || self.read(), write, retry)
+        }
+    }
+
+    #[test]
+    fn a_missing_monitor_is_restored_when_it_returns() -> Result<()> {
+        let screen = Fake::new(TARGET, 5);
+        assert!(!screen.settle(false, 10)?);
+        assert_eq!(*screen.writes.borrow(), [BEFORE]);
+
+        let screen = Fake::new(TARGET, 5);
+        let error = screen.settle(true, 10).unwrap_err().to_string();
+        assert!(error.contains("previous colours were restored"), "{error}");
+        assert_eq!(screen.active.get(), BEFORE);
+
+        let screen = Fake::new(TARGET, 50);
+        let error = screen.settle(false, 10).unwrap_err().to_string();
+        assert!(error.contains("YCbCr 4:2:0"), "{error}");
+        assert!(error.contains("may still be active"), "{error}");
+        assert!(screen.writes.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_readable_preview_is_kept_reverted_or_left_to_another_app() -> Result<()> {
+        for keep in [true, false] {
+            let screen = Fake::new(TARGET, 0);
+            assert_eq!(screen.settle(keep, 0)?, keep);
+            assert_eq!(screen.active.get(), if keep { TARGET } else { BEFORE });
+
+            let other = Output { bpc: 3, ..BEFORE };
+            let screen = Fake::new(other, 0);
+            let error = screen.settle(keep, 10).unwrap_err().to_string();
+            assert!(error.contains("10 bpc  ·  Full is active"), "{error}");
+            assert!(screen.writes.borrow().is_empty());
+        }
+        let screen = Fake::new(BEFORE, 2);
+        assert!(!screen.settle(false, 10)?);
+        assert!(screen.writes.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn changing_to_rgb_prefers_full_range() {
+        let nearest = |from: Output, choices: &[Output]| {
+            *choices.iter().min_by_key(|o| o.distance(from)).unwrap()
+        };
+        let full = Output { bpc: 4, ..BEFORE };
+        let limited = Output { range: 1, ..full };
+        assert_eq!(nearest(TARGET, &[limited, full]), full);
+        assert_eq!(nearest(TARGET, &[limited]), limited);
+        // A chosen RGB range survives a change of depth.
+        let from = Output { bpc: 2, ..limited };
+        assert_eq!(nearest(from, &[full, limited]), limited);
     }
 
     #[test]

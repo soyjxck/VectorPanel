@@ -12,7 +12,7 @@ impl Panel {
         // measurements of one process with override feedback from another.
         let target = if !visible || cfg!(any(test, feature = "ui-smoke-test")) {
             None
-        } else if !game.monitoring() && (self.follow || game.automatic) {
+        } else if !game.monitoring() && (self.follow || game.following()) {
             self.foreground.as_ref()
         } else {
             game.selected_game()
@@ -52,7 +52,7 @@ impl Panel {
         ui.label(heading("DLSS activity", 17.));
         if game.monitoring() {
             ui.label(note("Following the frame monitor’s process."));
-        } else if game.automatic {
+        } else if game.following() {
             ui.label(note("Following the foreground game."));
         } else {
             ui.checkbox(&mut self.follow, "Follow foreground games for DLSS")
@@ -67,7 +67,7 @@ impl Panel {
             return;
         }
         let Some(monitor) = &self.monitor else {
-            ui.label(note(if game.automatic || self.follow {
+            ui.label(note(if game.following() || self.follow {
                 "Waiting for a recognised game."
             } else {
                 "Choose a running game above or enable foreground tracking."
@@ -117,7 +117,7 @@ fn phase(value: Phase) -> &'static str {
     match value {
         Phase::Unknown => "Unknown",
         Phase::Available => "Library found",
-        Phase::Initialized => "Initialized",
+        Phase::Initialized => "Initialised",
         Phase::Enabled => "Enabled",
         Phase::Loaded => "DLL loaded",
         Phase::Selected => "DLL selected",

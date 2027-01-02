@@ -230,7 +230,7 @@ impl State {
         self.factors.clone()
     }
 
-    pub(super) fn dl_only(&self) -> bool {
+    pub fn dl_only(&self) -> bool {
         !self.legacy() && self.factors.iter().all(|f| f.dl)
     }
 
@@ -250,7 +250,7 @@ impl State {
     pub fn with_dl_factors(&self, selection: DlFactors) -> Result<Self> {
         ensure!(
             self.dl_factors().is_some(),
-            "Direct DLDSR selection requires a recognized DL-only or empty table."
+            "Direct DLDSR selection requires a recognised DL-only or empty table."
         );
         Self::parse(
             self.edid(),

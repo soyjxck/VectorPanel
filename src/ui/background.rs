@@ -7,6 +7,7 @@ use crate::widgets::{Context, ViewportCommand};
 #[derive(Default)]
 pub(super) struct Background {
     tray: Option<Tray>,
+    icon: bool,
     pub error: Option<String>,
     start_hidden: bool,
     pub(super) hidden: bool,
@@ -22,6 +23,10 @@ impl Background {
         if !cfg!(feature = "ui-smoke-test") {
             match Tray::new(cc) {
                 Ok(tray) => {
+                    state.icon = tray.visible();
+                    if !state.icon {
+                        state.error = Some("Windows could not add the tray icon. VectorPanel keeps trying. Until then, closing the window exits it.".into());
+                    }
                     state.tray = Some(tray);
                     state.start_hidden = start_hidden;
                 }
@@ -31,12 +36,16 @@ impl Background {
         state
     }
 
+    fn has_icon(&self) -> bool {
+        self.tray.as_ref().is_some_and(Tray::visible)
+    }
+
     pub fn available(&self) -> bool {
-        self.tray.is_some() || cfg!(feature = "ui-smoke-test")
+        self.has_icon() || cfg!(feature = "ui-smoke-test")
     }
 
     pub fn notify(&mut self, title: &str, body: &str, target: Action) {
-        if let Some(tray) = &self.tray {
+        if let Some(tray) = self.tray.as_ref().filter(|t| t.visible()) {
             self.error = tray
                 .notify(title, body, target)
                 .err()
@@ -88,7 +97,7 @@ fn disposition(close: bool, exit: bool, hide: bool, confirm: bool) -> Decision {
 }
 
 impl App {
-    pub(super) fn schedule_background_checks(&self) {
+    pub(super) fn schedule_background_checks(&self, ctx: &Context) {
         if let Some(tray) = &self.background.tray {
             crate::tray::metrics::publish(|| self.performance.assistant_stats());
             crate::tray::publish_capture(
@@ -112,7 +121,7 @@ impl App {
                 || self.driver.app.game_overlay
                 || self.capture.following()
                 || self.programs.track_recent()
-                || self.performance.follows_games()
+                || self.follows_statistics(ctx)
                 || self.performance.overlay_active();
             let automatic = self.driver.automatic || self.driver.automatic_app;
             // GPUI's immediate viewport shares its event processing with the
@@ -154,6 +163,8 @@ impl App {
             | Action::ReviewReplay
             | Action::ReviewSave
             | Action::ReviewStop => {
+                // This tab has the window choice and shows why a start failed.
+                self.capture_tab = super::capture::Tab::Video;
                 self.go(Page::Capture);
                 self.capture_review = Some(action);
             }
@@ -168,10 +179,14 @@ impl App {
     }
 
     pub(super) fn poll_background(&mut self, ctx: &Context) {
+        let icon = self.background.has_icon();
+        if icon && !self.background.icon {
+            self.background.error = None;
+        }
+        self.background.icon = icon;
         while let Some(action) = self.background.tray.as_ref().and_then(Tray::poll) {
-            if action == Action::Unavailable {
-                self.background.tray = None;
-                self.background.error = Some("Windows could not restore the tray icon. Closing the window now exits VectorPanel.".into());
+            if action == Action::Unavailable && !self.background.has_icon() {
+                self.background.error = Some("Windows could not restore the tray icon. VectorPanel keeps trying. Until then, closing the window exits it.".into());
             }
             if !matches!(action, Action::Exit | Action::Overlay) || self.modal_open() {
                 self.overlay.close();
@@ -256,7 +271,7 @@ impl App {
         bg.minimized = minimized;
         let exit = std::mem::take(&mut bg.exit_requested);
         let start_hidden = std::mem::take(&mut bg.start_hidden);
-        let hide = bg.tray.is_some()
+        let hide = bg.has_icon()
             && (start_hidden
                 || (close && self.driver.app.close_to_tray)
                 || (just_minimized && self.driver.app.minimize_to_tray));
@@ -271,6 +286,7 @@ impl App {
             exit,
             hide,
             !self.editor.changes.is_empty()
+                || self.editor.saving()
                 || downloading
                 || capture_active
                 || self.gallery.exporting()

@@ -62,6 +62,75 @@ fn fragmented_csv_supports_quotes_bom_seconds_and_reordered_headers() {
 }
 
 #[test]
+fn a_name_outside_utf8_does_not_reject_the_row() {
+    let mut csv = HEADER.as_bytes().to_vec();
+    csv.extend(b"Pok\xe9mon.exe,42,0x1,1000,12\nGame.exe,42,0x1,1016,16\n");
+    let mut names = Vec::new();
+    stream::read(Chunks(&csv), |event| {
+        if let Event::Frame(frame) = event {
+            names.push((frame.name.to_owned(), frame.duration_ms));
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(
+        names,
+        [
+            ("Pok\u{fffd}mon.exe".to_owned(), 12.),
+            ("Game.exe".to_owned(), 16.)
+        ]
+    );
+}
+
+#[test]
+fn a_saved_report_survives_a_later_problem() {
+    let saved = || super::Saved {
+        csv: "report.csv".into(),
+        fps: 60.,
+        count: 100,
+        warning: None,
+    };
+    let problem = || Err(anyhow::anyhow!("PresentMon stopped."));
+    let kept = super::outcome(Ok(Some(saved())), problem())
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.count, 100);
+    assert_eq!(kept.warning.as_deref(), Some("PresentMon stopped."));
+    let clean = super::outcome(Ok(Some(saved())), Ok(())).unwrap().unwrap();
+    assert!(clean.warning.is_none());
+    assert!(super::outcome(Ok(None), problem()).is_err());
+    assert!(super::outcome(Err(anyhow::anyhow!("Disk full")), Ok(())).is_err());
+    let result = super::outcome(Err(anyhow::anyhow!("Only the CSV was saved")), problem());
+    let Err(error) = result else {
+        panic!("Both operations failed")
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("PresentMon stopped") && message.contains("Only the CSV was saved"));
+}
+
+#[test]
+fn readers_that_never_end_share_one_deadline() {
+    let (open, pipe) = std::sync::mpsc::channel::<()>();
+    let pipe = std::sync::Arc::new(std::sync::Mutex::new(pipe));
+    let stuck = || {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || drop(pipe.lock().map(|pipe| pipe.recv())))
+    };
+    let (first, second) = (stuck(), stuck());
+    let deadline = Instant::now() + Duration::from_millis(100);
+    assert!(super::join(first, deadline, "First").is_err());
+    let late = Instant::now();
+    assert!(super::join(second, deadline, "Second").is_err());
+    assert!(late.elapsed() < Duration::from_millis(90));
+    let done = std::thread::spawn(|| 7);
+    while !done.is_finished() {
+        std::thread::yield_now();
+    }
+    assert_eq!(super::join(done, deadline, "Third").unwrap(), 7);
+    drop(open);
+}
+
+#[test]
 fn rejects_invalid_rows_ambiguous_headers_and_runaway_records() {
     let csv = format!(
         "{HEADER}Game.exe,42,0x1,1,NaN\nGame.exe,42,0x1,2,0\nGame.exe,42,0x1,3,-1\nGame.exe,42,0x0,4,20\nGame.exe,42,0x1,inf,20\n"

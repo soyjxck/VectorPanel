@@ -4,8 +4,8 @@
 mod readback;
 mod runtime;
 mod target;
-pub use readback::FrameSource;
-pub(crate) use readback::{GpuSource, read_staging};
+pub use readback::{FrameSource, Resized};
+pub(crate) use readback::{GpuSource, Readback};
 pub use target::{Choice, Target};
 #[cfg(test)]
 mod dummy;

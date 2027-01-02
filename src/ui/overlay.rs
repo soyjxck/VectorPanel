@@ -1,6 +1,6 @@
 //! A native, topmost control panel. Only an explicit command can start a
 //! capture. Opening the menu or enabling its own shortcut never starts one.
-use super::{App, Page, capture::Tab, performance::Geometry, theme::*};
+use super::{App, Page, capture::Tab, performance::Geometry, picker, theme::*};
 use crate::widgets::*;
 use crate::{
     capture::{Mode, Snapshot},
@@ -13,13 +13,30 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 mod colour;
 mod game;
 mod menu;
 mod visibility;
 
 const TITLE: &str = "VectorPanel overlay";
+const FINISH_DIALOG: &str = "Finish the open dialog in VectorPanel first";
+/// Every row of the home view and the capture source below them.
+const MENU_HEIGHT: f32 = 770.;
+
+#[derive(Clone, Copy)]
+struct Notice {
+    at: Instant,
+    text: &'static str,
+    /// Failures and direct answers to a key press remain visible in quiet mode.
+    alert: bool,
+}
+
+impl Notice {
+    fn visible(self, quiet: bool) -> bool {
+        (self.alert || !quiet) && self.at.elapsed() < Duration::from_secs(3)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     game: game::Session,
@@ -27,14 +44,20 @@ pub(super) struct State {
     first: bool,
     display: Option<Geometry>,
     focused_since: Option<Instant>,
+    /// A file dialog opened from the menu has the focus.
+    dialog: bool,
     retire_windows: bool,
     view: View,
     parent: View,
     colour: colour::State,
-    message: Option<String>,
-    desktop_notice: Option<(Instant, &'static str)>,
+    message: Option<(Tone, String)>,
+    /// Capture notifications are turned off.
+    quiet: bool,
+    desktop_notice: Option<Notice>,
     visibility: visibility::State,
     shot: Option<Shot>,
+    /// The screenshot shows a whole display, with every window on it.
+    shot_of_display: bool,
 }
 
 enum Shot {
@@ -83,6 +106,10 @@ impl State {
     pub(super) fn saving(&self) -> bool {
         self.shot.is_some()
     }
+    /// Keep VectorPanel's own windows off the display until it is captured.
+    pub(super) fn clearing_display(&self) -> bool {
+        self.saving() && self.shot_of_display
+    }
     pub(super) fn colour_preview(&self) -> bool {
         self.colour.previewing()
     }
@@ -91,6 +118,9 @@ impl State {
     }
     pub(super) fn camera_open(&self) -> bool {
         self.open && self.view == View::Panel(Tab::Camera)
+    }
+    pub(super) fn reads_statistics(&self) -> bool {
+        self.open && matches!(self.view, View::Game | View::Assistant)
     }
     #[cfg(feature = "ui-smoke-test")]
     pub(super) fn smoke_name(&self) -> Option<String> {
@@ -127,6 +157,7 @@ impl State {
         } else if !self.saving() {
             self.open = true;
             self.first = true;
+            self.message = None;
             self.focused_since = None;
             self.view = View::Home;
             self.parent = View::Home;
@@ -139,6 +170,18 @@ impl State {
         self.first = false;
         self.display = None;
         self.focused_since = None;
+        self.dialog = false;
+    }
+
+    /// Keeps the menu open behind its own file dialog. True once the dialog is
+    /// gone and the menu needs the focus back.
+    fn dialog_closed(&mut self, open: bool) -> bool {
+        if !self.dialog {
+            return false;
+        }
+        self.focused_since = None;
+        self.dialog = open;
+        !open
     }
 
     fn lost_focus(&mut self, focused: bool, now: Instant) -> bool {
@@ -172,13 +215,15 @@ impl State {
         &mut self,
         options: &crate::capture::Options,
         then: AfterShot,
+        windows_shown: bool,
     ) -> Result<(), String> {
         if self.saving() {
             return Err("A screenshot is already in progress.".to_owned());
         }
         // Pin the requested source before waiting for the menu to disappear.
         let source = options.snapshot().map_err(|e| format!("{e:#}"))?;
-        let delay = if self.open || self.in_game() {
+        self.shot_of_display = matches!(source, Snapshot::Display(_) | Snapshot::Hdr(..));
+        let delay = if self.open || self.in_game() || (windows_shown && self.shot_of_display) {
             Duration::from_millis(300)
         } else {
             Duration::ZERO
@@ -248,15 +293,18 @@ impl State {
     }
 }
 
-fn screen(ctx: &Context) -> Vec2 {
-    // SAFETY: these indices request the primary monitor's pixel dimensions.
-    let size = unsafe {
-        vec2(
-            GetSystemMetrics(SM_CXSCREEN) as f32,
-            GetSystemMetrics(SM_CYSCREEN) as f32,
-        )
-    };
-    size / ctx.pixels_per_point()
+/// The window manager multiplies a position by the scale of the window it
+/// moves. The main window can be on a display with another scale.
+fn window_position(ctx: &Context, id: ViewportId, origin: Pos2, primary: Geometry) -> Pos2 {
+    let scale = ctx
+        .input(|i| {
+            i.raw
+                .viewports
+                .get(&id)
+                .and_then(|v| v.native_pixels_per_point)
+        })
+        .unwrap_or(primary.scale);
+    origin / (scale * ctx.zoom_factor())
 }
 
 // This shell hint can misclassify games using fullscreen optimizations.
@@ -269,23 +317,33 @@ fn exclusive_fullscreen() -> bool {
     }
 }
 
+// Behind an open dialog, a shortcut may keep or stop a capture, never start one.
+fn allowed_behind_dialog(action: KeyAction, capture: Option<Mode>) -> bool {
+    match action {
+        KeyAction::Save | KeyAction::Mark => true,
+        KeyAction::Record => capture.is_some_and(Mode::recording),
+        KeyAction::Replay => capture.is_some_and(Mode::replaying),
+        _ => false,
+    }
+}
+
 impl App {
     pub(super) fn overlay_tick(&mut self, ctx: &Context) {
         self.overlay.retire_windows = false;
-        if !self.driver.app.capture_notifications
-            || self
-                .overlay
-                .desktop_notice
-                .is_some_and(|(time, _)| time.elapsed() >= Duration::from_secs(3))
+        if self
+            .overlay
+            .desktop_notice
+            .is_some_and(|notice| !notice.visible(!self.driver.app.capture_notifications))
         {
             self.overlay.desktop_notice = None;
         }
         if cfg!(feature = "ui-smoke-test") {
             return;
         }
-        let blocked = self.modal_open()
+        let leaving = self.quitting
             || self.updates.restarting()
             || self.driver.task() == Some(super::Task::Launch);
+        let blocked = leaving || self.modal_open();
         if let Some(result) = self.overlay.advance(ctx) {
             let saved = result.is_ok();
             let message = self.overlay.finish_shot(
@@ -293,21 +351,44 @@ impl App {
                 &mut self.gallery,
                 blocked || self.overlay.in_game() || !self.overlay.desktop_allowed(),
             );
-            self.overlay.game_notice(if saved {
-                "Screenshot saved to Gallery"
+            if saved {
+                self.overlay.game_notice("Screenshot saved to Gallery");
             } else {
-                "Screenshot failed. Check Capture in VectorPanel."
-            });
-            if let Some(text) = &message {
+                self.overlay
+                    .game_alert("Screenshot failed. Check Capture in VectorPanel.");
+            }
+            if let Some(text) = &message
+                && (!saved || self.driver.app.capture_notifications)
+            {
                 self.background
                     .notify("VectorPanel screenshot", text, Action::Capture);
             }
-            self.overlay.message = message;
+            let tone = if saved { Tone::Success } else { Tone::Error };
+            self.overlay.message = message.map(|text| (tone, text));
+            // Bring back the HUD and timer that were hidden for the capture.
+            ctx.request_repaint();
+        }
+        if blocked {
+            self.overlay.close();
+        }
+        if self.shortcuts.unconfirmed() && !leaving {
+            let text =
+                "Windows could not verify the shortcut. Run the game without administrator rights.";
+            self.overlay.game_alert(text);
+            self.background
+                .notify("VectorPanel shortcut", text, Action::Open);
         }
         // Always drain the queue. Never start a delayed recording on dismissal
         // of a modal, driver change, or close confirmation.
         while let Some(action) = self.shortcuts.poll() {
-            if !blocked && (!self.overlay.colour_preview() || action == KeyAction::Menu) {
+            if leaving {
+                continue;
+            }
+            if blocked && !allowed_behind_dialog(action, self.capture.mode()) {
+                self.overlay.game_alert(FINISH_DIALOG);
+                self.background
+                    .notify("VectorPanel shortcut", FINISH_DIALOG, Action::Open);
+            } else if !self.overlay.colour_preview() || action == KeyAction::Menu {
                 if self.overlay.in_game() {
                     self.game_command(Command::Shortcut(action));
                 } else {
@@ -315,11 +396,11 @@ impl App {
                 }
             }
         }
-        if blocked {
-            self.overlay.close();
+        if leaving {
             self.overlay.clear_game_frame();
             return;
         }
+        // The menu is closed behind a dialog. The HUD, timer and notices stay.
         if self.overlay.in_game() {
             self.render_game_overlay(ctx);
             return;
@@ -346,15 +427,22 @@ impl App {
             );
             return;
         }
+        let hide = self.driver.app.hide_overlay_in_captures;
         if !self.overlay.open {
-            if let Some((_, message)) = self.overlay.desktop_notice
-                && self.driver.app.capture_notifications
+            if let Some(notice) = self.overlay.desktop_notice
+                && notice.visible(!self.driver.app.capture_notifications)
                 && !self.overlay.saving()
             {
-                self.overlay.show_notice(ctx, message);
+                let primary = self.performance.primary_display();
+                self.overlay.show_notice(ctx, notice.text, primary, hide);
             }
-            if self.driver.app.capture_indicator && !self.overlay.saving() {
-                self.capture_indicator(ctx);
+            if self.driver.app.capture_indicator
+                && self.capture_active()
+                && !self.overlay.saving()
+                && !self.overlay.game_interrupted()
+            {
+                let primary = self.performance.primary_display();
+                self.capture_indicator(ctx, primary, hide);
             }
             return;
         }
@@ -372,27 +460,21 @@ impl App {
         let origin = (display.pixels.min + vec2(18., top) * scale).round();
         let menu_size = vec2(
             (size.x - 36.).clamp(320., 450.),
-            (size.y - top - bottom).clamp(240., 655.),
+            (size.y - top - bottom).clamp(240., MENU_HEIGHT),
         );
         let id = ViewportId::from_hash_of("vp-game-menu");
-        let current_scale = ctx
-            .input(|i| {
-                i.raw
-                    .viewports
-                    .get(&id)
-                    .and_then(|v| v.native_pixels_per_point)
-            })
-            .unwrap_or(primary.scale);
         let builder = ViewportBuilder::default()
             .with_title(TITLE)
-            .with_position(origin / (current_scale * zoom))
+            .with_position(window_position(ctx, id, origin, primary))
             .with_inner_size(menu_size)
+            .with_capture_excluded(hide)
             .with_taskbar(false)
             .with_always_on_top()
             .with_active(true);
         let mut command = None;
         ctx.show_viewport_immediate(id, builder, |ctx, _| {
-            if first {
+            let dialogs = picker::open_dialogs();
+            if self.overlay.dialog_closed(dialogs > 0) || first {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
             // The viewport's scale can change when it moves across displays.
@@ -420,6 +502,7 @@ impl App {
             } else {
                 self.menu(ctx)
             };
+            self.overlay.dialog |= picker::open_dialogs() > dialogs;
         });
         if let Some(command) = command {
             // A hidden main window needs another paint to retire a menu
@@ -450,8 +533,10 @@ impl App {
                 let opts = &self.capture.options;
                 let path = if let Some(window) = opts.window.as_ref().filter(|_| opts.window_only) {
                     let Some(exe) = window.image().filter(|_| window.check().is_ok()) else {
-                        self.overlay.message =
-                            Some("The selected game is no longer available.".into());
+                        self.overlay.message = Some((
+                            Tone::Error,
+                            "The selected game is no longer available.".into(),
+                        ));
                         return;
                     };
                     Some(exe.to_owned())
@@ -462,17 +547,7 @@ impl App {
                     self.overlay.close();
                     self.background.restore(ctx);
                     self.go(Page::Settings);
-                    match crate::profiles::read(path.as_deref()) {
-                        Ok(snapshot) => {
-                            let name = snapshot.profile.clone();
-                            self.editor.open(name, snapshot);
-                            self.editor.filter = "RTX".into();
-                        }
-                        Err(e) => {
-                            self.editor.error =
-                                Some(format!("Could not read the RTX profile. {e:#}"))
-                        }
-                    }
+                    self.editor.find(path, "RTX");
                 }
             }
             Command::Mute => self.capture.toggle_mic(),
@@ -495,7 +570,7 @@ impl App {
                         self.background
                             .notify("VectorPanel capture", &e, Action::Capture);
                     }
-                    self.overlay.message = Some(e);
+                    self.overlay.message = Some((Tone::Error, e));
                 }
             },
         }
@@ -512,12 +587,8 @@ impl App {
                 self.highlights.mark_moment()?;
             }
             KeyAction::Metrics => self.performance.toggle_overlay(),
-            KeyAction::Screenshot => self
-                .overlay
-                .request_shot(&self.capture.options, AfterShot::Notify)?,
-            KeyAction::Photo => self
-                .overlay
-                .request_shot(&self.capture.options, AfterShot::Edit)?,
+            KeyAction::Screenshot => self.screenshot(AfterShot::Notify)?,
+            KeyAction::Photo => self.screenshot(AfterShot::Edit)?,
             KeyAction::Save => self.capture.save_replay()?,
             KeyAction::Record | KeyAction::Replay => {
                 let requested = if action == KeyAction::Record {
@@ -531,22 +602,36 @@ impl App {
         Ok(())
     }
 
-    fn capture_indicator(&self, ctx: &Context) {
+    fn screenshot(&mut self, then: AfterShot) -> Result<(), String> {
+        let windows_shown = self.performance.overlay_active()
+            || self.overlay.desktop_notice.is_some()
+            || (self.driver.app.capture_indicator && self.capture_active());
+        self.overlay
+            .request_shot(&self.capture.options, then, windows_shown)
+    }
+
+    fn capture_indicator(&self, ctx: &Context, primary: Geometry, hide: bool) {
         let (Some(label), Some(time)) = (self.capture_label(), self.capture.elapsed()) else {
             return;
         };
         let mic = self.capture.mic_status();
         let pending = self.highlights.countdown();
         let label = pending.as_deref().unwrap_or(label);
+        let id = ViewportId::from_hash_of("vp-timer");
+        let scale = primary.scale * ctx.zoom_factor();
+        let origin = (primary.pixels.center_top() + vec2(-172., 18.) * scale)
+            .max(primary.pixels.min)
+            .round();
         let builder = ViewportBuilder::default()
             .with_title("VectorPanel capture timer")
-            .with_position([(screen(ctx).x / 2. - 172.).max(0.), 18.])
+            .with_position(window_position(ctx, id, origin, primary))
+            .with_capture_excluded(hide)
             .with_inner_size([344., 38.])
             .with_taskbar(false)
             .with_mouse_passthrough(true)
             .with_always_on_top()
             .with_active(false);
-        ctx.show_viewport_immediate(ViewportId::from_hash_of("vp-timer"), builder, |ctx, _| {
+        ctx.show_viewport_immediate(id, builder, |ctx, _| {
             let c = colors(ctx.theme() == Theme::Dark);
             CentralPanel::default()
                 .frame(Frame::new().fill(c.surface))
@@ -587,6 +672,50 @@ mod tests {
         assert!(state.lost_focus(false, now + Duration::from_millis(500)));
     }
     #[test]
+    fn the_menu_stays_open_behind_its_own_file_dialog() {
+        let mut state = State::default();
+        state.toggle();
+        let now = Instant::now();
+        let after = |ms| now + Duration::from_millis(ms);
+        assert!(!state.dialog_closed(true));
+        assert!(!state.lost_focus(true, now));
+        state.dialog = true;
+        // The dialog takes the focus a moment after the click.
+        for (focused, at) in [(true, 300), (false, 600), (false, 9000)] {
+            assert!(!state.dialog_closed(true));
+            assert!(!state.lost_focus(focused, after(at)));
+        }
+        assert!(state.dialog_closed(false));
+        assert!(!state.lost_focus(false, after(9100)));
+        assert!(!state.dialog_closed(false));
+        assert!(!state.lost_focus(true, after(9200)));
+        assert!(state.lost_focus(false, after(9500)));
+        state.dialog = true;
+        state.close();
+        assert!(!state.dialog);
+    }
+
+    #[test]
+    fn a_shortcut_behind_a_dialog_can_save_or_stop_but_never_start() {
+        use KeyAction::*;
+        for mode in [
+            None,
+            Some(Mode::Record),
+            Some(Mode::Replay),
+            Some(Mode::Both),
+        ] {
+            assert!(allowed_behind_dialog(Save, mode) && allowed_behind_dialog(Mark, mode));
+            for action in [Menu, Screenshot, Photo, Filters, Metrics] {
+                assert!(!allowed_behind_dialog(action, mode));
+            }
+            for (action, feature) in [(Record, Mode::Record), (Replay, Mode::Replay)] {
+                let stops = mode.is_some_and(|m| m.toggled(feature) != Some(Mode::Both));
+                assert_eq!(allowed_behind_dialog(action, mode), stops);
+            }
+        }
+    }
+
+    #[test]
     fn menu_back_and_reopen_cannot_start_a_capture() {
         let mut state = State::default();
         state.toggle();
@@ -614,13 +743,69 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_menu_does_not_show_an_old_message() {
+        let mut state = State {
+            message: Some((Tone::Error, "Choose a window.".into())),
+            ..Default::default()
+        };
+        state.toggle();
+        assert!(state.open && state.message.is_none());
+    }
+
+    #[test]
+    fn display_screenshots_wait_for_visible_windows_to_disappear() {
+        let options = crate::capture::Options {
+            window_only: false,
+            ..Default::default()
+        };
+        for (windows_shown, waits) in [(true, true), (false, false)] {
+            let mut state = State::default();
+            state
+                .request_shot(&options, AfterShot::Notify, windows_shown)
+                .unwrap();
+            assert!(state.clearing_display());
+            let Some(Shot::Hiding(at, ..)) = state.shot else {
+                panic!("the screenshot did not wait")
+            };
+            assert_eq!(at > Instant::now() + Duration::from_millis(50), waits);
+        }
+    }
+
+    #[test]
+    fn a_notice_stays_on_a_primary_display_with_another_scale() {
+        let ctx = Context::default();
+        let id = ViewportId::from_hash_of("vectorpanel-capture-notice");
+        let primary = Geometry {
+            pixels: Rect::from_min_size(Pos2::ZERO, vec2(3840., 2160.)),
+            scale: 1.5,
+        };
+        for native in [None, Some(1.5), Some(1.)] {
+            let mut input = RawInput::default();
+            if let Some(native) = native {
+                input
+                    .viewports
+                    .entry(id)
+                    .or_default()
+                    .native_pixels_per_point = Some(native);
+            }
+            let output = ctx.run(input, |ctx| {
+                State::default().show_notice(ctx, "test", primary, true)
+            });
+            let builder = &output.viewport_output[&id].builder;
+            let origin = builder.position.unwrap() * native.unwrap_or(1.5);
+            assert_eq!(origin.round(), pos2(1629., 1995.));
+            assert!(builder.capture_excluded);
+        }
+    }
+
+    #[test]
     fn a_photo_cannot_bypass_a_missing_source_or_interrupt_a_confirmation() {
         let mut state = State::default();
         let options = crate::capture::Options {
             window_only: true,
             ..Default::default()
         };
-        assert!(state.request_shot(&options, AfterShot::Edit).is_err());
+        assert!(state.request_shot(&options, AfterShot::Edit, true).is_err());
         assert!(!state.saving());
         let mut gallery = Default::default();
         for (mode, blocked) in [(AfterShot::Edit, true), (AfterShot::Notify, false)] {
@@ -648,9 +833,13 @@ mod tests {
             ..Default::default()
         };
         state
-            .request_shot(&options, AfterShot::Edit)
+            .request_shot(&options, AfterShot::Edit, false)
             .map_err(anyhow::Error::msg)?;
-        assert!(state.request_shot(&options, AfterShot::Notify).is_err());
+        assert!(
+            state
+                .request_shot(&options, AfterShot::Notify, false)
+                .is_err()
+        );
         state.close();
         let ctx = Context::default();
         let limit = Instant::now() + Duration::from_secs(12);

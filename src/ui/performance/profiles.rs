@@ -37,7 +37,22 @@ impl Profiles {
         name.and_then(|k| self.named.get_mut(k)).unwrap_or(base)
     }
 
-    pub(super) fn controls(&mut self, ui: &mut Ui, game: Option<&Path>, base: &mut Layout) -> bool {
+    /// The layout can be gone by the time a game is chosen for it.
+    pub(super) fn link(&mut self, name: String, game: String) -> bool {
+        let exists = self.named.contains_key(&name);
+        if exists {
+            self.bindings.insert(game, name);
+        }
+        exists
+    }
+
+    pub(super) fn controls(
+        &mut self,
+        ui: &mut Ui,
+        game: Option<&Path>,
+        base: &mut Layout,
+        picker: &mut Picker<(String, String)>,
+    ) -> bool {
         let mut changed = false;
         card(ui)
             .inner_margin(Margin::symmetric(18, 10))
@@ -103,17 +118,27 @@ impl Profiles {
                             }
                             changed = true;
                         }
-                        if flat(ui, "Link game…").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .set_title("Choose a game for this HUD layout")
-                                .add_filter("Game executable", &["exe"])
-                                .pick_file()
-                            && let Some(key) = path.to_str().and_then(crate::running::key)
+                        if ui
+                            .add_enabled_ui(!picker.busy(), |ui| flat(ui, "Link game…"))
+                            .inner
+                            .clicked()
                         {
-                            self.bindings.insert(key, name.clone());
-                            changed = true;
+                            let name = name.clone();
+                            picker.open(ui.ctx(), move || {
+                                let path = rfd::FileDialog::new()
+                                    .set_title("Choose a game for this HUD layout")
+                                    .add_filter("Game executable", &["exe"])
+                                    .pick_file()?;
+                                Some((name, crate::running::key(path.to_str()?)?))
+                            });
                         }
-                        if flat(ui, "Remove layout").clicked() {
+                        // A second click never confirms for another layout.
+                        if ui
+                            .push_id(&name, |ui| {
+                                flat_twice(ui, "Remove layout", "Remove it and its links?")
+                            })
+                            .inner
+                        {
                             self.named.remove(&name);
                             self.bindings.retain(|_, linked| linked != &name);
                             self.name.clear();
@@ -149,6 +174,17 @@ impl Profiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_only_to_a_layout_that_still_exists() {
+        let mut profiles = Profiles::default();
+        let game = r"c:\games\game.exe";
+        assert!(!profiles.link("Racing".into(), game.into()) && profiles.empty());
+        profiles.named.insert("Racing".into(), Layout::default());
+        assert!(profiles.link("Racing".into(), game.into()));
+        assert_eq!(profiles.bindings[game], "Racing");
+    }
+
     #[test]
     fn same_name_elsewhere_uses_global_layout() {
         let mut profiles = Profiles::default();

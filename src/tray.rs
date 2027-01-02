@@ -7,16 +7,23 @@ use std::{
     cell::{Cell, OnceCell},
     io,
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{
+            CloseHandle, HWND, LPARAM, LRESULT, POINT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+        },
         Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics},
         System::{
             LibraryLoader::GetModuleHandleW,
-            Threading::{GetCurrentProcess, OpenProcessToken},
+            Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject},
         },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -74,7 +81,7 @@ impl Action {
 
 // One name per Windows logon and installation path. FindWindowW also restricts
 // discovery to the caller's desktop. Portable and development copies stay separate.
-fn class_name() -> Result<Vec<u16>> {
+fn instance_name(prefix: &str) -> Result<Vec<u16>> {
     let mut token = null_mut();
     let mut stats = TOKEN_STATISTICS::default();
     let mut size = 0;
@@ -100,14 +107,63 @@ fn class_name() -> Result<Vec<u16>> {
     // SAFETY: this reads the current process token's administrator status.
     hash.update([u8::from(unsafe { IsUserAnAdmin() } != 0)]);
     hash.update(path.as_os_str().as_encoded_bytes().to_ascii_lowercase());
-    Ok(format!("VectorPanel.Tray.{:x}\0", hash.finalize())
+    Ok(format!("{prefix}.{:x}\0", hash.finalize())
         .encode_utf16()
         .collect())
+}
+
+fn class_name() -> Result<Vec<u16>> {
+    instance_name("VectorPanel.Tray")
+}
+
+/// True if this is the only copy. Otherwise the running copy is asked to open.
+/// Call it from the main thread, which owns the lock until the process ends.
+pub fn claim(action: Action) -> bool {
+    let Ok(name) = instance_name("Local\\VectorPanel.Instance") else {
+        return !open_existing(action);
+    };
+    claim_or_activate(&name, || open_existing(action))
+}
+
+fn claim_or_activate(name: &[u16], mut activate: impl FnMut() -> bool) -> bool {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    assert_eq!(name.last(), Some(&0));
+    // SAFETY: the name is NUL-terminated and valid through this call.
+    let lock = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    if lock.is_null() {
+        return !activate();
+    }
+    // SAFETY: this call to CreateMutexW returned one owned handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(lock) };
+    // The other copy may still be opening its tray window, or closing.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        // SAFETY: handle owns the mutex for the duration of the wait.
+        let wait = unsafe { WaitForSingleObject(lock, 100) };
+        if matches!(wait, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+            // Keep the primary instance's lock for the lifetime of the process.
+            std::mem::forget(handle);
+            return true;
+        }
+        if activate() {
+            return false;
+        }
+    }
+    false
 }
 
 pub fn open_existing(action: Action) -> bool {
     if Action::navigation(action as usize).is_none() {
         return false;
+    }
+    if let Some(window) = tray_window() {
+        let mut pid = 0;
+        // SAFETY: Windows checks the handle. Without this permission it may
+        // leave the reopened window behind the others.
+        unsafe {
+            GetWindowThreadProcessId(window, &mut pid);
+            AllowSetForegroundWindow(pid);
+        }
     }
     send_to_tray(ACTIVATE, action as usize) == Some(1)
 }
@@ -146,23 +202,28 @@ pub fn capture_status() -> Option<serde_json::Value> {
     }))
 }
 
-fn send_to_tray(message: u32, value: usize) -> Option<usize> {
+fn tray_window() -> Option<HWND> {
     let class = class_name().ok()?;
+    // SAFETY: the class name is NUL-terminated.
+    let window = unsafe { FindWindowW(class.as_ptr(), null()) };
+    (!window.is_null()).then_some(window)
+}
+
+fn send_to_tray(message: u32, value: usize) -> Option<usize> {
+    let window = tray_window()?;
     let mut acknowledged = 0;
-    // SAFETY: the class name is NUL-terminated, and the only payload is a
-    // numeric request. Never wait indefinitely on an unresponsive app.
+    // SAFETY: the only payload is a numeric request. Never wait indefinitely
+    // on an unresponsive app.
     unsafe {
-        let window = FindWindowW(class.as_ptr(), null());
-        (!window.is_null()
-            && SendMessageTimeoutW(
-                window,
-                message,
-                value,
-                0,
-                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-                1500,
-                &mut acknowledged,
-            ) != 0)
+        (SendMessageTimeoutW(
+            window,
+            message,
+            value,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            1500,
+            &mut acknowledged,
+        ) != 0)
             .then_some(acknowledged)
     }
 }
@@ -174,6 +235,7 @@ enum Event {
 
 pub struct Tray {
     hwnd: isize,
+    icon: Arc<AtomicBool>,
     interval: Cell<usize>,
     activity: Cell<Option<&'static str>>,
     events: Receiver<Event>,
@@ -188,16 +250,19 @@ impl Tray {
         let (send, events) = mpsc::channel();
         let (shutdown, stop) = mpsc::channel();
         let (ready, started) = mpsc::channel();
+        let icon = Arc::new(AtomicBool::new(false));
+        let shown = icon.clone();
         let worker = thread::Builder::new()
             .name("VectorPanel tray".into())
             .spawn(move || {
-                if let Err(err) = run(context, send, stop, &ready) {
+                if let Err(err) = run(context, send, stop, shown, &ready) {
                     let _ = ready.send(Err(err));
                 }
             })?;
         let hwnd = started.recv().context("Tray thread did not start")??;
         Ok(Self {
             hwnd,
+            icon,
             interval: Cell::new(0),
             activity: Cell::new(None),
             events,
@@ -205,6 +270,12 @@ impl Tray {
             shutdown,
             worker: Some(worker),
         })
+    }
+
+    /// Only hide the window while this is true. The tray window itself stays
+    /// open without an icon, so a second launch still finds this copy.
+    pub fn visible(&self) -> bool {
+        self.icon.load(Ordering::Relaxed)
     }
 
     // Tray timers also wake the model when Windows suppresses painting.
@@ -225,6 +296,10 @@ impl Tray {
     }
 
     pub fn set_activity(&self, label: Option<&'static str>) {
+        if !self.visible() {
+            self.activity.set(None);
+            return;
+        }
         if self.activity.get() != label {
             let mut data = icon_data(self.hwnd as HWND);
             data.uFlags = NIF_TIP | NIF_SHOWTIP;
@@ -333,12 +408,30 @@ fn add_icon(hwnd: HWND) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
+struct Retry {
+    failures: u8,
+    reported: bool,
+}
+
+impl Retry {
+    /// The time in ms until the next attempt, and whether to tell the app now.
+    fn failed(&mut self) -> (u32, bool) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures <= 5 {
+            return (1000, false);
+        }
+        (30_000, !std::mem::replace(&mut self.reported, true))
+    }
+}
+
 struct Owner {
     context: crate::widgets::Context,
     send: Sender<Event>,
     stop: Receiver<()>,
     taskbar_created: u32,
-    retries: Cell<u8>,
+    icon: Arc<AtomicBool>,
+    retry: Cell<Retry>,
     closing: Cell<bool>,
 }
 
@@ -364,14 +457,29 @@ impl Owner {
         unsafe {
             KillTimer(hwnd, RETRY);
         }
-        if add_icon(hwnd) {
-            self.retries.set(0);
-        } else if self.retries.get() < 5 && unsafe { SetTimer(hwnd, RETRY, 1000, None) } != 0 {
-            self.retries.set(self.retries.get() + 1);
-        } else {
-            // A hidden application must always have a way back to the UI.
-            self.emit(Event::Action(Action::Unavailable));
+        let added = add_icon(hwnd);
+        self.icon.store(added, Ordering::Relaxed);
+        if added {
+            self.retry.set(Retry {
+                failures: 0,
+                reported: false,
+            });
+            self.wake();
+            return;
         }
+        let mut retry = self.retry.get();
+        let (delay, report) = retry.failed();
+        self.retry.set(retry);
+        let waiting = unsafe { SetTimer(hwnd, RETRY, delay, None) } != 0;
+        if report || !waiting {
+            self.lost();
+        }
+    }
+
+    // A hidden application must always have a way back to the UI.
+    fn lost(&self) {
+        self.icon.store(false, Ordering::Relaxed);
+        self.emit(Event::Action(Action::Unavailable));
     }
 }
 
@@ -379,6 +487,7 @@ fn run(
     context: crate::widgets::Context,
     send: Sender<Event>,
     stop: Receiver<()>,
+    icon: Arc<AtomicBool>,
     ready: &Sender<Result<isize>>,
 ) -> Result<()> {
     let name = class_name()?;
@@ -393,7 +502,12 @@ fn run(
                 send,
                 stop,
                 taskbar_created,
-                retries: Cell::new(0),
+                icon,
+                // The app reads the first result itself.
+                retry: Cell::new(Retry {
+                    failures: 0,
+                    reported: true,
+                }),
                 closing: Cell::new(false),
             });
         });
@@ -426,8 +540,12 @@ fn run(
             UnregisterClassW(name.as_ptr(), instance);
             bail!("Cannot create the tray window");
         }
-        let registered = add_icon(hwnd);
-        if registered && ready.send(Ok(hwnd as isize)).is_ok() {
+        OWNER.with(|slot| {
+            if let Some(owner) = slot.get() {
+                owner.recreate(hwnd);
+            }
+        });
+        if ready.send(Ok(hwnd as isize)).is_ok() {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -438,17 +556,13 @@ fn run(
                 if let Some(owner) = slot.get()
                     && !owner.closing.get()
                 {
-                    owner.emit(Event::Action(Action::Unavailable));
+                    owner.lost();
                 }
             });
         }
         Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd));
         DestroyWindow(hwnd);
         UnregisterClassW(name.as_ptr(), instance);
-        ensure!(
-            registered,
-            "Windows could not add the VectorPanel tray icon"
-        );
     }
     Ok(())
 }
@@ -472,7 +586,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 SCHEDULE if matches!(wp, 0 | 33 | 500 | 60_000) => {
                     KillTimer(hwnd, REFRESH);
                     if wp != 0 && SetTimer(hwnd, REFRESH, wp as u32, None) == 0 {
-                        owner.emit(Event::Action(Action::Unavailable));
+                        owner.lost();
                     }
                 }
                 WM_TIMER if wp == REFRESH => owner.wake(),
@@ -500,8 +614,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     (NIN_BALLOONUSERCLICK, _) => owner.emit(Event::Balloon),
                     _ => {}
                 },
-                _ if msg == owner.taskbar_created || (msg == WM_TIMER && wp == RETRY) => {
-                    owner.recreate(hwnd)
+                WM_TIMER if wp == RETRY => owner.recreate(hwnd),
+                _ if msg == owner.taskbar_created => {
+                    let mut retry = owner.retry.get();
+                    retry.failures = 0;
+                    owner.retry.set(retry);
+                    owner.recreate(hwnd);
                 }
                 _ => return DefWindowProcW(hwnd, msg, wp, lp),
             }
@@ -569,10 +687,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn simultaneous_launches_choose_one_owner_even_before_the_tray_is_ready() {
+        use std::sync::Barrier;
+        let name =
+            instance_name(&format!("Local\\VectorPanel.Test.{}", std::process::id())).unwrap();
+        let launch = Barrier::new(2);
+        let finish = Barrier::new(2);
+        thread::scope(|scope| {
+            let start = || {
+                launch.wait();
+                let mut attempts = 0;
+                let owner = claim_or_activate(&name, || {
+                    attempts += 1;
+                    attempts == 2
+                });
+                // Neither thread can release its mutex by exiting early.
+                finish.wait();
+                (owner, attempts)
+            };
+            let other = scope.spawn(start);
+            let mut results = [start(), other.join().unwrap()];
+            results.sort();
+            assert_eq!(results, [(false, 2), (true, 0)]);
+        });
+    }
+
+    #[test]
     fn shell_strings_are_terminated_without_splitting_scalars() {
         assert_eq!(wide::<4>("ab😀"), [97, 98, 0, 0]);
         assert_eq!(wide::<4>("a😀b"), [97, 0xd83d, 0xde00, 0]);
         assert_eq!(wide::<3>("a\0b"), [97, 0, 0]);
+    }
+
+    #[test]
+    fn a_missing_icon_is_reported_once_and_retried_for_good() {
+        let mut retry = Retry {
+            failures: 0,
+            reported: false,
+        };
+        for _ in 0..5 {
+            assert_eq!(retry.failed(), (1000, false));
+        }
+        assert_eq!(retry.failed(), (30_000, true));
+        for _ in 0..300 {
+            assert_eq!(retry.failed(), (30_000, false));
+        }
     }
 
     #[test]

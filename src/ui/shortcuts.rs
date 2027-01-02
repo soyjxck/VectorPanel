@@ -1,11 +1,15 @@
 //! Alt+Z belongs to General settings. Every other action has its own opt-in.
 use super::theme::*;
 use crate::overlay_key::{Action, Chord, Modifiers, Shortcut};
+use crate::settings;
 use crate::widgets::{ComboBox, Context, Ui};
 use anyhow::{Result, ensure};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::ErrorKind};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_F1, VK_F2, VK_F3, VK_F9, VK_F10, VK_F11, VK_R,
 };
@@ -109,22 +113,12 @@ fn decode(bytes: &[u8]) -> Result<Settings> {
     Ok(settings)
 }
 
-fn load() -> Result<Settings> {
-    match fs::read(crate::updater::data_dir()?.join(FILE)) {
-        Ok(bytes) => decode(&bytes),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(defaults()),
-        Err(e) => Err(e.into()),
-    }
+fn path() -> Result<PathBuf> {
+    Ok(crate::updater::data_dir()?.join(FILE))
 }
 
-fn persist(settings: &Settings) -> Result<()> {
-    let dir = crate::updater::data_dir()?;
-    fs::create_dir_all(&dir)?;
-    let file = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer_pretty(&file, settings)?;
-    file.as_file().sync_all()?;
-    file.persist(dir.join(FILE))?;
-    Ok(())
+fn load(path: &Path) -> Result<Settings> {
+    Ok(settings::load_with(path, decode)?.unwrap_or_else(defaults))
 }
 
 pub(super) struct State {
@@ -150,7 +144,7 @@ impl State {
         };
         if !cfg!(feature = "ui-smoke-test") {
             state.register(&cc.context, alt_z);
-            match load() {
+            match path().and_then(|path| load(&path)) {
                 Ok(settings) => {
                     state.settings = settings;
                     for action in ACTIONS {
@@ -162,7 +156,7 @@ impl State {
                 }
                 Err(e) => {
                     state.file_error = Some(format!(
-                        "Custom shortcuts are off. Could not load {FILE}. {e:#}"
+                        "Custom shortcuts are off. Your next change starts a new {FILE} and keeps the old file as {FILE}.bad. {e:#}"
                     ))
                 }
             }
@@ -216,6 +210,10 @@ impl State {
             .find_map(|(&action, shortcut)| shortcut.pressed().then_some(action))
     }
 
+    pub(super) fn unconfirmed(&self) -> bool {
+        self.active.values().any(Shortcut::unconfirmed)
+    }
+
     fn update(&mut self, ctx: &Context, action: Action, next: Binding) {
         if cfg!(feature = "ui-smoke-test") {
             return;
@@ -233,7 +231,8 @@ impl State {
             }
         }
         self.settings.insert(action, next);
-        self.file_error = persist(&self.settings).err().map(|e| {
+        let saved = path().and_then(|path| settings::save(&path, &self.settings));
+        self.file_error = saved.err().map(|e| {
             // A failed save must never leave a new capture trigger armed.
             self.active.remove(&action);
             self.settings.get_mut(&action).unwrap().enabled = false;
@@ -246,7 +245,7 @@ impl State {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.;
             ui.label(heading("Global shortcuts", 18.));
-            ui.label(note("Shortcuts work in any app while VectorPanel is running, even in the tray. Turn a shortcut off to change its keys. Manage Alt+Z in Settings → General."));
+            ui.label(note("Shortcuts work while VectorPanel is running, even in the tray. Windows may block them over apps running as administrator. Turn a shortcut off to change its keys. Manage Alt+Z in Settings → General."));
             ui.label(note("Capture shortcuts act without asking again. They use the chosen game window or the entire selected display, including notifications. Recording and replay include any enabled audio sources."));
             if let Some(message) = &self.file_error {
                 status(ui, message, Tone::Error);
@@ -398,6 +397,20 @@ mod tests {
         both.insert(Action::Screenshot, same);
         both.insert(Action::Record, same);
         assert!(decode(&serde_json::to_vec(&both).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_rejected_file_is_kept_when_a_shortcut_changes() -> Result<()> {
+        let dir = tempfile::tempdir_in(std::path::absolute("target")?)?;
+        let path = dir.path().join(FILE);
+        assert_eq!(load(&path)?, defaults());
+        let newer = br#"{"Teleport":{"enabled":true,"chord":{"key":120,"modifiers":"Alt"}}}"#;
+        std::fs::write(&path, newer)?;
+        assert!(load(&path).is_err());
+        settings::save(&path, &defaults())?;
+        assert_eq!(std::fs::read(dir.path().join("shortcuts.json.bad"))?, newer);
+        assert_eq!(load(&path)?, defaults());
+        Ok(())
     }
 
     fn inactive() -> State {

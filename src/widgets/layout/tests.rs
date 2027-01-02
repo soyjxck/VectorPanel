@@ -179,3 +179,97 @@ fn card_background_does_not_cover_content_and_keeps_rtl_alignment() {
         assert!(matches!(shapes[1].shape,Shape::Quad{fill,..} if fill==Color32::BLACK));
     });
 }
+
+fn tab(shift: bool) -> Vec<Event> {
+    vec![Event::Key {
+        key: Key::Tab,
+        pressed: true,
+        modifiers: Modifiers {
+            shift,
+            ..Default::default()
+        },
+        repeat: false,
+    }]
+}
+
+#[test]
+fn tab_scrolls_hidden_controls_into_view_through_nested_areas() {
+    let ctx = Context::default();
+    let frame = |events| {
+        let mut focused = None;
+        run(&ctx, vec2(200., 100.), events, |ui| {
+            ScrollArea::vertical().id_salt("page").show(ui, |ui| {
+                ui.allocate_exact_size(vec2(100., 30.), Sense::click());
+                ui.allocate_exact_size(vec2(100., 300.), Sense::hover());
+                ScrollArea::vertical()
+                    .id_salt("list")
+                    .max_height(60.)
+                    .show(ui, |ui| {
+                        for row in 0..6 {
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(100., 30.), Sense::click());
+                            if response.has_focus() {
+                                focused = Some((row, ui.clip_rect().contains_rect(rect)));
+                            }
+                        }
+                    });
+            });
+        });
+        focused
+    };
+    frame(vec![]);
+    frame(tab(false));
+    for (row, back) in (0..6)
+        .map(|r| (r, false))
+        .chain((0..5).rev().map(|r| (r, true)))
+    {
+        frame(tab(back));
+        assert_eq!(frame(vec![]), Some((row, true)));
+    }
+}
+
+#[test]
+fn tab_moves_through_virtual_rows() {
+    let ctx = Context::default();
+    let frame = |events| {
+        let mut focused = None;
+        run(&ctx, vec2(200., 100.), events, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.;
+            ScrollArea::vertical()
+                .id_salt("many")
+                .show_rows(ui, 35., 500, |ui, rows| {
+                    assert!(rows.len() <= 6);
+                    for row in rows {
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(150., 35.), Sense::click());
+                        if response.has_focus() {
+                            focused = Some((row, ui.clip_rect().contains_rect(rect)));
+                        }
+                    }
+                });
+        });
+        focused
+    };
+    frame(vec![]);
+    for (row, back) in (0..20)
+        .map(|r| (r, false))
+        .chain((0..19).rev().map(|r| (r, true)))
+    {
+        frame(tab(back));
+        assert_eq!(frame(vec![]), Some((row, true)));
+    }
+    // Rows 0 to 2 are in view, then 1 to 3. Tab also continues from a click.
+    for (y, clicked, back, next) in [(90., 2, false, 3), (10., 1, true, 0)] {
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos: pos2(20., y),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(frame(vec![]).map(|(row, _)| row), Some(clicked));
+        frame(tab(back));
+        assert_eq!(frame(vec![]), Some((next, true)));
+    }
+}

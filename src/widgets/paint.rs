@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use images::{ColorImage, TextureHandle, TextureId, TextureOptions};
 pub use mesh::Mesh;
-pub use text::{FontFamily, FontId, Galley, install_fonts, use_text_system};
+pub use text::{FontFamily, FontId, Galley, install_fonts, use_new_text_system, use_text_system};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stroke {

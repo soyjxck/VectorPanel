@@ -12,8 +12,11 @@ fn manual_marker_requires_replay_and_uses_shared_delay() {
     let pending = state.pending.as_ref().unwrap();
     assert_eq!(pending.moment, Moment::Manual);
     assert!(pending.due >= start + Duration::from_secs(6));
-    assert!(!state.take_request(start + Duration::from_secs(5)));
-    assert!(state.take_request(start + Duration::from_secs(7)));
+    assert_eq!(
+        state.take_request(start + Duration::from_secs(5)),
+        Ok(false)
+    );
+    assert_eq!(state.take_request(start + Duration::from_secs(7)), Ok(true));
 }
 
 #[test]
@@ -53,12 +56,12 @@ fn merge_events_wait_for_replay_then_request_exactly_once() {
     state.mark(at + Duration::from_secs(2), Moment::Multikill);
     assert_eq!(state.pending.as_ref().unwrap().moment, Moment::Multikill);
     state.ready = true;
-    assert!(!state.take_request(at + Duration::from_secs(5)));
+    assert_eq!(state.take_request(at + Duration::from_secs(5)), Ok(false));
     state.ready = false;
-    assert!(!state.take_request(at + Duration::from_secs(6)));
+    assert_eq!(state.take_request(at + Duration::from_secs(6)), Ok(false));
     state.ready = true;
-    assert!(state.take_request(at + Duration::from_secs(7)));
-    assert!(!state.take_request(at + Duration::from_secs(7)));
+    assert_eq!(state.take_request(at + Duration::from_secs(7)), Ok(true));
+    assert_eq!(state.take_request(at + Duration::from_secs(7)), Ok(false));
 }
 
 #[test]
@@ -71,14 +74,57 @@ fn long_bursts_are_bounded_and_stale_or_stopped_markers_expire() {
     for second in 0..9 {
         state.mark(at + Duration::from_secs(second), Moment::Assist);
     }
-    assert!(state.take_request(at + Duration::from_secs(9)));
+    assert_eq!(state.take_request(at + Duration::from_secs(9)), Ok(true));
     state.mark(at, Moment::Manual);
-    assert!(!state.take_request(at + Duration::from_secs(20)));
+    assert!(state.take_request(at + Duration::from_secs(20)).is_err());
     assert!(state.pending.is_none());
     state.mark(at, Moment::Manual);
-    assert!(!state.tick(&Context::default(), false, true));
+    assert_eq!(
+        state.tick(&Context::default(), false, true, None),
+        Ok(false)
+    );
     assert!(state.pending.is_none());
     assert!(!state.ready);
+}
+
+#[test]
+fn a_highlight_waits_for_a_long_save_while_it_is_still_in_the_replay() {
+    let at = Instant::now();
+    let after = |seconds| at + Duration::from_secs(seconds);
+    let mut state = State {
+        busy: Some(Duration::from_secs(60)),
+        ..State::default()
+    };
+    state.mark(at, Moment::CsKill);
+    for second in 0..30 {
+        assert_eq!(state.take_request(after(second)), Ok(false));
+    }
+    // A second event during the wait keeps its own delay.
+    state.mark(after(30), Moment::CsMulti);
+    state.busy = None;
+    state.ready = true;
+    assert_eq!(state.take_request(after(31)), Ok(false));
+    assert_eq!(state.take_request(after(34)), Ok(true));
+    state.ready = false;
+    state.busy = Some(Duration::from_secs(30));
+    state.mark(at, Moment::CsKill);
+    assert_eq!(state.take_request(after(20)), Ok(false));
+    let dropped = state.take_request(after(29)).unwrap_err();
+    assert!(dropped.starts_with("CS2 kill"));
+    assert!(state.pending.is_none());
+}
+
+#[test]
+fn a_damaged_file_is_reported_and_one_odd_value_does_not_reset_the_rest() {
+    let dir = tempfile::tempdir_in(std::path::absolute("target").unwrap()).unwrap();
+    let path = dir.path().join(FILE);
+    assert!(Settings::read(&path).unwrap().options == Options::default());
+    std::fs::write(&path, r#"{"enabled":true,"delay":3}"#).unwrap();
+    let settings = Settings::read(&path).unwrap();
+    assert!(settings.options.enabled);
+    assert_eq!(settings.options.delay, 4);
+    std::fs::write(&path, "{").unwrap();
+    assert!(Settings::read(&path).is_err());
 }
 
 #[test]

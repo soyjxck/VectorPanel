@@ -1,4 +1,4 @@
-//! FFmpeg is run only for explicitly requested video previews and exports.
+//! FFmpeg is run only for requested previews, opened videos and exports.
 use super::media::{self, HEIGHT, Item, WIDTH};
 use crate::capture::{self, platform::Process};
 use crate::widgets::ColorImage;
@@ -8,6 +8,7 @@ use std::{
     io::{Read, Seek},
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -74,13 +75,15 @@ impl Job {
         })
     }
 
-    fn run(&mut self, timeout: Duration) -> Result<String> {
+    fn run(&mut self, timeout: Duration, stop: &AtomicBool) -> Result<String> {
+        ensure!(!stop.load(Ordering::Relaxed), "Export cancelled.");
         let mut child = Process::spawn(&mut self.cmd, self.scratch.path())?;
         let started = Instant::now();
         let status = loop {
             if let Some(status) = child.process.try_wait()? {
                 break status;
             }
+            ensure!(!stop.load(Ordering::Relaxed), "Export cancelled.");
             ensure!(started.elapsed() < timeout, "FFmpeg timed out.");
             thread::sleep(Duration::from_millis(25));
         };
@@ -147,7 +150,7 @@ pub(super) fn preview(ffmpeg: &Path, item: &Item) -> Result<(ColorImage, Info)> 
             "rawvideo",
         ])
         .arg(&path);
-    let info = Info::parse(&job.run(Duration::from_secs(12))?);
+    let info = Info::parse(&job.run(Duration::from_secs(12), &AtomicBool::new(false))?);
     let mut bytes = vec![0; (WIDTH * HEIGHT * 3) as usize];
     File::open(path)?.read_exact(&mut bytes)?;
     Ok((
@@ -193,6 +196,16 @@ impl Format {
     }
 }
 
+// Only a safety net for a stuck FFmpeg. Slow disks and long 4K selections
+// must fit, and the user can cancel. The output size can't show a stall: MP4
+// rewrites the finished file in place.
+fn time_limit(format: Format, bytes: u64, seconds: f64) -> Duration {
+    match format {
+        Format::Copy => Duration::from_secs(180 + bytes / 10_000_000),
+        _ => Duration::from_secs_f64((seconds * 20.).max(3600.)),
+    }
+}
+
 pub(super) fn export(
     ffmpeg: &Path,
     item: &Item,
@@ -200,6 +213,7 @@ pub(super) fn export(
     end: f64,
     info: Info,
     format: Format,
+    stop: &AtomicBool,
 ) -> Result<PathBuf> {
     let length = info.length.context("Missing duration.")?;
     ensure!(
@@ -216,9 +230,9 @@ pub(super) fn export(
     );
     // Some non-GPL FFmpeg builds omit x264. Fall back only when the
     // encoder itself is unavailable, keeping other input errors visible.
-    match encode(ffmpeg, item, start, end, format, true) {
+    match encode(ffmpeg, item, start, end, format, true, stop) {
         Err(err) if err.to_string().contains("Unknown encoder 'libx264'") => {
-            encode(ffmpeg, item, start, end, format, false)
+            encode(ffmpeg, item, start, end, format, false, stop)
         }
         result => result,
     }
@@ -231,6 +245,7 @@ fn encode(
     end: f64,
     format: Format,
     x264: bool,
+    stop: &AtomicBool,
 ) -> Result<PathBuf> {
     let mut job = Job::new(ffmpeg, item)?;
     let path = job.scratch.path().join("export.part");
@@ -299,14 +314,11 @@ fn encode(
         }
     };
     job.cmd.arg(&path);
-    job.run(Duration::from_secs(if format == Format::Copy {
-        180
-    } else {
-        3600
-    }))?;
+    job.run(time_limit(format, item.bytes, end - start), stop)?;
     let folder = item.path.parent().context("Invalid capture folder.")?;
     media::check_directory(folder)?;
     let target = capture::output(folder, "Clip")?.with_extension(ext);
+    ensure!(!stop.load(Ordering::Relaxed), "Export cancelled.");
     publish(path, &target)?;
     Ok(target)
 }
@@ -338,6 +350,15 @@ mod tests {
         for text in ["N/A", "00:00:00", "1:2:NaN", "01:65:01", "00:00:01:02"] {
             assert!(duration(&format!("Duration: {text}")).is_none());
         }
+    }
+
+    #[test]
+    fn export_time_grows_with_the_work() {
+        let seconds = |format, bytes, length| time_limit(format, bytes, length).as_secs();
+        assert_eq!(seconds(Format::Copy, 5_000_000, 3.), 180);
+        assert_eq!(seconds(Format::Copy, 34_000_000_000, 5400.), 3580);
+        assert_eq!(seconds(Format::Mp4, 34_000_000_000, 60.), 3600);
+        assert_eq!(seconds(Format::Precise, 1, 5400.), 108_000);
     }
 
     #[test]

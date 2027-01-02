@@ -43,6 +43,10 @@ fn main() -> std::io::Result<()> {
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         build_writer(&out)?;
+        // Load static imports only from System32, so a DLL placed beside the
+        // app can't join the elevated helper. The manifest still redirects
+        // comctl32 to version 6, which Windows resolves before any search.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         winresource::WindowsResource::new()
             // GPUI's Windows platform imports TaskDialogIndirect from Common Controls v6.
             .set_manifest(include_str!("assets/vector-panel.manifest"))

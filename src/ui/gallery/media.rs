@@ -20,11 +20,10 @@ use windows_sys::Win32::{
         DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_GENERIC_READ, FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
     },
-    System::SystemInformation::GetWindowsDirectoryW,
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 
-const MAX_ENTRIES: usize = 4096;
+const MAX_ITEMS: usize = 4096;
 const MARKER: &[u8] = b"VectorPanel favourite v1\n";
 pub(super) const MAX_PNG_BYTES: u64 = 128 << 20;
 pub(super) const WIDTH: u32 = 320;
@@ -74,6 +73,14 @@ pub(super) fn scan(folder: &Path) -> Result<Library> {
 }
 
 pub(super) fn scan_for(folder: &Path, requested: Option<&Path>) -> Result<Library> {
+    scan_newest(folder, requested, MAX_ITEMS)
+}
+
+pub(super) fn scan_newest(
+    folder: &Path,
+    requested: Option<&Path>,
+    limit: usize,
+) -> Result<Library> {
     if let Err(err) = check_directory(folder) {
         if err
             .downcast_ref::<std::io::Error>()
@@ -84,32 +91,29 @@ pub(super) fn scan_for(folder: &Path, requested: Option<&Path>) -> Result<Librar
         return Err(err);
     }
     let mut list = Library::default();
-    let mut remaining = MAX_ENTRIES;
-    list.add_folder(folder, None, &mut remaining)?;
+    let mut found = Vec::new();
+    find(folder, None, &mut found)?;
     let games = folder.join("Games");
     if check_directory(&games).is_ok() {
         for entry in fs::read_dir(&games)? {
-            if remaining == 0 {
-                list.truncated = true;
-                break;
-            }
-            remaining -= 1;
             let entry = entry?;
             if entry.file_type()?.is_dir() && check_directory(&entry.path()).is_ok() {
                 let game = entry.file_name().to_string_lossy().into_owned();
-                if list
-                    .add_folder(&entry.path(), Some(&game), &mut remaining)
-                    .is_err()
-                {
+                if find(&entry.path(), Some(&game), &mut found).is_err() {
                     // One inaccessible game should not hide the rest of the library.
                     list.truncated = true;
                 }
             }
         }
     }
-    list.items
-        .sort_unstable_by_key(|i| std::cmp::Reverse((i.date, i.created)));
-    // A new photo may fall outside the scan budget. Validate the full
+    found.sort_unstable_by_key(|f| std::cmp::Reverse((f.date, f.meta.creation_time())));
+    list.truncated |= found.len() > limit;
+    found.truncate(limit);
+    list.items = found
+        .into_iter()
+        .filter_map(|f| Item::inspect(f.path, f.game.as_deref(), || Ok(f.meta)))
+        .collect();
+    // A photo with an older date may fall outside the limit. Validate the full
     // parent path before opening a photo from a shortcut.
     if let Some(path) = requested
         && let Some(parent) = path.parent()
@@ -130,26 +134,35 @@ pub(super) fn scan_for(folder: &Path, requested: Option<&Path>) -> Result<Librar
     Ok(list)
 }
 
-impl Library {
-    fn add_folder(
-        &mut self,
-        folder: &Path,
-        game: Option<&str>,
-        remaining: &mut usize,
-    ) -> Result<()> {
-        for entry in fs::read_dir(folder)? {
-            if *remaining == 0 {
-                self.truncated = true;
-                break;
-            }
-            *remaining -= 1;
-            let entry = entry?;
-            if let Some(item) = Item::inspect(entry.path(), game, || entry.metadata()) {
-                self.items.push(item);
-            }
+struct Found {
+    path: PathBuf,
+    game: Option<String>,
+    date: NaiveDateTime,
+    meta: fs::Metadata,
+}
+
+fn regular_capture(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.len() > 0 && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+// Names and the listing's own metadata are cheap. Files are opened only for
+// the newest captures.
+fn find(folder: &Path, game: Option<&str>, found: &mut Vec<Found>) -> Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if let Some((_, date)) = entry.file_name().to_str().and_then(parse)
+            && let Ok(meta) = entry.metadata()
+            && regular_capture(&meta)
+        {
+            found.push(Found {
+                path: entry.path(),
+                game: game.map(str::to_owned),
+                date,
+                meta,
+            });
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn marker(path: &Path) -> PathBuf {
@@ -232,10 +245,7 @@ impl Item {
     ) -> Option<Self> {
         let (kind, date) = parse(path.file_name()?.to_str()?)?;
         let meta = metadata().ok()?;
-        if !meta.is_file()
-            || meta.len() == 0
-            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
+        if !regular_capture(&meta) {
             return None;
         }
         let search = format!(
@@ -376,15 +386,7 @@ impl Item {
         let _file = self.open()?;
         let path: Vec<_> = self.path.as_os_str().encode_wide().chain([0]).collect();
         if reveal {
-            let mut dir = [0u16; 32768];
-            // SAFETY: dir is a writable buffer sized in UTF-16 characters.
-            let len = unsafe { GetWindowsDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
-            ensure!((1..dir.len()).contains(&len), "Cannot locate Explorer.");
-            let explorer = PathBuf::from(String::from_utf16(&dir[..len])?).join("explorer.exe");
-            std::process::Command::new(explorer)
-                .arg("/select,")
-                .arg(&self.path)
-                .spawn()?;
+            crate::explorer::reveal(&self.path)?;
         } else {
             // SAFETY: only checked media paths are passed as a file name,
             // NUL terminated for the duration of this call. No parameters.

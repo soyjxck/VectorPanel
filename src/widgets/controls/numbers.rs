@@ -80,6 +80,18 @@ impl<'a, T: Numeric> DragValue<'a, T> {
         self
     }
 
+    /// Accepts the field's own unit and a decimal comma. In a whole-number
+    /// field a comma could be a thousands separator, so it is left alone.
+    fn parse(&self, text: &str) -> Option<f64> {
+        let text = text.trim();
+        let text = text.strip_prefix(self.prefix.trim()).unwrap_or(text);
+        let text = text.strip_suffix(self.suffix.trim()).unwrap_or(text).trim();
+        if self.decimals > 0 && !text.contains('.') && text.matches(',').count() == 1 {
+            text.replace(',', ".").parse().ok()
+        } else {
+            text.parse().ok()
+        }
+    }
     fn set(&mut self, mut next: f64) {
         if !next.is_finite() {
             return;
@@ -142,7 +154,7 @@ impl<'a, T: Numeric> DragValue<'a, T> {
             ui.data_mut(|d| d.remove::<Draft>(key));
             if !escape
                 && field.enabled()
-                && let Ok(v) = draft.text.trim().parse::<f64>()
+                && let Some(v) = self.parse(&draft.text)
             {
                 self.set(v);
             }
@@ -349,5 +361,21 @@ mod tests {
         assert_eq!(number_text(250., 0, false), "250");
         assert_eq!(number_text(0.12, 3, true), "0.120");
         assert_eq!(number_text(-7.1, 2, false), "-7.1");
+    }
+
+    #[test]
+    fn typed_numbers_may_have_their_unit_and_a_decimal_comma() {
+        let mut v = 0_f64;
+        let n = DragValue::new(&mut v).prefix("× ").suffix(" %");
+        for text in ["12,5", "12.5", " 12,5% ", "12.5 %", "×12,5"] {
+            assert_eq!(n.parse(text), Some(12.5), "{text}");
+        }
+        for text in ["", "%", "1,2,3", "1,234.5", "5 px"] {
+            assert_eq!(n.parse(text), None, "{text}");
+        }
+        let mut v = 0_i32;
+        let n = DragValue::new(&mut v).suffix(" px");
+        assert_eq!(n.parse("1920px"), Some(1920.));
+        assert_eq!(n.parse("1,920"), None);
     }
 }

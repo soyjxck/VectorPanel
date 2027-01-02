@@ -1,8 +1,9 @@
 # Build the normal interactive executable even if a smoke build ran last.
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'))
+param([string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if (!$OutputDirectory) { $OutputDirectory = Join-Path $root 'dist' }
 $dist = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 Push-Location -LiteralPath $root
 try {
@@ -14,6 +15,9 @@ try {
     $archive = Join-Path $dist "VectorPanel-$version-windows-x64.zip"
     if (Test-Path -LiteralPath "$archive.sig") {
         throw 'A signed package already exists for this version. Bump the version or archive the signed pair before rebuilding.'
+    }
+    if (!(Select-String -LiteralPath 'assets/bundled-ffmpeg.txt' -Pattern '^\s*[0-9a-fA-F]{64}\b' -Quiet)) {
+        Write-Warning 'assets\bundled-ffmpeg.txt lists no FFmpeg. A media bundle that installs this build as an update will stop using its bundled ffmpeg.exe.'
     }
     # Rust panic locations can include the build account and Cargo cache paths.
     # Encoded flags also reach the nested writer build and support spaces.
@@ -54,7 +58,7 @@ try {
     # captures and driver files are never part of the source distribution.
     $source = Join-Path $dist "VectorPanel-$version-source.zip"
     $inputs = @(
-        '.gitignore', 'Cargo.toml', 'Cargo.lock', 'build.rs',
+        '.github', '.gitignore', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'website',
         'LICENSE', 'README.md', 'CONTRIBUTING.md', 'THIRD_PARTY.md', 'assets', 'docs', 'extras', 'src', 'tests', 'tools'
     )
     Compress-Archive -LiteralPath $inputs -DestinationPath $source -CompressionLevel Optimal -Force

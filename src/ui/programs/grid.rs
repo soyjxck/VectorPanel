@@ -16,41 +16,54 @@ enum View {
 pub(super) struct Grid {
     pub prefs: Prefs,
     view: View,
-    covers: Covers,
+    pub(super) covers: Covers,
     pending: Option<Program>,
-    pub(super) error: Option<String>,
-    locked: bool,
+    error: Option<String>,
+    prefs_error: Option<String>,
+    // With the game it is for. None if the file can't be used.
+    cover: Picker<(String, Option<PathBuf>)>,
+    folder: Picker,
 }
 
 impl Default for Grid {
     fn default() -> Self {
-        let (prefs, error) = match Prefs::load() {
+        let (prefs, prefs_error) = match Prefs::load() {
             Ok(prefs) => (prefs, None),
             Err(e) => (
                 Prefs::default(),
-                Some(format!("Could not open library preferences. {e:#}")),
+                Some(format!(
+                    "Could not open library preferences. Your next change starts a new file, and this one is kept as library.json.bad. {e:#}"
+                )),
             ),
         };
         Self {
             prefs,
-            locked: error.is_some(),
-            error,
+            prefs_error,
+            error: None,
             view: View::All,
             covers: Default::default(),
             pending: None,
+            cover: Default::default(),
+            folder: Default::default(),
         }
     }
 }
 
 impl Grid {
     fn save(&mut self) {
-        if !self.locked {
-            self.error = self
-                .prefs
-                .save()
-                .err()
-                .map(|e| format!("Could not save your library. {e:#}"));
-        }
+        self.error = None;
+        self.prefs_error = self
+            .prefs
+            .save()
+            .err()
+            .map(|e| format!("Could not save your library. {e:#}"));
+    }
+    pub(super) fn errors(&self, ui: &mut Ui) {
+        ui.scope(|ui| {
+            for error in self.prefs_error.iter().chain(&self.error) {
+                status(ui, error, Tone::Error);
+            }
+        });
     }
     fn favourite(&mut self, id: String) {
         if !self.prefs.favourites.remove(&id) {
@@ -65,7 +78,10 @@ impl Grid {
     }
     fn launch(&mut self, program: &Program) {
         match shelf::launch(program) {
-            Ok(()) => self.played(&shelf::key(program)),
+            Ok(()) => {
+                self.error = None;
+                self.played(&shelf::key(program));
+            }
             Err(e) => self.error = Some(format!("Could not launch {}. {e:#}", program.name)),
         }
     }
@@ -117,22 +133,22 @@ impl Grid {
         if !cover {
             return;
         }
-        if ui.button("Choose cover…").clicked() {
+        if ui
+            .add_enabled(!self.cover.busy(), Button::new("Choose cover…"))
+            .clicked()
+        {
             ui.close();
-            if !cfg!(any(test, feature = "ui-smoke-test"))
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose a landscape game cover")
-                    .add_filter("Game artwork", &["jpg", "jpeg", "png"])
-                    .pick_file()
-            {
-                match shelf::local_file(&path) {
-                    Ok(()) if path.metadata().is_ok_and(|m| m.len() <= 12 << 20) => {
-                        self.prefs.art.insert(id.clone(), path);
-                        self.covers = Default::default();
-                        self.save()
-                    }
-                    _ => self.error = Some("Choose a local PNG or JPEG up to 12 MB.".into()),
-                }
+            if !cfg!(any(test, feature = "ui-smoke-test")) {
+                let id = id.clone();
+                self.cover.open(ui.ctx(), move || {
+                    let path = rfd::FileDialog::new()
+                        .set_title("Choose a landscape game cover")
+                        .add_filter("Game artwork", &["jpg", "jpeg", "png"])
+                        .pick_file()?;
+                    let usable = shelf::local_file(&path).is_ok()
+                        && path.metadata().is_ok_and(|m| m.len() <= 12 << 20);
+                    Some((id, usable.then_some(path)))
+                });
             }
         }
         if self.prefs.art.contains_key(&id) && ui.button("Reset cover").clicked() {
@@ -229,9 +245,7 @@ impl Programs {
         ui.add_space(7.);
         rule(ui);
         ui.label(heading("Game library", 16.));
-        if let Some(error) = &grid.error {
-            status(ui, error, Tone::Error)
-        }
+        grid.errors(ui);
         ui.label(note("Scan local game folders up to five levels deep. The library skips links, installers and common support folders."));
         for (i, folder) in grid.prefs.folders.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -249,12 +263,19 @@ impl Programs {
             grid.prefs.folders.remove(index);
             refresh = true;
         }
-        if regular(ui, "Add game folder…").clicked()
+        if ui
+            .add_enabled_ui(!grid.folder.busy(), |ui| regular(ui, "Add game folder…"))
+            .inner
+            .clicked()
             && !cfg!(any(test, feature = "ui-smoke-test"))
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Select a local games folder")
-                .pick_folder()
         {
+            grid.folder.open(ui.ctx(), || {
+                rfd::FileDialog::new()
+                    .set_title("Select a local games folder")
+                    .pick_folder()
+            });
+        }
+        if let Some(path) = grid.folder.take() {
             match grid.prefs.add_folder(path) {
                 Ok(()) => refresh = true,
                 Err(e) => grid.error = Some(format!("{e:#}")),
@@ -288,7 +309,19 @@ impl Programs {
 
     pub(super) fn game_grid(&mut self, ui: &mut Ui, clean: bool) -> Option<usize> {
         let mut selected = None;
+        let mut remove = None;
         let grid = &mut self.grid;
+        match grid.cover.take() {
+            Some((id, Some(path))) => {
+                grid.prefs.art.insert(id, path);
+                grid.covers = Default::default();
+                grid.save();
+            }
+            Some((_, None)) => {
+                grid.error = Some("Choose a local PNG or JPEG up to 12 MB.".into());
+            }
+            None => {}
+        }
         ui.horizontal_wrapped(|ui| {
             for (view, name) in [
                 (View::All, "All games"),
@@ -304,13 +337,11 @@ impl Programs {
                     grid.view = view;
                 }
             }
-            if self.scan.is_some() {
+            if self.scan.is_some() || self.opening.busy() {
                 ui.spinner();
             }
         });
-        if let Some(error) = &grid.error {
-            status(ui, error, Tone::Error);
-        }
+        grid.errors(ui);
         let q = self.query.trim().to_lowercase();
         let indices = grid.filtered(&self.local, &q);
         if indices.is_empty() && self.scan.is_none() {
@@ -345,16 +376,27 @@ impl Programs {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for &i in &indices[row * count..((row + 1) * count).min(indices.len())] {
-                            if self.game_tile(ui, i, vec2(width, height), clean) {
+                            if self.game_tile(ui, i, vec2(width, height), clean, &mut remove) {
                                 selected = Some(i);
                             }
                         }
                     });
                 }
             });
+        if let Some(i) = remove {
+            self.remove(i);
+            return None;
+        }
         selected
     }
-    fn game_tile(&mut self, ui: &mut Ui, i: usize, size: Vec2, clean: bool) -> bool {
+    fn game_tile(
+        &mut self,
+        ui: &mut Ui,
+        i: usize,
+        size: Vec2,
+        clean: bool,
+        remove: &mut Option<usize>,
+    ) -> bool {
         let p = &self.local[i];
         let mut selected = false;
         let id = shelf::key(p);
@@ -365,8 +407,25 @@ impl Programs {
         let grid = &mut self.grid;
         let card = rect.with_max_y(rect.bottom() - 83.);
         let c = palette(ui);
+        let art_id = ui.id().with(("art", &id));
+        let star = card.right_top() + vec2(-21., 21.);
+        let favourite = grid.prefs.favourites.contains(&id);
+        // The first widget under the pointer takes a press, so the star comes
+        // before the card it lies on.
+        let pin = ui
+            .interact(
+                Rect::from_center_size(star, Vec2::splat(30.)),
+                art_id.with("pin"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if favourite {
+                "Remove from favourites"
+            } else {
+                "Add to favourites"
+            });
         let response = ui
-            .interact(card, ui.id().with(("art", &id)), Sense::click())
+            .interact(card, art_id, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let paint = ui.painter();
         let hot = response.hovered() || response.has_focus();
@@ -409,20 +468,6 @@ impl Programs {
                 );
             }
         }
-        let star = card.right_top() + vec2(-21., 21.);
-        let favourite = grid.prefs.favourites.contains(&id);
-        let pin = ui
-            .interact(
-                Rect::from_center_size(star, Vec2::splat(30.)),
-                response.id.with("pin"),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if favourite {
-                "Remove from favourites"
-            } else {
-                "Add to favourites"
-            });
         paint.circle_filled(star, 14., Color32::from_black_alpha(200));
         paint.text(
             star,
@@ -447,17 +492,24 @@ impl Programs {
         if response.clicked() && clean {
             selected = true
         }
-        response.clone().on_hover_text(format!(
-            "{}  ·  {}\n{}\nClick for 3D settings. Right-click for artwork and more.",
-            p.name, p.source, p.exe
-        ));
-        response.context_menu(|ui| {
-            grid.actions(ui, p, true);
-            if ui.button("Copy executable path").clicked() {
-                ui.ctx().copy_text(p.exe.clone());
-                ui.close();
-            }
-        });
+        if !pin.hovered() {
+            response.clone().on_hover_text(format!(
+                "{}  ·  {}\n{}\nClick for 3D settings. Right-click for artwork and more.",
+                p.name, p.source, p.exe
+            ));
+        }
+        for area in [&response, &pin] {
+            area.context_menu(|ui| {
+                grid.actions(ui, p, true);
+                if ui.button("Copy executable path").clicked() {
+                    ui.ctx().copy_text(p.exe.clone());
+                    ui.close();
+                }
+                if p.source == "Added manually" && remove_item(ui) {
+                    *remove = Some(i);
+                }
+            });
+        }
         let buttons = Rect::from_min_max(
             card.left_bottom() + vec2(10., 39.),
             rect.right_bottom() - vec2(10., 10.),
@@ -498,7 +550,7 @@ impl Programs {
             }
             if let Some(game) = game {
                 let label = if crate::game_settings::supports(&game.id) {
-                    "Optimize"
+                    "Optimise"
                 } else {
                     "Guide"
                 };
@@ -547,5 +599,81 @@ mod tests {
         assert_eq!(grid.filtered(&games, ""), [0]);
         grid.view = View::Hidden;
         assert_eq!(grid.filtered(&games, ""), [2]);
+    }
+
+    // Returns the opened entry and every text with its centre.
+    fn frame(
+        ctx: &Context,
+        programs: &mut Programs,
+        events: Vec<Event>,
+    ) -> (Option<usize>, Vec<(String, Pos2)>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620., 520.))),
+            events,
+            ..Default::default()
+        };
+        let mut opened = None;
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| opened = programs.game_grid(ui, true));
+        });
+        let texts = output.shapes.into_iter().filter_map(|s| match s.shape {
+            Shape::Text(t) => Some((t.galley.text().into(), t.visual_bounding_rect().center())),
+            _ => None,
+        });
+        (opened, texts.collect())
+    }
+
+    fn click(
+        ctx: &Context,
+        programs: &mut Programs,
+        pos: Pos2,
+        button: PointerButton,
+    ) -> Option<usize> {
+        let mut opened = None;
+        for pressed in [true, false] {
+            let press = Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            opened = frame(ctx, programs, vec![Event::PointerMoved(pos), press]).0;
+        }
+        opened
+    }
+
+    fn find(ctx: &Context, programs: &mut Programs, text: &str) -> Option<Pos2> {
+        let (_, texts) = frame(ctx, programs, vec![]);
+        texts.into_iter().find(|(t, _)| t == text).map(|(_, p)| p)
+    }
+
+    #[test]
+    fn the_star_and_the_card_take_their_own_clicks() {
+        let ctx = Context::default();
+        install(&ctx);
+        let mut programs = Programs {
+            local: vec![Program {
+                name: "Example".into(),
+                exe: r"F:\One\game.exe".into(),
+                steam_id: None,
+                source: "Added manually".into(),
+                game: false,
+            }],
+            ..Default::default()
+        };
+        let key = shelf::key(&programs.local[0]);
+        let star = find(&ctx, &mut programs, "\u{e734}").unwrap();
+        let opened = click(&ctx, &mut programs, star, PointerButton::Primary);
+        assert_eq!(opened, None);
+        assert!(programs.grid.prefs.favourites.contains(&key));
+        assert!(find(&ctx, &mut programs, "\u{e735}").is_some());
+        let art = star - vec2(60., 0.);
+        let opened = click(&ctx, &mut programs, art, PointerButton::Primary);
+        assert_eq!(opened, Some(0));
+        assert!(programs.grid.prefs.favourites.contains(&key));
+        assert!(find(&ctx, &mut programs, "Remove from list").is_none());
+        click(&ctx, &mut programs, star, PointerButton::Secondary);
+        assert!(find(&ctx, &mut programs, "Remove from list").is_some());
+        assert!(programs.grid.prefs.favourites.contains(&key));
     }
 }

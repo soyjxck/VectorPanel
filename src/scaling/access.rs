@@ -2,10 +2,12 @@
 //! is a random ID. Both ends copy a bounded message out of session-local,
 //! pagefile-backed memory. No elevated file exchanges or impersonation.
 use super::{
-    broker,
+    broker::{self, PrivateAccess},
     change::Change,
     format::{Raw, State},
-    registry, verify_target,
+    registry,
+    trust::{self, User},
+    verify_target,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -74,13 +76,23 @@ impl Exchange {
     fn open(id: &str, create: bool) -> Result<Self> {
         let name = mapping_name(id)?;
         let access = FILE_MAP_WRITE | FILE_MAP_READ;
+        // The prompt may be approved with another administrator's account, which
+        // the default permissions of this one wouldn't let in.
+        let private = if create {
+            let user = User::current()?.text()?;
+            Some(PrivateAccess::new(&format!(
+                "D:P(A;;GA;;;{user})(A;;GA;;;SY)(A;;GA;;;BA)"
+            ))?)
+        } else {
+            None
+        };
         // SAFETY: the name is NUL-terminated. Handles are non-inheritable.
         // A colliding name is never reused by the requesting UI.
         let (raw, err) = unsafe {
-            let handle = if create {
+            let handle = if let Some(private) = &private {
                 CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
-                    null(),
+                    private.attributes(),
                     PAGE_READWRITE,
                     0,
                     SIZE as u32,
@@ -226,7 +238,9 @@ fn launch(op: &str, id: &str) -> Result<()> {
     };
     ensure!(status >= 0, "Could not initialise the administrator prompt");
     let _apartment = Apartment;
-    let exe = wide(std::env::current_exe()?);
+    let exe = std::env::current_exe()?;
+    trust::check(&exe)?;
+    let exe = wide(exe);
     let parameters = wide(format!("{op} {id}"));
     let mut system = [0u16; 32768];
     let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;

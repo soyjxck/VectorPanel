@@ -1,6 +1,7 @@
 //! Portable updates are staged next to the installed executable. The already
 //! verified new executable is its own one-shot helper. It never elevates,
 //! accepts a destination path, starts a shell, or requests a system restart.
+use crate::installer::{KEEP_LEFTOVERS, recent};
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use sha2::{Digest, Sha256};
@@ -43,6 +44,8 @@ const FINISH: &str = "--finish-vectorpanel-update";
 pub const SHOW_UPDATES: &str = "--show-updates";
 const PREFIX: &str = ".vectorpanel-update-";
 const EXE: &str = "vector-panel.exe";
+/// The replaced executable, kept in the update folder while it still runs.
+const REPLACED: &str = "vector-panel.old.exe";
 // The executable is committed last so a failed document replacement
 // never leaves the portable app without a working executable.
 const FILES: [&str; 5] = [
@@ -237,7 +240,7 @@ fn hash_folder(folder: &Path, result: &mut Sha256) -> Result<()> {
         };
         ensure!(
             matches,
-            "Unrecognized {name}. Use a dedicated extracted VectorPanel folder."
+            "Unrecognised {name}. Use a dedicated extracted VectorPanel folder."
         );
         result.update(len.to_le_bytes());
         result.update(bytes);
@@ -419,6 +422,17 @@ fn replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+// Windows refuses to replace a running image, and an MCP client can keep the
+// old one open for hours. It can be moved away, though.
+fn replace_exe(dir: &Path, stage: &Path) -> io::Result<()> {
+    let (new, exe) = (stage.join(EXE), dir.join(EXE));
+    if replace(&new, &exe).is_ok() {
+        return Ok(());
+    }
+    replace(&exe, &stage.join(REPLACED))?;
+    replace(&new, &exe)
+}
+
 fn install(dir: &Path, stage: &Path, launch: impl FnOnce() -> Result<()>) -> Result<()> {
     // Snapshot all managed files before replacing any of them. NTFS allows
     // a running image to be renamed, so the final move installs this helper
@@ -430,8 +444,12 @@ fn install(dir: &Path, stage: &Path, launch: impl FnOnce() -> Result<()>) -> Res
     let mut moved = 0;
     let result = (|| -> Result<()> {
         for name in FILES {
-            replace(&stage.join(name), &dir.join(name))
-                .with_context(|| format!("Cannot replace {name}"))?;
+            if name == EXE {
+                replace_exe(dir, stage)
+            } else {
+                replace(&stage.join(name), &dir.join(name))
+            }
+            .with_context(|| format!("Cannot replace {name}"))?;
             moved += 1;
         }
         launch()
@@ -439,13 +457,20 @@ fn install(dir: &Path, stage: &Path, launch: impl FnOnce() -> Result<()>) -> Res
     if let Err(err) = result {
         // Move the active helper back out of the way before restoring the old
         // executable. Leave the backups on disk if Windows blocks rollback.
-        let mut failed = false;
+        let replaced = stage.join(REPLACED);
+        let mut failed =
+            moved < FILES.len() && replaced.exists() && replace(&replaced, &dir.join(EXE)).is_err();
         for name in FILES[..moved].iter().rev() {
             if replace(&dir.join(name), &stage.join(name)).is_err() {
                 failed = true;
                 continue;
             }
-            if replace(&old.path().join(name), &dir.join(name)).is_err() {
+            let previous = if *name == EXE && replaced.exists() {
+                replaced.clone()
+            } else {
+                old.path().join(name)
+            };
+            if replace(&previous, &dir.join(name)).is_err() {
                 failed = true
             }
         }
@@ -533,7 +558,49 @@ fn finish(pid: u32, version: &str, digest: &str) -> Result<()> {
         }
         return Err(err);
     }
+    // Both fail while the old version still runs. A later start removes them.
+    let _ = fs::remove_file(stage.join(REPLACED));
     let _ = fs::remove_dir(stage);
+    Ok(())
+}
+
+fn remove_stage(stage: &Path, keep: Duration) -> Result<()> {
+    event_name(stage)?;
+    check_path(stage, true)?;
+    ensure!(!recent(&fs::symlink_metadata(stage)?, keep), "Still recent");
+    let mut files = Vec::new();
+    for item in fs::read_dir(stage)? {
+        let path = item?.path();
+        // A failed rollback keeps its recovery copies in a subfolder.
+        check_path(&path, false)?;
+        ensure!(
+            FILES
+                .iter()
+                .chain([&REPLACED])
+                .any(|&name| path.file_name() == Some(OsStr::new(name)))
+                && !recent(&fs::symlink_metadata(&path)?, keep),
+            "Unexpected or recent file in the update folder"
+        );
+        files.push(path);
+    }
+    // Executables first. One that still runs stops here with nothing removed.
+    files.sort_by_key(|path| path.extension() != Some(OsStr::new("exe")));
+    for path in files {
+        fs::remove_file(path)?;
+    }
+    fs::remove_dir(stage)?;
+    Ok(())
+}
+
+/// Delete update folders beside this app left by a crash, a shutdown or a
+/// failed update. Call from a worker thread.
+pub fn remove_leftovers() -> Result<()> {
+    let app = env::current_exe()?;
+    for item in fs::read_dir(root(&app)?)?.flatten() {
+        if event_name(&item.path()).is_ok() {
+            let _ = remove_stage(&item.path(), KEEP_LEFTOVERS);
+        }
+    }
     Ok(())
 }
 
@@ -664,6 +731,92 @@ mod tests {
             }
             assert_eq!(fs::read(dir.path().join("personal.txt"))?, b"mine");
         }
+        Ok(())
+    }
+
+    // Maps a file as an image, as if it were running.
+    struct Mapped(windows_sys::Win32::Foundation::HMODULE);
+    impl Mapped {
+        fn new(path: &Path) -> Self {
+            use windows_sys::Win32::System::LibraryLoader::{
+                DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW,
+            };
+            // SAFETY: the path is NUL-terminated. No code in the file runs.
+            let module = unsafe {
+                LoadLibraryExW(wide(path).as_ptr(), null_mut(), DONT_RESOLVE_DLL_REFERENCES)
+            };
+            assert!(!module.is_null());
+            Self(module)
+        }
+    }
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            // SAFETY: the module was loaded by `new` and is released once.
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
+        }
+    }
+
+    #[test]
+    fn updates_and_restores_an_executable_that_still_runs() -> Result<()> {
+        let image = PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll");
+        for fail in [false, true] {
+            let (dir, stage) = fixture()?;
+            let exe = dir.path().join(EXE);
+            fs::copy(&image, &exe)?;
+            let running = Mapped::new(&exe);
+            assert!(fs::rename(stage.path().join(EXE), &exe).is_err());
+            let result = install(dir.path(), stage.path(), || {
+                ensure!(!fail, "test startup failure");
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+            let replaced = stage.path().join(REPLACED);
+            if fail {
+                assert_eq!(fs::read(&exe)?, fs::read(&image)?);
+                assert_eq!(fs::read(dir.path().join(FILES[0]))?, b"old");
+                assert!(!replaced.exists());
+                assert_eq!(fs::read_dir(stage.path())?.count(), FILES.len());
+            } else {
+                assert_eq!(fs::read(&exe)?, b"new");
+                assert_eq!(fs::read_dir(stage.path())?.count(), 1);
+                assert!(replaced.exists());
+            }
+            drop(running);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn removes_only_old_update_folders_without_recovery_copies() -> Result<()> {
+        let dir = TempDir::new()?;
+        let stage = |files: &[&str]| -> Result<PathBuf> {
+            let path = tempfile::Builder::new()
+                .prefix(PREFIX)
+                .rand_bytes(20)
+                .tempdir_in(dir.path())?
+                .keep();
+            for name in files {
+                fs::write(path.join(name), b"new")?;
+            }
+            Ok(path)
+        };
+        let full = stage(&FILES)?;
+        assert!(remove_stage(&full, KEEP_LEFTOVERS).is_err());
+        assert_eq!(fs::read_dir(&full)?.count(), FILES.len());
+        for path in [full, stage(&[REPLACED])?, stage(&[])?] {
+            remove_stage(&path, Duration::ZERO)?;
+            assert!(!path.exists());
+        }
+        let extra = stage(&[EXE, "notes.txt"])?;
+        let recovery = stage(&FILES)?;
+        fs::create_dir(recovery.join(".tmpAb12Cd"))?;
+        let other = dir.path().join("vectorpanel-update");
+        fs::create_dir(&other)?;
+        for path in [&extra, &recovery, &other] {
+            assert!(remove_stage(path, Duration::ZERO).is_err());
+            assert!(path.exists());
+        }
+        assert!(extra.join(EXE).is_file() && recovery.join(EXE).is_file());
         Ok(())
     }
 

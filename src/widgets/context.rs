@@ -39,6 +39,7 @@ struct InteractionState {
     text_input: Option<TextInput>,
     active: Option<(Id, PointerButton, Pos2, bool)>,
     tab_order: Vec<Id>,
+    reveal: Option<Id>,
     min_layer: i32,
     next_layer: i32,
     cursor: CursorIcon,
@@ -237,6 +238,30 @@ impl Context {
             a.focus = None;
         }
     }
+    /// Whether Tab has a control to move on from. A click counts as well.
+    pub(super) fn any_focus(&self) -> bool {
+        self.state().actions.focus.is_some()
+    }
+    /// A closed menu hands the keyboard back to the control that opened it,
+    /// unless its action moved the focus somewhere else.
+    pub(super) fn return_focus(&self, id: Id) {
+        let a = &mut self.state().actions;
+        if a.keyboard_focus && (a.focus.is_none() || a.focus == a.prev_focus) {
+            a.focus = Some(id);
+        }
+    }
+    /// Keep a control that is scrolled out of view in the Tab order.
+    pub(super) fn tab_stop(&self, id: Id, layer: i32) {
+        let a = &mut self.state().actions;
+        if layer >= a.min_layer {
+            a.tab_order.push(id);
+        }
+    }
+    /// True once for the control that Tab has just moved to.
+    pub(super) fn take_reveal(&self, id: Id) -> bool {
+        let a = &mut self.state().actions;
+        a.reveal.take_if(|r| *r == id).is_some()
+    }
     pub fn block_below(&self, layer: i32) {
         let a = &mut self.state().actions;
         a.min_layer = a.min_layer.max(layer);
@@ -308,7 +333,9 @@ impl Context {
                 let moved = pointer
                     .interact_pos()
                     .is_some_and(|pos| pos.distance(start) >= 3.);
-                let dragging_now = (dragging || moved || !sense.click) && sense.drag;
+                let dragging_now = (dragging || moved || !sense.click)
+                    && sense.drag
+                    && button == PointerButton::Primary;
                 out.start = dragging_now && !dragging;
                 a.active = Some((active, button, start, dragging_now));
                 out.pointer = pointer.interact_pos();
@@ -408,7 +435,7 @@ impl Context {
             self.request_repaint();
         }
         self.0.paint.clear();
-        {
+        let blocked = {
             let mut state = self.state();
             state.number += 1;
             state.area = raw
@@ -420,9 +447,11 @@ impl Context {
             a.cursor = CursorIcon::Default;
             a.prev_focus = a.focus;
             a.focus_rect = None;
+            a.reveal = None;
             a.text_input = None;
             a.info.clear();
             a.labels.clear();
+            let blocked = a.min_layer;
             state.scale = self.input_mut(|i| {
                 let was_focused = i.focused;
                 i.begin(raw);
@@ -440,45 +469,51 @@ impl Context {
                         prev.map_or(0, |x| (x + 1) % n)
                     };
                     a.focus = Some(a.tab_order[next]);
+                    a.reveal = a.focus;
                     a.keyboard_focus = true;
                     self.request_repaint();
                 }
                 a.tab_order.clear();
                 i.viewport().native_pixels_per_point.unwrap_or(1.)
             });
-        }
+            blocked
+        };
         draw(self);
         let (outputs, tip) = {
             let mut state = self.state();
             let outputs = std::mem::take(&mut state.outputs);
             state.children.retain(|id, _| outputs.contains_key(id));
             let a = &mut state.actions;
+            // The Tab order is a frame behind when a menu or dialog opens or closes.
+            if a.next_layer != blocked {
+                self.request_repaint();
+            }
             if self.input(|i| i.pointer.any_click()) {
                 a.active = None;
             }
             let keyboard = a.focus.filter(|_| a.keyboard_focus).and_then(|id| {
                 let info = a.info.get(&id).or_else(|| a.info.get(a.labels.get(&id)?))?;
-                Some((id, info.keyboard_hint()?, a.focus_rect?.left_bottom()))
+                Some((id, info.keyboard_hint()?, a.focus_rect?))
             });
-            let hovered = a
-                .tip_text
-                .take()
-                .and_then(|(id, text)| Some((id, text, self.input(|i| i.pointer.hover_pos())?)));
-            let tip = keyboard.or(hovered).map(|(id, text, pos)| {
+            let hovered = a.tip_text.take().and_then(|(id, text)| {
+                let pos = self.input(|i| i.pointer.hover_pos())?;
+                Some((id, text, Rect::from_min_size(pos, Vec2::ZERO)))
+            });
+            let tip = keyboard.or(hovered).map(|(id, text, target)| {
                 let since = a
                     .tip
                     .filter(|(old, _)| *old == id)
                     .map_or_else(Instant::now, |(_, t)| t);
                 a.tip = Some((id, since));
-                (text, since.elapsed(), pos)
+                (text, since.elapsed(), target)
             });
             if tip.is_none() {
                 a.tip = None;
             }
             (outputs, tip)
         };
-        if let Some((text, elapsed, pos)) = tip {
-            self.draw_tip(&text, elapsed, pos)
+        if let Some((text, elapsed, target)) = tip {
+            self.draw_tip(&text, elapsed, target)
         }
         FrameOutput {
             viewport_output: outputs,
@@ -486,7 +521,8 @@ impl Context {
             shapes: self.0.paint.shapes(),
         }
     }
-    fn draw_tip(&self, text: &str, elapsed: Duration, pos: Pos2) {
+    /// The target is the pointer, or the whole control for a keyboard hint.
+    fn draw_tip(&self, text: &str, elapsed: Duration, target: Rect) {
         let style = self.style();
         let delay = Duration::from_secs_f32(style.interaction.tooltip_delay);
         if elapsed < delay {
@@ -496,15 +532,23 @@ impl Context {
         let p = self.painter().with_layer(1000);
         let ink = style.visuals.text_color();
         let font = FontId::proportional(13.);
-        let mut job = text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
-        job.wrap.max_width = (self.content_rect().width() - 40.).clamp(60., 420.);
-        let g = p.layout_job(job);
+        let width = (self.content_rect().width() - 40.).clamp(60., 420.);
+        let mut g = p.layout(text.to_owned(), font.clone(), ink, width);
+        // A driver profile can list hundreds of programs.
+        let most = g.line_height() * 12.;
+        if g.size().y > most + 0.5 {
+            let end = g.closest_index(pos2(width, most - g.line_height() * 0.5));
+            let kept = text[..text.floor_char_boundary(end)].trim_end();
+            g = p.layout(format!("{kept}…"), font, ink, width);
+        }
         let bound = self.content_rect().shrink(4.);
         let size = g.size() + vec2(20., 14.);
-        let r = Rect::from_min_size(
-            (pos + vec2(12., 21.)).min(bound.max - size).max(bound.min),
-            size,
-        );
+        let mut at = target.left_bottom() + vec2(12., 21.);
+        let above = target.top() - 8. - size.y;
+        if at.y + size.y > bound.bottom() && above >= bound.top() {
+            at.y = above;
+        }
+        let r = Rect::from_min_size(at.min(bound.max - size).max(bound.min), size);
         p.rect_filled(r, 9, style.visuals.window_fill);
         p.rect_stroke(r, 9, style.visuals.window_stroke, StrokeKind::Inside);
         p.galley(r.min + vec2(10., 7.), g, ink);

@@ -2,7 +2,12 @@
 //! over the complete ZIP in addition to the digest supplied by GitHub.
 //! Private releases use GitHub CLI's own sign-in. The app never handles credentials.
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{StatusCode, Url, blocking::Client, header::ACCEPT, redirect::Policy};
+use reqwest::{
+    StatusCode, Url,
+    blocking::Client,
+    header::{ACCEPT, HeaderMap, RETRY_AFTER},
+    redirect::Policy,
+};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -261,6 +266,37 @@ fn trusted_cdn(url: &Url) -> bool {
         )
 }
 
+/// GitHub answered, but not for this network. A signed-in CLI may still work.
+#[derive(Debug)]
+struct Refused(&'static str);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refused(status: StatusCode, headers: &HeaderMap) -> Option<Refused> {
+    let limited = status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::FORBIDDEN
+            && (headers.contains_key(RETRY_AFTER)
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|left| left == "0"));
+    if limited {
+        Some(Refused(
+            "GitHub is limiting requests from this network. Try again later.",
+        ))
+    } else {
+        (status == StatusCode::FORBIDDEN).then_some(Refused(
+            "GitHub refused the request from this network. Try again later.",
+        ))
+    }
+}
+
+/// `None` means not found, which is also GitHub's answer for a private repository.
 /// Metadata is never redirected. GitHub may return a short-lived CDN link for the package.
 fn public(request: Request, limit: u64, progress: impl Fn(u64)) -> Result<Option<Vec<u8>>> {
     let client = Client::builder()
@@ -286,11 +322,11 @@ fn public(request: Request, limit: u64, progress: impl Fn(u64)) -> Result<Option
         .map_err(reqwest::Error::without_url)
         .context("Could not reach GitHub Releases")?;
     let status = response.status();
-    if matches!(
-        status,
-        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
-    ) {
+    if status == StatusCode::NOT_FOUND {
         return Ok(None);
+    }
+    if let Some(error) = refused(status, response.headers()) {
+        return Err(error.into());
     }
     ensure!(status == StatusCode::OK, "GitHub returned HTTP {status}");
     ensure!(
@@ -365,9 +401,12 @@ fn authenticated(
 }
 
 fn latest() -> Result<Option<Release>> {
-    if let Some(body) = public(Request::Latest, MAX_METADATA, |_| {})? {
-        return parse(&body, Source::Public);
-    }
+    let refused = match public(Request::Latest, MAX_METADATA, |_| {}) {
+        Ok(Some(body)) => return parse(&body, Source::Public),
+        Ok(None) => None,
+        Err(error) if error.is::<Refused>() => Some(error),
+        Err(error) => return Err(error),
+    };
     // GitHub also returns 404 when a repository is accessible but has no releases yet.
     let gh = gh_path();
     let error = if let Some(path) = &gh {
@@ -380,6 +419,9 @@ fn latest() -> Result<Option<Release>> {
             "Releases unavailable. For private updates, install GitHub CLI and sign in with access to {REPO}."
         )
     };
+    if let Some(refused) = refused {
+        return Err(refused);
+    }
     let list = match gh {
         Some(path) => authenticated(&path, Request::List, MAX_METADATA, |_| {}).ok(),
         None => public(Request::List, MAX_METADATA, |_| {})?,
@@ -689,6 +731,29 @@ mod tests {
             *changed.pointer_mut(key).unwrap() = bad;
             assert!(release(changed).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn request_limits_are_not_mistaken_for_a_private_repository() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", "12".parse().unwrap());
+        let message = |status, headers: &HeaderMap| refused(status, headers).map(|r| r.to_string());
+        for status in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            assert!(message(status, &headers).is_none());
+        }
+        let limited = |headers: &HeaderMap| {
+            message(StatusCode::FORBIDDEN, headers).is_some_and(|m| m.contains("limiting"))
+        };
+        assert!(message(StatusCode::FORBIDDEN, &headers).is_some() && !limited(&headers));
+        assert!(
+            message(StatusCode::TOO_MANY_REQUESTS, &headers)
+                .is_some_and(|m| m.contains("limiting"))
+        );
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert!(limited(&headers));
+        headers.remove("x-ratelimit-remaining");
+        headers.insert(RETRY_AFTER, "60".parse().unwrap());
+        assert!(limited(&headers));
     }
 
     #[test]

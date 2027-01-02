@@ -255,10 +255,24 @@ impl Capture {
     }
 
     pub fn next(&mut self, timeout: Duration) -> Result<Option<Frame>> {
+        self.fetch(timeout, timeout)
+    }
+
+    /// Returns a new frame without waiting for one. `copy` limits the wait for
+    /// its pixels. If the GPU needs longer, a later call returns them.
+    pub fn poll(&mut self, copy: Duration) -> Result<Option<Frame>> {
+        self.fetch(Duration::ZERO, copy)
+    }
+
+    fn fetch(&mut self, timeout: Duration, copy: Duration) -> Result<Option<Frame>> {
         let filtered = match self {
-            Self::Raw(source) => return source.next(timeout),
+            Self::Raw(source) => return source.fetch(timeout, copy),
             Self::Filtered(filtered) => filtered,
         };
+        if let Some(render) = filtered.render.as_ref().filter(|r| r.pending()) {
+            filtered.source.check_open()?;
+            return render.finish(filtered.source.context(), timeout);
+        }
         let Some(frame) = filtered.source.next(timeout)? else {
             return Ok(None);
         };
@@ -270,7 +284,8 @@ impl Capture {
                 filtered.hdr_output,
             )?),
         };
-        Ok(Some(render.read(filtered.source.context(), filtered.look)?))
+        render.start(filtered.source.context(), filtered.look)?;
+        render.finish(filtered.source.context(), copy)
     }
 }
 

@@ -1,6 +1,6 @@
 //! The game receives display data only. All commands, capture permissions,
 //! and keyboard registrations stay in the ordinary VectorPanel process.
-use super::{App, Command, Context, Duration, Instant, KeyAction, Mode, State};
+use super::{App, Command, Context, Duration, Instant, KeyAction, Mode, Notice, State, Tone};
 use crate::{game_overlay as wire, overlay_key::game::Keys};
 use wire::policy::Mode as RenderMode;
 
@@ -23,7 +23,7 @@ pub(super) struct Session {
     connected_once: bool,
     last_status: Option<&'static str>,
     last_menu_tick: Option<Instant>,
-    notice: Option<(Instant, &'static str)>,
+    notice: Option<Notice>,
 }
 
 impl Session {
@@ -65,8 +65,8 @@ impl Session {
 
     fn current_notice(&self) -> Option<&'static str> {
         self.notice
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(3))
-            .map(|(_, message)| message)
+            .filter(|notice| notice.visible(false))
+            .map(|notice| notice.text)
     }
 }
 
@@ -89,11 +89,34 @@ impl State {
         self.game.mode != RenderMode::InGameOnly
     }
 
+    /// The renderer paused, for example while the game loads a level. Hold back
+    /// the desktop HUD and timer so they don't flash up over the game.
+    pub(in crate::ui) fn game_interrupted(&self) -> bool {
+        self.game.bridge.interrupted(Instant::now())
+    }
+
+    /// A status change. Dropped when capture notifications are off.
     pub(in crate::ui) fn game_notice(&mut self, message: &'static str) {
+        if !self.quiet {
+            self.notice(message, false);
+        }
+    }
+
+    /// A failure or the answer to a key press. A game always shows it.
+    pub(in crate::ui) fn game_alert(&mut self, message: &'static str) {
+        self.notice(message, true);
+    }
+
+    fn notice(&mut self, text: &'static str, alert: bool) {
+        let notice = Some(Notice {
+            at: Instant::now(),
+            text,
+            alert,
+        });
         if self.in_game() {
-            self.game.notice = Some((Instant::now(), message));
+            self.game.notice = notice;
         } else if self.desktop_allowed() {
-            self.desktop_notice = Some((Instant::now(), message));
+            self.desktop_notice = notice;
         }
     }
 
@@ -102,6 +125,10 @@ impl State {
         ctx: &Context,
         options: &crate::preferences::Options,
     ) {
+        self.quiet = !options.capture_notifications;
+        if self.game.notice.is_some_and(|n| !n.visible(self.quiet)) {
+            self.game.notice = None;
+        }
         if cfg!(feature = "ui-smoke-test") {
             return;
         }
@@ -159,6 +186,8 @@ struct Menu<'a> {
     microphone: &'a str,
     configured: bool,
     hud: bool,
+    /// The keys only work once the game has drawn the menu.
+    waiting: bool,
 }
 
 impl Menu<'_> {
@@ -209,6 +238,8 @@ impl Menu<'_> {
             if available(i) {
                 wire::put(&mut slot.key, &format!("Alt+{}", i + 1));
                 wire::put(&mut slot.detail, detail);
+            } else if self.waiting {
+                wire::put(&mut slot.detail, detail);
             } else {
                 wire::put(&mut slot.detail, "Shortcut unavailable");
             }
@@ -228,8 +259,7 @@ impl App {
                 }
             }
             Command::Shortcut(KeyAction::Filters) => {
-                self.overlay
-                    .game_notice("Open Game filters on the desktop.");
+                self.overlay.game_alert("Open Game filters on the desktop.");
             }
             Command::Mute => {
                 let status = if !self.capture.mic_enabled() {
@@ -244,7 +274,7 @@ impl App {
                         "Microphone unmuted"
                     }
                 };
-                self.overlay.game_notice(status);
+                self.overlay.game_alert(status);
             }
             Command::Shortcut(action) => {
                 // A desktop editor would take focus from exclusive fullscreen.
@@ -264,13 +294,13 @@ impl App {
                         }
                         _ => "Capture unavailable. Check the source in VectorPanel.",
                     };
-                    self.overlay.game_notice(message);
+                    self.overlay.game_alert(message);
                     self.background.notify(
                         "VectorPanel capture",
                         &error,
                         crate::tray::Action::Capture,
                     );
-                    self.overlay.message = Some(error);
+                    self.overlay.message = Some((Tone::Error, error));
                     return;
                 }
                 self.overlay.game.dismiss();
@@ -282,7 +312,7 @@ impl App {
                     KeyAction::Mark => "Highlight marked",
                     _ => self.capture_label().unwrap_or("Capture updated"),
                 };
-                self.overlay.game_notice(message);
+                self.overlay.game_alert(message);
             }
             _ => unreachable!("desktop command cannot be sent by the game"),
         }
@@ -324,7 +354,7 @@ impl App {
             && self.shortcuts.registered()
             && !self.overlay.game.open
         {
-            self.overlay.game_notice("VectorPanel ready   |   Alt+Z");
+            self.overlay.game_alert("VectorPanel ready   |   Alt+Z");
         }
         if !self.overlay.saving() {
             self.performance.write_game_stats(pid, &mut frame);
@@ -354,6 +384,7 @@ impl App {
                     microphone: &self.capture.mic_status(),
                     configured: self.capture.configured(),
                     hud: self.performance.overlay_active(),
+                    waiting: !self.overlay.game.bridge.menu_ready(),
                 }
                 .write(&mut frame, |i| self.overlay.game.keys.available(i));
             }
@@ -398,7 +429,11 @@ mod tests {
         let mut game = Session::default();
         game.select(Some(10));
         game.open = true;
-        game.notice = Some((Instant::now(), "test"));
+        game.notice = Some(Notice {
+            at: Instant::now(),
+            text: "test",
+            alert: false,
+        });
         game.select(Some(10));
         assert!(game.open && game.current_notice().is_some());
         game.select(Some(20));
@@ -411,13 +446,14 @@ mod tests {
     #[test]
     fn capture_and_hotkey_state_are_reflected_in_the_wire_menu() {
         let mut frame = wire::Frame::default();
-        let menu = Menu {
+        let mut menu = Menu {
             source: "Entire primary display",
             capture: Some(Mode::Replay),
             ready: true,
             microphone: "Mic muted",
             configured: true,
             hud: true,
+            waiting: false,
         };
         menu.write(&mut frame, |i| i != 1);
         assert_eq!(frame.flags, wire::MENU);
@@ -429,6 +465,40 @@ mod tests {
         assert!(frame.rows[4].detail.starts_with(b"Mic muted\0"));
         assert!(frame.rows[5].key.starts_with(b"Alt+6\0"));
         assert!(frame.rows[5].detail.starts_with(b"On\0"));
+        menu.waiting = true;
+        let mut frame = wire::Frame::default();
+        menu.write(&mut frame, |_| false);
+        assert!(frame.rows[5].key.iter().all(|&c| c == 0));
+        assert!(frame.rows[5].detail.starts_with(b"On\0"));
+    }
+
+    #[test]
+    fn turning_off_notifications_keeps_failures_in_the_game() {
+        let mut state = State::default();
+        state.game.target = Some(41);
+        state.game_notice("Recording started");
+        assert_eq!(state.game.current_notice(), Some("Recording started"));
+        assert!(!state.game.notice.unwrap().visible(true));
+        state.game.notice = None;
+        state.quiet = true;
+        state.game_notice("Recording started");
+        assert!(state.game.current_notice().is_none());
+        state.game_alert("Screenshot failed");
+        state.game_notice("Saving replay");
+        assert_eq!(state.game.current_notice(), Some("Screenshot failed"));
+        assert!(state.game.notice.unwrap().visible(true));
+    }
+
+    #[test]
+    fn desktop_shortcut_errors_stay_visible_when_notifications_are_off() {
+        let mut state = State {
+            quiet: true,
+            ..Default::default()
+        };
+        state.game_notice("Recording started");
+        assert!(state.desktop_notice.is_none());
+        state.game_alert("Capture unavailable");
+        assert!(state.desktop_notice.unwrap().visible(true));
     }
 
     #[test]

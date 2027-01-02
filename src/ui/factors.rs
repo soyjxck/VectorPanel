@@ -43,8 +43,14 @@ enum Operation {
 #[derive(Debug)]
 enum Reply {
     Snapshot(State),
-    Saved(State, reload::Report, Option<Box<restart::Offer>>),
-    Checked(reload::Report),
+    Saved(
+        reload::Target,
+        State,
+        reload::Report,
+        Option<Box<restart::Offer>>,
+    ),
+    Checked(reload::Target, reload::Report),
+    NotRestarted(restart::Refused),
 }
 
 #[derive(Default)]
@@ -129,6 +135,46 @@ impl Panel {
             Err(error) => {
                 self.access = Access::Unavailable;
                 self.notice = Some((format!("{error:#}"), Tone::Warning));
+            }
+        }
+    }
+
+    /// The monitor this panel describes, if it was opened.
+    pub fn monitor(&self) -> Option<&str> {
+        self.target.as_ref().map(reload::Target::monitor)
+    }
+
+    /// Keep the snapshot, edits and restart offer across a new display list while
+    /// they describe the same monitor and driver. Every request checks them again.
+    /// A monitor that is switched off keeps them for its return.
+    pub fn follow(&mut self, outputs: &[Output]) {
+        if self.reviewing() {
+            return;
+        }
+        let Some(target) = &mut self.target else {
+            *self = Self::default();
+            return;
+        };
+        let Some(out) = outputs.iter().find(|out| out.key == target.monitor()) else {
+            return;
+        };
+        let Some(current) = self.current.as_ref().filter(|state| {
+            out.edid.as_deref() == Some(state.edid()) && scaling::same_driver(state)
+        }) else {
+            *self = Self::default();
+            return;
+        };
+        target.follow(out);
+        self.notice = None;
+        // Without a prompt or edits at stake, pick up changes made elsewhere.
+        if matches!(self.access, Access::Readable) && self.draft.as_ref() == Some(current) {
+            match scaling::read(current.edid()) {
+                Ok(state) if &state == current => {}
+                Ok(state) => {
+                    self.report = None;
+                    self.set_snapshot(state);
+                }
+                Err(_) => *self = Self::default(),
             }
         }
     }
@@ -274,6 +320,9 @@ impl Panel {
     }
 
     pub fn show(&mut self, ui: &mut Ui, out: &Output) {
+        if self.monitor().is_some_and(|key| key != out.key) && !self.reviewing() {
+            *self = Self::default();
+        }
         if matches!(self.access, Access::Unchecked) {
             self.load(out);
         }
@@ -362,10 +411,15 @@ impl Panel {
                 if dl_controls(ui, out, &mut dl) {
                     stage = Some(draft.with_dl_factors(dl));
                 }
+            } else if current.dl_only() && current.dl_factors().is_none() {
+                ui.label(note(
+                    "This table has an unfamiliar DLDSR layout. Change its factors in \
+                     NVIDIA Control Panel.",
+                ));
             } else {
                 ui.label(note(
-                    "This table contains classic DSR factors or an unfamiliar layout. \
-                     To switch factors, restore a matching backup below.",
+                    "This table contains classic DSR factors. To switch factors, \
+                     restore a matching backup below.",
                 ));
             }
             let mut smooth = draft.smoothness();
@@ -416,11 +470,15 @@ impl Panel {
                         },
                     );
                     right(ui, |ui| {
-                        if ui
-                            .add_enabled_ui(&b.state != current, |ui| regular(ui, "Review restore"))
+                        let button = ui
+                            .add_enabled_ui(b.restorable, |ui| regular(ui, "Review restore"))
                             .inner
-                            .clicked()
-                        {
+                            .on_disabled_hover_text(if &b.state == current {
+                                "These settings are already in the snapshot."
+                            } else {
+                                "VectorPanel can't switch between these two table layouts."
+                            });
+                        if button.clicked() {
                             next = b.state.clone();
                             self.activity.begin_review();
                         }
@@ -452,7 +510,9 @@ impl Panel {
         if check && let Some(target) = self.target.clone() {
             let state = current.clone();
             self.start(ui.ctx(), Operation::Check, move || {
-                Ok(Reply::Checked(target.check(&state)))
+                let target = target.renew(state.edid()).unwrap_or(target);
+                let report = target.check(&state);
+                Ok(Reply::Checked(target, report))
             });
         }
     }
@@ -477,16 +537,25 @@ impl Panel {
                         ));
                         self.set_snapshot(state);
                     }
-                    Ok(Reply::Saved(state, report, offer)) => {
+                    Ok(Reply::Saved(target, state, report, offer)) => {
                         self.notice = Some((
                             "Scaling settings saved and read back.".into(),
                             Tone::Success,
                         ));
+                        let earlier = self.restart.take().filter(|o| o.applies(&state));
                         self.set_snapshot(state);
-                        self.restart = offer;
+                        self.target = Some(target);
+                        self.restart = offer.or(earlier);
                         return self.record_check(report);
                     }
-                    Ok(Reply::Checked(report)) => return self.record_check(report),
+                    Ok(Reply::Checked(target, report)) => {
+                        self.target = Some(target);
+                        return self.record_check(report);
+                    }
+                    Ok(Reply::NotRestarted(refused)) => {
+                        self.restart = refused.offer;
+                        self.notice = Some((format!("{:#}", refused.error), Tone::Error));
+                    }
                     Err(e) => self.notice = Some((format!("{e:#}"), Tone::Error)),
                 }
             }
@@ -524,7 +593,11 @@ impl Panel {
     }
 
     fn record_check(&mut self, mut report: reload::Report) -> Option<Output> {
-        self.restart = self.restart.take().filter(|offer| offer.pending(&report));
+        // A failed read says nothing about the mismatch.
+        self.restart = self
+            .restart
+            .take()
+            .filter(|offer| report.output.is_none() || offer.pending(&report));
         let output = report.output.take();
         self.report = Some(report);
         output.map(|out| *out)
@@ -588,6 +661,9 @@ impl Panel {
                         .inner
                         .clicked();
                     cancel = regular(ui, "Cancel").clicked();
+                    if !consent {
+                        ui.add(Label::new(note("Tick the approval above to continue.")).wrap());
+                    }
                 })
             });
         });
@@ -600,20 +676,23 @@ impl Panel {
         {
             let before = before.clone();
             let after = after.clone();
-            self.restart = None;
             self.start(ctx, Operation::Apply, move || {
                 let _lease = Lease::acquire()?;
+                let mut target = target
+                    .renew(before.edid())
+                    .context("No settings were written. Refresh and try again.")?;
                 let route = if change_modes && refresh {
                     restart::Offer::capture(&target, &before, &after)
                 } else {
                     None
                 };
                 scaling::apply(&before, &after)?;
+                target.saved(&before, &after);
                 // A failure to publish modes cannot undo a verified write.
                 let report = target.after_save(&after, change_modes && refresh);
                 let offer =
                     route.filter(|offer| report.refresh_attempted && offer.pending(&report));
-                Ok(Reply::Saved(after, report, offer))
+                Ok(Reply::Saved(target, after, report, offer))
             });
         } else {
             self.activity = Activity::Review { consent, refresh };
@@ -678,7 +757,11 @@ impl Panel {
             let state = current.clone();
             let guard = ctx.clone();
             self.start(ctx, Operation::Restart, move || {
-                offer.run(&guard, target, state).map(Reply::Checked)
+                let target = target.renew(state.edid()).unwrap_or(target);
+                Ok(match offer.run(&guard, &target, &state) {
+                    Ok(report) => Reply::Checked(target, report),
+                    Err(refused) => Reply::NotRestarted(refused),
+                })
             });
         } else {
             self.activity = Activity::ReviewRestart { consent };

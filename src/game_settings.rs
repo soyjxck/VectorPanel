@@ -37,6 +37,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const MAX: u64 = 4 * 1024 * 1024;
+// Hash characters in a backup name. Long profile names must stay below the
+// Windows path limit.
+const SHORT: usize = 16;
 
 #[derive(Debug)]
 struct Edit {
@@ -47,6 +50,8 @@ struct Edit {
 #[derive(Debug)]
 pub struct Mapping {
     pub current: String,
+    /// The requested value as the game's menu shows it.
+    pub target: String,
     edits: Vec<Edit>,
 }
 impl Mapping {
@@ -145,6 +150,38 @@ fn target(id: &str) -> Result<Option<Target>> {
     }))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Store {
+    Steam,
+    Gog,
+}
+
+// The GOG release keeps its files in a folder of its own.
+fn gog_path(id: &str, path: &Path) -> Option<PathBuf> {
+    if id != "skyrim-special-edition" {
+        return None;
+    }
+    let folder = path.parent()?.with_file_name("Skyrim Special Edition GOG");
+    Some(folder.join(path.file_name()?))
+}
+
+/// The file to edit, and whether both exist. Unless one is chosen, take the
+/// one written last. A game saves its preferences whenever it is played.
+fn pick_store(steam: &Path, gog: &Path, wanted: Option<Store>) -> (Store, bool) {
+    let written = |path: &Path| {
+        let meta = fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| meta.modified().ok())?
+    };
+    match (written(steam), written(gog)) {
+        (Some(a), Some(b)) => {
+            let latest = if b > a { Store::Gog } else { Store::Steam };
+            (wanted.unwrap_or(latest), true)
+        }
+        (None, Some(_)) => (Store::Gog, false),
+        _ => (Store::Steam, false),
+    }
+}
+
 fn plan(id: &str, text: &str, choices: &[(&str, &str)]) -> Result<Vec<Option<Mapping>>> {
     let mappings = match id {
         "cyberpunk-2077" => cyberpunk::plan(id, text, choices),
@@ -220,6 +257,69 @@ fn load_file(path: &Path) -> Result<(File, Vec<u8>)> {
     Ok((f, bytes))
 }
 
+/// `<time>-<new>-<old>.bak` holds the file with hash `old`, saved just before
+/// `new` replaced it. Restores add `undo` after the time. Up to version 0.15
+/// the names had whole hashes and no mark.
+struct Backup {
+    path: PathBuf,
+    undo: bool,
+    new: String,
+    old: String,
+}
+
+impl Backup {
+    fn parse(path: PathBuf) -> Option<Self> {
+        let mut parts = path
+            .file_name()?
+            .to_str()?
+            .strip_suffix(".bak")?
+            .rsplit('-');
+        let mut hash = || {
+            parts
+                .next()
+                .filter(|s| {
+                    matches!(s.len(), SHORT | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(str::to_owned)
+        };
+        let old = hash()?;
+        let new = hash()?;
+        let undo = parts.next()? == "undo";
+        Some(Self {
+            path,
+            undo,
+            new,
+            old,
+        })
+    }
+    fn reverts(&self, step: &Self) -> bool {
+        self.new[..SHORT] == step.old[..SHORT] && self.old[..SHORT] == step.new[..SHORT]
+    }
+}
+
+// Replay the history, so that each Restore goes one step further back instead
+// of swapping the last two versions. With no step left, it redoes the last one.
+fn matching(mut list: Vec<Backup>, current: &str) -> Option<Backup> {
+    list.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut steps: Vec<usize> = vec![];
+    for (i, backup) in list.iter().enumerate() {
+        if backup.undo
+            && let Some(step) = steps.iter().rposition(|&step| backup.reverts(&list[step]))
+        {
+            steps.remove(step);
+        } else {
+            steps.push(i);
+        }
+    }
+    let found = |i: &usize| current.starts_with(&list[*i].new);
+    let i = steps
+        .into_iter()
+        .rev()
+        .find(found)
+        .or_else(|| (0..list.len()).rev().find(found))?;
+    Some(list.swap_remove(i))
+}
+
 pub struct Config {
     id: String,
     target: Target,
@@ -228,7 +328,8 @@ pub struct Config {
     fingerprint: String,
     dir: PathBuf,
     pub mappings: Vec<Option<Mapping>>,
-    restore: Option<PathBuf>,
+    restore: Option<Backup>,
+    store: Option<Store>,
 }
 
 pub struct Review {
@@ -240,11 +341,31 @@ pub struct Review {
 
 impl Config {
     pub fn open(id: &str, settings: &[Setting]) -> Result<Option<Self>> {
-        let Some(target) = target(id)? else {
+        Self::open_copy(id, settings, None)
+    }
+    /// `wanted` only matters if the game has a settings file for each store.
+    pub fn open_copy(
+        id: &str,
+        settings: &[Setting],
+        wanted: Option<Store>,
+    ) -> Result<Option<Self>> {
+        let Some(mut target) = target(id)? else {
             return Ok(None);
         };
-        let dir = updater::data_dir()?.join("game-backups").join(id);
-        Self::load(id, target, dir, settings).map(Some)
+        let mut folder = id.to_owned();
+        let mut store = None;
+        if let Some(gog) = gog_path(id, &target.path) {
+            let (active, both) = pick_store(&target.path, &gog, wanted);
+            store = both.then_some(active);
+            if active == Store::Gog {
+                target.path = gog;
+                folder.push_str("-gog");
+            }
+        }
+        let dir = updater::data_dir()?.join("game-backups").join(folder);
+        let mut config = Self::load(id, target, dir, settings)?;
+        config.store = store;
+        Ok(Some(config))
     }
     fn load(id: &str, target: Target, dir: PathBuf, settings: &[Setting]) -> Result<Self> {
         let (_, before) = load_file(&target.path).with_context(|| {
@@ -255,17 +376,14 @@ impl Config {
         })?;
         let fingerprint = digest(&before);
         let (codec, before) = Codec::decode(id, before)?;
-        let key = format!("-{fingerprint}-");
         let restore = match fs::read_dir(&dir) {
-            Ok(list) => list
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|v| v.to_str())
-                        .is_some_and(|v| v.contains(&key) && v.ends_with(".bak"))
-                })
-                .max(),
+            Ok(list) => {
+                let list = list
+                    .filter_map(Result::ok)
+                    .filter_map(|e| Backup::parse(e.path()))
+                    .collect();
+                matching(list, &fingerprint)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
@@ -278,6 +396,7 @@ impl Config {
             fingerprint,
             mappings: Vec::new(),
             restore,
+            store: None,
         };
         config.remap(settings)?;
         Ok(config)
@@ -304,6 +423,10 @@ impl Config {
     pub fn backup_dir(&self) -> &Path {
         &self.dir
     }
+    /// The copy in use, if both stores have a settings file for this game.
+    pub fn store(&self) -> Option<Store> {
+        self.store
+    }
     pub fn can_restore(&self) -> bool {
         self.restore.is_some()
     }
@@ -315,6 +438,7 @@ impl Config {
         );
         let mut edits = vec![];
         let mut changes = vec![];
+        let mut checked = vec![];
         for ((setting, slot), &want) in settings.iter().zip(&self.mappings).zip(selected) {
             if !want {
                 continue;
@@ -327,18 +451,15 @@ impl Config {
             changes.push((
                 setting.label.clone(),
                 mapping.current.clone(),
-                setting.value.clone(),
+                mapping.target.clone(),
             ));
+            checked.push((setting.label.as_str(), setting.value.as_str()));
             edits.extend(&mapping.edits);
         }
         ensure!(!edits.is_empty(), "Select a change first.");
         let replacement = apply_edits(&self.before, edits)?;
-        let checked: Vec<_> = changes
-            .iter()
-            .map(|(key, _, to)| (key.as_str(), to.as_str()))
-            .collect();
         let mapped = plan(&self.id, &replacement, &checked)?;
-        for (item, (key, _, _)) in mapped.iter().zip(&changes) {
+        for (item, (key, _)) in mapped.iter().zip(&checked) {
             ensure!(
                 item.as_ref().is_some_and(|m| !m.changed()),
                 "Could not verify {key} in the preview. No changes made."
@@ -356,13 +477,10 @@ impl Config {
             .restore
             .as_ref()
             .context("No backup matches this file")?;
-        let (_, replacement) = load_file(backup)?;
+        let (_, replacement) = load_file(&backup.path)?;
         let expected = self.fingerprint.clone();
         ensure!(
-            backup
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.ends_with(&format!("-{expected}-{}.bak", digest(&replacement)))),
+            expected.starts_with(&backup.new) && digest(&replacement).starts_with(&backup.old),
             "Backup contents have changed."
         );
         let (codec, replacement) = Codec::decode(&self.id, replacement)?;
@@ -385,6 +503,11 @@ impl Config {
             current == self.codec.encode(&self.before).as_ref(),
             "Game settings changed since preview. Reload before applying."
         );
+        // Windows would refuse to replace the file, after the backup was made.
+        ensure!(
+            !lock.metadata()?.permissions().readonly(),
+            "This file is read-only. Clear Read-only in its Properties, then reload."
+        );
         let replacement = self.codec.encode(&review.replacement);
         ensure!(
             replacement.as_ref() != current && replacement.len() as u64 <= MAX,
@@ -394,10 +517,11 @@ impl Config {
         // Keep a byte-identical backup, including when undoing an earlier change.
         fs::create_dir_all(&self.dir)?;
         let name = format!(
-            "{}-{}-{}.bak",
+            "{}-{}{}-{}.bak",
             chrono::Utc::now().format("%Y%m%dT%H%M%S%f"),
-            digest(&replacement),
-            review.expected
+            if review.restoring { "undo-" } else { "" },
+            &digest(&replacement)[..SHORT],
+            &review.expected[..SHORT]
         );
         let backup = self.dir.join(name);
         let mut saved = tempfile::NamedTempFile::new_in(&self.dir)?;
@@ -408,9 +532,25 @@ impl Config {
             load_file(&backup)?.1 == current,
             "Backup verification failed."
         );
+        let replaced = self.replace(lock, &current, &replacement);
+        if replaced.is_err() && review.restoring {
+            // The step was not undone, so the history must not say it was.
+            let _ = fs::remove_file(&backup);
+        }
+        replaced?;
+        ensure!(
+            load_file(path)?.1 == replacement.as_ref(),
+            "Could not verify the write. Backup saved at {}",
+            backup.display()
+        );
+        Ok(backup)
+    }
+
+    fn replace(&self, lock: File, current: &[u8], replacement: &[u8]) -> Result<()> {
+        let path = self.path();
         let mut temp =
             tempfile::NamedTempFile::new_in(path.parent().context("Missing game directory")?)?;
-        temp.write_all(&replacement)?;
+        temp.write_all(replacement)?;
         temp.as_file().sync_all()?;
         running::ensure_closed(self.target.processes)?;
         ensure!(
@@ -423,12 +563,7 @@ impl Config {
             temp.persist(path)
                 .context("Could not replace game settings")?,
         );
-        ensure!(
-            load_file(path)?.1 == replacement.as_ref(),
-            "Could not verify the write. Backup saved at {}",
-            backup.display()
-        );
-        Ok(backup)
+        Ok(())
     }
 }
 

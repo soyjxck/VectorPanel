@@ -306,9 +306,7 @@ fn package(ui: &mut Ui, u: &mut Updater, confirm: &mut bool) {
     if let Some(path) = &u.package {
         ui.horizontal(|ui| {
             if flat(ui, "Show in folder").clicked() {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(path.parent().unwrap_or(path))
-                    .spawn();
+                let _ = crate::explorer::open(path.parent().unwrap_or(path));
             }
             ui.add_enabled_ui(!busy && comparison.is_some(), |ui| {
                 download = flat(ui, "Download again").clicked();

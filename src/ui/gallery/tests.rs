@@ -80,26 +80,36 @@ fn first_show_selects_the_requested_photo_and_loads_editor() {
     assert_eq!(state.editor.source.unwrap().source_size, vec2(640., 180.));
 }
 
+fn finish_export(state: &mut State) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while state.export.is_some() {
+        state.poll_export();
+        assert!(std::time::Instant::now() < deadline, "Export stalled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
-fn photo_request_survives_an_active_export_and_does_not_open_a_different_file() {
+fn photo_request_opens_during_an_export_and_does_not_open_a_different_file() {
     let dir = temp();
     let photo = png(dir.path());
     let (done, wait) = std::sync::mpsc::channel();
-    let mut state = State {
-        saving: true,
-        ..Default::default()
-    };
-    state.spawn(move || {
+    let mut state = State::default();
+    state.save(true, move |_| {
         wait.recv()?;
-        Ok(Finished::Export(PathBuf::from("test-clip.mkv")))
+        Ok(PathBuf::from("test-clip.mkv"))
     });
     state.open_screenshot(photo.clone());
-    state.poll(&Context::default(), dir.path());
-    assert!(state.exporting() && state.selected.is_none());
-    done.send(()).unwrap();
     finish_scan(&mut state, dir.path());
+    assert!(state.exporting() && state.pending_photo.is_none());
     assert_eq!(state.tiles[state.selected.unwrap()].item.path, photo);
-    assert!(state.pending_photo.is_none() && !state.saving);
+    state.start = 4.5;
+    done.send(()).unwrap();
+    finish_export(&mut state);
+    // The finished export leaves the open file and its edits alone.
+    assert!(state.selected.is_some() && state.refresh_on_return && !state.dirty);
+    assert_eq!(state.start, 4.5);
+    assert!(state.message.as_ref().unwrap().0.starts_with("Saved "));
     let other = temp();
     let another = png(other.path());
     let missing = dir
@@ -113,6 +123,27 @@ fn photo_request_survives_an_active_export_and_does_not_open_a_different_file() 
         assert!(state.pending_photo.is_none() && state.selected.is_none());
         assert!(state.message.is_some());
     }
+}
+
+#[test]
+fn an_export_refreshes_the_grid_and_can_be_cancelled() {
+    let mut state = State::default();
+    state.save(false, |_| Ok(PathBuf::from("copy.png")));
+    finish_export(&mut state);
+    assert!(state.dirty && state.message.is_some());
+    state.dirty = false;
+    state.save(true, |stop| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        anyhow::bail!("stopped")
+    });
+    assert!(state.exporting() && state.message.is_none());
+    let export = state.export.as_ref().unwrap();
+    export.stop.store(true, Ordering::Relaxed);
+    finish_export(&mut state);
+    assert!(!state.dirty);
+    assert_eq!(state.message.unwrap().0, "Export cancelled.");
 }
 
 #[test]
@@ -169,6 +200,57 @@ fn only_lists_known_direct_children_newest_first() {
             .items
             .is_empty()
     );
+}
+
+#[test]
+fn a_full_scan_keeps_the_newest_captures_of_every_folder() {
+    let dir = temp();
+    let game = dir.path().join("Games").join("Demo");
+    fs::create_dir_all(&game).unwrap();
+    for n in 0..20 {
+        fs::write(dir.path().join(format!("a file {n}.txt")), b"other").unwrap();
+    }
+    for day in 1..5 {
+        let name = format!("Clip 2026-12-0{day} 10-00-00 abcd9876.mkv");
+        fs::write(dir.path().join(name), b"synthetic").unwrap();
+    }
+    let newest = game.join("Replay 2027-01-01 10-00-00 abcd9876.mkv");
+    fs::write(&newest, b"synthetic").unwrap();
+    // Invalid captures with newer timestamps must not consume a gallery slot.
+    fs::write(game.join("Clip 2027-01-02 10-00-00 abcd9876.mkv"), []).unwrap();
+    fs::create_dir(game.join("Clip 2027-01-03 10-00-00 abcd9876.mkv")).unwrap();
+    let all = media::scan_newest(dir.path(), None, 5).unwrap();
+    assert!(!all.truncated && all.items.len() == 5);
+    let cut = media::scan_newest(dir.path(), None, 2).unwrap();
+    assert!(cut.truncated && cut.items.len() == 2);
+    assert_eq!(cut.items[0].path, newest);
+    assert_eq!(cut.items[0].game.as_deref(), Some("Demo"));
+    assert!(cut.items[1].search.contains("2026-12-04"));
+    let old = dir
+        .path()
+        .join("Screenshot 2020-01-01 10-00-00 abcd9876.png");
+    fs::write(&old, b"synthetic").unwrap();
+    let cut = media::scan_newest(dir.path(), Some(&old), 2).unwrap();
+    assert_eq!((cut.items.len(), &cut.items[0].path), (3, &old));
+}
+
+#[test]
+fn selecting_a_clip_requests_only_that_preview_by_default() {
+    let dir = temp();
+    let movie = dir.path().join("Replay 2027-01-01 10-00-00 abcdef12.mkv");
+    fs::write(&movie, b"synthetic").unwrap();
+    let mut state = State::default();
+    state.refresh();
+    finish_scan(&mut state, dir.path());
+    // A missing encoder stops the worker before any process is launched.
+    let exe = dir.path().join("ffmpeg.exe");
+    state.request(0, Some(&exe));
+    assert!(state.job.is_none());
+    state.select(0);
+    state.request(0, Some(&exe));
+    assert!(state.job.is_some() && !state.video_previews);
+    finish_scan(&mut state, dir.path());
+    assert!(state.tiles[0].failure.is_some());
 }
 
 #[test]
@@ -301,16 +383,19 @@ fn preview_and_export_synthetic_video() {
     assert_eq!(info.length, Some(3.));
     assert_eq!(info.audio_tracks, 2);
     player::check_decode(&ffmpeg, &video);
+    let stop = AtomicBool::new(false);
+    let export =
+        |start, end, format| video::export(&ffmpeg, &video, start, end, info, format, &stop);
     for (start, end) in [(-1., 1.), (1., 1.), (1., 4.), (f64::NAN, 1.)] {
-        assert!(video::export(&ffmpeg, &video, start, end, info, video::Format::Copy).is_err());
+        assert!(export(start, end, video::Format::Copy).is_err());
     }
-    let clip = video::export(&ffmpeg, &video, 1., 2., info, video::Format::Copy).unwrap();
+    let clip = export(1., 2., video::Format::Copy).unwrap();
     assert_eq!(fs::read(&source).unwrap(), original);
     let results = media::scan(dir.path()).unwrap();
     assert_eq!(results.items.len(), 2);
-    let export = results.items.iter().find(|i| i.path == clip).unwrap();
-    assert_eq!(export.kind, "Clip");
-    let (_, output) = video::preview(&ffmpeg, export).unwrap();
+    let copy = results.items.iter().find(|i| i.path == clip).unwrap();
+    assert_eq!(copy.kind, "Clip");
+    let (_, output) = video::preview(&ffmpeg, copy).unwrap();
     assert!((output.length.unwrap() - 1.).abs() < 0.1);
     assert_eq!(output.audio_tracks, 2);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -319,7 +404,7 @@ fn preview_and_export_synthetic_video() {
         video::Format::Mp4,
         video::Format::Gif,
     ] {
-        let clip = video::export(&ffmpeg, &video, 0.4, 1.65, info, format).unwrap();
+        let clip = export(0.4, 1.65, format).unwrap();
         let library = media::scan(dir.path()).unwrap();
         let exported = library.items.iter().find(|i| i.path == clip).unwrap();
         let (_, result) = video::preview(&ffmpeg, exported).unwrap();

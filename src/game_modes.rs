@@ -2,20 +2,19 @@
 //! observing launches and exits even while the GPUI window is minimised.
 use crate::widgets;
 use crate::{
-    display::{Lease, Mode},
+    display::{self, Lease, Mode},
     running::Observer,
+    settings,
     supersampling::{self, Output},
     updater::data_dir,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::Read,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +68,7 @@ pub struct Settings {
     pub presets: Vec<Target>,
 }
 
-const LIMIT: u64 = 2 * 1024 * 1024;
+const LIMIT: usize = 2 * 1024 * 1024;
 
 impl Settings {
     fn validate(&self) -> Result<()> {
@@ -122,42 +121,25 @@ fn dir() -> Result<PathBuf> {
     Ok(data_dir()?.join("display-modes"))
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let mut bytes = Vec::new();
-    match fs::File::open(path) {
-        Ok(file) => {
-            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    ensure!(
-        bytes.len() as u64 <= LIMIT,
-        "Display settings file is too large."
-    );
-    Ok(Some(
-        serde_json::from_slice(&bytes).context("Unreadable display settings")?,
-    ))
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    ensure!(bytes.len() <= LIMIT, "Display settings file is too large.");
+    serde_json::from_slice(bytes).context("Unreadable display settings")
 }
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let parent = path.parent().context("Missing display settings folder")?;
-    let bytes = serde_json::to_vec_pretty(value)?;
     ensure!(
-        bytes.len() as u64 <= LIMIT,
+        serde_json::to_vec_pretty(value)?.len() <= LIMIT,
         "Display settings file is too large."
     );
-    fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    std::io::Write::write_all(&mut tmp, &bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    Ok(())
+    settings::save(path, value)
 }
 
 fn load(path: &Path) -> Result<Settings> {
-    let s = read_json::<Settings>(path)?.unwrap_or_default();
-    s.validate()?;
-    Ok(s)
+    let saved = settings::load_with(path, |bytes| {
+        let s: Settings = parse(bytes)?;
+        s.validate()?;
+        Ok(s)
+    })?;
+    Ok(saved.unwrap_or_default())
 }
 
 // Preserve the prior version for one-click undo, including rule deletion.
@@ -173,8 +155,20 @@ fn save(root: &Path, original: &Settings, next: &Settings) -> Result<()> {
     write_json(&live, next)
 }
 
+// Replace a file that can't be read. `settings::save` keeps it as
+// settings.json.bad, and previous.json stays for another undo.
+fn replace_unreadable(root: &Path, next: &Settings) -> Result<()> {
+    next.validate()?;
+    let live = root.join("settings.json");
+    ensure!(
+        load(&live).is_err(),
+        "The display rules can be read again. Reload them instead."
+    );
+    write_json(&live, next)
+}
+
 pub fn last_desktop() -> Result<Option<Target>> {
-    read_json(&dir()?.join("last-desktop.json"))
+    settings::load_with(&dir()?.join("last-desktop.json"), parse)
 }
 
 pub fn save_desktop(target: &Target) -> Result<()> {
@@ -229,7 +223,8 @@ fn restore_mode(original: Mode, applied: Mode, current: Mode) -> Result<Option<M
 struct Session {
     lease: Lease,
     rule: Rule,
-    previous: Option<Mode>,
+    /// The mode before the switch and the one Windows reported after it.
+    previous: Option<(Mode, Mode)>,
 }
 impl Session {
     fn start(rule: &Rule) -> Result<Self> {
@@ -240,27 +235,46 @@ impl Session {
             "That supersampled mode disappeared from this monitor."
         );
         let current = out.screen.current;
-        let changed = current != rule.target.mode;
-        if changed {
+        let mut previous = None;
+        if current != rule.target.mode {
             save_desktop(&Target::new(&out, current))
                 .context("Could not back up the desktop. Switch cancelled.")?;
-            lease.switch(&out.screen, rule.target.mode)?;
+            let observed = lease.switch(&out.screen, rule.target.mode)?;
+            let applied = display::confirm(rule.target.mode, observed, || lease.undo(&out.screen))?;
+            previous = Some((current, applied));
         }
         Ok(Self {
             lease,
             rule: rule.clone(),
-            previous: changed.then_some(current),
+            previous,
         })
     }
+    /// After an error, `previous` is still set if trying again can help.
     fn restore(&mut self) -> Result<()> {
-        if let Some(original) = self.previous.take() {
-            let mut target = self.rule.target.clone();
-            target.mode = original;
-            let out = target.resolve()?;
-            if let Some(mode) = restore_mode(original, self.rule.target.mode, out.screen.current)? {
-                self.lease.switch(&out.screen, mode)?;
+        let Some((original, applied)) = self.previous else {
+            return Ok(());
+        };
+        let mut target = self.rule.target.clone();
+        target.mode = original;
+        let out = target.resolve()?;
+        match restore_mode(original, applied, out.screen.current) {
+            Ok(Some(mode)) => {
+                ensure!(
+                    self.lease
+                        .switch(&out.screen, mode)?
+                        .is_some_and(|m| m.near(mode)),
+                    "Windows did not report the previous display mode. Check the desktop resolution."
+                );
+            }
+
+            Ok(None) => {}
+            // A mode chosen elsewhere stays.
+            Err(e) => {
+                self.previous = None;
+                return Err(e);
             }
         }
+        self.previous = None;
         Ok(())
     }
 }
@@ -270,10 +284,39 @@ impl Drop for Session {
     }
 }
 
+/// The display can be unavailable for a moment when a game exits, for example
+/// after a driver reset. The session blocks previews and other rules while it
+/// waits, so the attempts have to end.
+#[derive(Default)]
+struct Retry {
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+impl Retry {
+    const PAUSE: Duration = Duration::from_secs(2);
+    const LIMIT: Duration = Duration::from_secs(120);
+
+    fn due(&self, now: Instant) -> bool {
+        self.last.is_none_or(|last| now - last >= Self::PAUSE)
+    }
+    /// Count a failed attempt. False once it is time to give up.
+    fn again(&mut self, now: Instant) -> bool {
+        self.last = Some(now);
+        now - *self.first.get_or_insert(now) < Self::LIMIT
+    }
+    fn failed(&self) -> bool {
+        self.first.is_some()
+    }
+}
+
 enum Event {
     Started(Rule),
     Stopped,
     Problem(String),
+    /// A restore worked after an earlier attempt failed.
+    Recovered,
+    /// The desktop stays in the game's mode until the user changes it.
+    Abandoned(String),
 }
 struct Worker {
     stop: mpsc::Sender<()>,
@@ -305,6 +348,7 @@ fn observe(rules: &[Rule], shutdown: mpsc::Receiver<()>, send: impl Fn(Event)) -
     let mut observer = Observer::new(&paths);
     let mut launches = Launches::default();
     let mut active: Option<Session> = None;
+    let mut retry = Retry::default();
     let mut failed = false;
     loop {
         match observer.snapshot() {
@@ -312,20 +356,45 @@ fn observe(rules: &[Rule], shutdown: mpsc::Receiver<()>, send: impl Fn(Event)) -
                 failed = false;
                 let current = active.as_ref().map(|s| s.rule.exe.as_str());
                 let step = launches.observe(&running, current);
-                let restored = if step.restore
-                    && let Some(mut session) = active.take()
-                {
-                    let result = session.restore();
-                    send(Event::Stopped);
-                    result
-                } else {
-                    Ok(())
-                };
-                if let Err(e) = restored {
-                    send(Event::Problem(format!(
-                        "Could not restore the previous desktop. {e:#}"
-                    )));
-                } else if let Some(path) = step.launch
+                let now = Instant::now();
+                let mut restored = true;
+                if !step.restore {
+                    // The game can come back while a restore is being retried.
+                    retry = Retry::default();
+                } else if let Some(session) = active.as_mut() {
+                    if !retry.due(now) {
+                        restored = false;
+                    } else if let Err(e) = session.restore() {
+                        restored = false;
+                        let problem = format!("Could not restore the previous desktop. {e:#}");
+                        if session.previous.is_none() {
+                            active = None;
+                            send(Event::Stopped);
+                            send(Event::Problem(problem));
+                        } else if retry.again(now) {
+                            send(Event::Problem(format!("{problem} Trying again.")));
+                        } else {
+                            let name = session.rule.name.clone();
+                            session.previous = None;
+                            active = None;
+                            send(Event::Stopped);
+                            send(Event::Problem(problem));
+                            send(Event::Abandoned(name));
+                        }
+                    } else {
+                        active = None;
+                        send(Event::Stopped);
+                        if retry.failed() {
+                            send(Event::Recovered);
+                        }
+                    }
+                }
+                if active.is_none() {
+                    retry = Retry::default();
+                }
+                // Skip a launch until the earlier desktop is back.
+                if restored
+                    && let Some(path) = step.launch
                     && let Some(rule) = rules.iter().find(|r| r.exe == path)
                 {
                     if !matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Empty)) {
@@ -372,6 +441,11 @@ pub struct Manager {
     pub active: Option<Rule>,
     pub error: Option<String>,
     pub previous: Option<Settings>,
+    /// The rules file exists but can't be used. Nothing is saved until the
+    /// user chooses what replaces it.
+    pub damaged: bool,
+    /// For a Windows notification. Taken by the app, also while it is hidden.
+    pub notice: Option<String>,
     worker: Option<Worker>,
     ctx: widgets::Context,
 }
@@ -383,6 +457,8 @@ impl Manager {
             active: None,
             error: None,
             previous: None,
+            damaged: false,
+            notice: None,
             worker: None,
         };
         if let Err(e) = m.reload() {
@@ -392,11 +468,11 @@ impl Manager {
     }
     pub fn reload(&mut self) -> Result<()> {
         let root = dir()?;
-        let current = load(&root.join("settings.json"))?;
-        self.previous = read_json::<Settings>(&root.join("previous.json"))
-            .ok()
-            .flatten()
-            .filter(|s| s.validate().is_ok());
+        let previous = root.join("previous.json");
+        self.previous = previous.is_file().then(|| load(&previous).ok()).flatten();
+        let current = load(&root.join("settings.json"));
+        self.damaged = current.is_err();
+        let current = current?;
         if self.settings != current || self.worker.is_none() {
             self.settings = current;
             self.restart()?;
@@ -460,6 +536,12 @@ impl Manager {
                     changed = true;
                 }
                 Event::Problem(error) => self.error = Some(error),
+                Event::Recovered => self.error = None,
+                Event::Abandoned(name) => {
+                    self.notice = Some(format!(
+                        "The desktop still has the resolution of {name}. Open Displays, DSR / DLDSR, Presets and choose Previous desktop."
+                    ));
+                }
             }
         }
         if worker.thread.is_finished() {
@@ -468,6 +550,20 @@ impl Manager {
             changed = true;
         }
         changed
+    }
+    /// Replace an unreadable rules file with the previous rules, or with none.
+    pub fn recover(&mut self, keep_previous: bool) -> Result<()> {
+        let next = if keep_previous {
+            self.previous
+                .clone()
+                .context("No previous settings to restore.")?
+        } else {
+            Settings::default()
+        };
+        replace_unreadable(&dir()?, &next)?;
+        self.damaged = false;
+        self.settings = next;
+        self.restart()
     }
     pub fn undo(&mut self) -> Result<()> {
         let Some(prev) = self.previous.clone() else {
@@ -485,6 +581,7 @@ impl Drop for Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     fn rule(path: &str) -> Rule {
         Rule {
             exe: path.into(),
@@ -559,6 +656,27 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_switch_is_accepted_as_reported_or_undone() -> Result<()> {
+        let target = rule(r"C:\Games\one.exe").target.mode;
+        let rounded = Mode { hz: 119, ..target };
+        let applied = display::confirm(target, Some(rounded), || bail!("Not needed"))?;
+        assert_eq!(applied, rounded);
+        let previous = Mode { hz: 60, ..target };
+        assert_eq!(restore_mode(previous, applied, rounded)?, Some(previous));
+        for observed in [None, Some(previous)] {
+            let mut undone = false;
+            let result = display::confirm(target, observed, || {
+                undone = true;
+                Ok(())
+            });
+            assert!(result.is_err() && undone);
+        }
+        let error = display::confirm(target, None, || bail!("Rejected")).unwrap_err();
+        assert!(error.to_string().contains("may still be active"));
         Ok(())
     }
 
@@ -648,5 +766,38 @@ mod tests {
         assert!(save(root, &now, &bad).is_err());
         assert_eq!(load(&root.join("settings.json"))?, now);
         Ok(())
+    }
+
+    #[test]
+    fn unreadable_rules_are_kept_and_replaced_only_on_request() -> Result<()> {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let root = temp.path();
+        let live = root.join("settings.json");
+        let before = Settings::default();
+        let mut now = before.clone();
+        now.upsert(rule(r"C:\Games\one.exe"));
+        save(root, &before, &now)?;
+        assert!(replace_unreadable(root, &before).is_err());
+        let newer = br#"{"paused":false,"rules":[],"presets":[],"added_later":1}"#;
+        fs::write(&live, newer)?;
+        assert!(save(root, &before, &now).is_err());
+        assert_eq!(fs::read(&live)?, newer);
+        replace_unreadable(root, &now)?;
+        assert_eq!(load(&live)?, now);
+        assert_eq!(fs::read(root.join("settings.json.bad"))?, newer);
+        assert_eq!(load(&root.join("previous.json"))?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_retries_pause_and_end() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut retry = Retry::default();
+        assert!(retry.due(start) && !retry.failed());
+        assert!(retry.again(start) && retry.failed());
+        assert!(!retry.due(after(1)) && retry.due(after(2)));
+        assert!(retry.again(after(119)));
+        assert!(!retry.again(after(120)));
     }
 }

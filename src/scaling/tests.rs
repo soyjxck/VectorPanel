@@ -182,6 +182,8 @@ fn immutable_backups_are_isolated_by_monitor_version_and_format() -> Result<()> 
     assert_eq!(saved.len(), 2);
     assert!(saved.iter().any(|b| b.state == other && b.automatic));
     assert!(saved.iter().any(|b| b.state == current && !b.automatic));
+    // The snapshot itself has nothing to restore.
+    assert!(saved.iter().all(|b| b.restorable == (b.state != current)));
     for wrong in [
         State::parse(OTHER, DRIVER, modern())?,
         State::parse(ID, "601.00", modern())?,
@@ -334,6 +336,33 @@ fn direct_dl_edits_reject_unfamiliar_or_mixed_tables() -> Result<()> {
         assert!(registry::validate_change(&unusual, &empty).is_err());
         registry::validate_change(&unusual, &unusual.with_smoothness(30)?)?;
     }
+    Ok(())
+}
+
+#[test]
+fn only_backups_that_apply_would_accept_are_restorable() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let empty = empty_dl_table()?;
+    let both = empty.with_smoothness(33)?.with_dl_factors(BOTH)?;
+    let mut raw = both.raw.clone();
+    raw.multipliers.as_mut().unwrap()[..56].rotate_right(28);
+    let unusual = State::parse(ID, DRIVER, raw)?;
+    let mixed = State::parse(ID, DRIVER, modern())?;
+    for state in [&empty, &both, &unusual, &mixed] {
+        save(dir.path(), state, false)?;
+    }
+    let restorable = |current: &State| -> Result<Vec<State>> {
+        Ok(list(dir.path(), current)?
+            .into_iter()
+            .rev()
+            .filter(|b| b.restorable)
+            .map(|b| b.state)
+            .collect())
+    };
+    // An unfamiliar DLDSR-only layout can't be exchanged for a known one.
+    assert_eq!(restorable(&unusual)?, std::slice::from_ref(&mixed));
+    assert_eq!(restorable(&both)?, [empty.clone(), mixed.clone()]);
+    assert_eq!(restorable(&mixed)?, [empty, both, unusual]);
     Ok(())
 }
 

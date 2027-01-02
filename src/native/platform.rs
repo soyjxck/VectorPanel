@@ -113,6 +113,10 @@ pub fn position(raw: isize, b: &ViewportBuilder, scale: f32, opening: bool) -> R
                 );
             }
         }
+        if opening && b.capture_excluded {
+            // sync_capture_visibility checks this again and reports a failure.
+            SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        }
         let mut r = RECT::default();
         if !opening
             && GetWindowRect(h, &mut r) != 0
@@ -154,7 +158,8 @@ pub fn command(raw: isize, cmd: ViewportCommand) {
                 SetForegroundWindow(h);
             }
             Visible(v) => {
-                ShowWindow(h, if v { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                // SW_SHOWNOACTIVATE would restore a maximized window.
+                ShowWindow(h, if v { SW_SHOWNA } else { SW_HIDE });
             }
             Minimized(v) => {
                 if v {

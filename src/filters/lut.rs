@@ -1,5 +1,5 @@
 //! Validated IRIDAS .cube data. Only a content digest goes into a preset.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -79,6 +79,15 @@ impl Cube {
                 }
                 ["DOMAIN_MIN", rest @ ..] => cube.min = triple(rest)?,
                 ["DOMAIN_MAX", rest @ ..] => cube.max = triple(rest)?,
+                // DaVinci Resolve gives one range for all three channels.
+                ["LUT_3D_INPUT_RANGE", lo, hi] => {
+                    cube.min = triple(&[*lo; 3])?;
+                    cube.max = triple(&[*hi; 3])?;
+                }
+                [name, ..] if name.parse::<f32>().is_err() => {
+                    let name: String = name.chars().take(40).collect();
+                    bail!("Unsupported entry in the .cube file: {name}");
+                }
                 row => {
                     ensure!(
                         cube.pixels.len() < (cube.size as usize).pow(3),
@@ -181,5 +190,22 @@ mod tests {
         ] {
             assert!(Cube::parse(invalid.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn resolve_input_range_sets_every_channel() {
+        let data = "LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE -0.5 2.0\n\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1";
+        let cube = Cube::parse(data.as_bytes()).unwrap();
+        assert_eq!((cube.min, cube.max), ([-0.5; 3], [2.; 3]));
+        for invalid in [
+            data.replace("2.0", "-0.5"),
+            data.replace("2.0", "inf"),
+            data.replace("2.0", ""),
+        ] {
+            assert!(Cube::parse(invalid.as_bytes()).is_err());
+        }
+        let other = data.replace("LUT_3D_INPUT_RANGE", "LUT_1D_SIZE");
+        let error = Cube::parse(other.as_bytes()).err().unwrap();
+        assert!(error.to_string().contains("LUT_1D_SIZE"));
     }
 }

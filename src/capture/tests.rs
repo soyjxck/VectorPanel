@@ -8,13 +8,86 @@ fn decoder(ffmpeg: &std::path::Path) -> Command {
     command
 }
 
+fn read(bytes: &[u8]) -> Result<(Options, Option<String>)> {
+    let dir = tempfile::tempdir_in(std::path::absolute("target")?)?;
+    let path = dir.path().join("capture.json");
+    fs::write(&path, bytes)?;
+    Ok(Options::read(Ok(path)))
+}
+
+#[test]
+fn settings_survive_a_missing_drive_and_unreadable_ones_are_kept() -> Result<()> {
+    // SAFETY: no arguments.
+    let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    let letter = (0..26u8)
+        .rev()
+        .find(|n| drives & (1 << n) == 0)
+        .context("Every drive letter is in use")?;
+    let letter = char::from(b'A' + letter);
+    let dir = tempfile::tempdir_in(std::path::absolute("target")?)?;
+    let path = dir.path().join("capture.json");
+    let away = PathBuf::from(format!(r"{letter}:\Captures"));
+    let encoder = PathBuf::from(format!(r"{letter}:\Tools\ffmpeg.exe"));
+    let mut options = Options {
+        folder: away.clone(),
+        ffmpeg: Some(encoder.clone()),
+        bitrate: 55,
+        ..Default::default()
+    };
+    options.remember_quality(r"c:\games\test.exe".into());
+    options.write(&path)?;
+    let (mut loaded, error) = Options::read(Ok(path.clone()));
+    assert!(error.is_none() && !loaded.window_only);
+    assert_eq!(loaded.folder, away);
+    assert_eq!((loaded.bitrate, loaded.profiles.len()), (55, 1));
+    assert!(!encoder_gone(&encoder));
+    assert!(encoder_gone(&dir.path().join("ffmpeg.exe")));
+    assert!(encoder_gone(Path::new(r"\\nas\tools\ffmpeg.exe")));
+    let Err(error) = Session::launch(loaded.clone(), Mode::Record, Source::Pattern, false) else {
+        panic!("A capture started without its drive")
+    };
+    assert!(error.to_string().contains("not connected"));
+    loaded.bitrate = 60;
+    loaded.write(&path)?;
+    assert_eq!(Options::read(Ok(path.clone())).0.folder, away);
+
+    fs::write(&path, b"{broken")?;
+    let (loaded, error) = Options::read(Ok(path.clone()));
+    assert!(loaded.window_only && error.is_some());
+    loaded.write(&path)?;
+    assert_eq!(fs::read(dir.path().join("capture.json.bad"))?, b"{broken");
+    assert!(Options::read(Ok(path)).1.is_none());
+    Ok(())
+}
+
+#[test]
+fn every_listed_bundle_hash_is_complete() {
+    let hash = "a".repeat(64);
+    let list = format!("# heading\r\n\r\n{hash}  # 0.15.0\r\n{hash}");
+    assert_eq!(bundled_hashes(&list).collect::<Vec<_>>(), [&hash, &hash]);
+    let shipped = include_str!("../../assets/bundled-ffmpeg.txt");
+    // The five-file app update leaves this encoder in older installations.
+    assert!(bundled_hashes(shipped).any(|hash| {
+        hash.eq_ignore_ascii_case(
+            "a033e0a0a503660e23991ad66623c7d0eefd295839eae864da4522863b27ffef",
+        )
+    }));
+    for hash in bundled_hashes(shipped) {
+        assert!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{hash}"
+        );
+    }
+}
+
 #[test]
 fn capture_automation_and_hdr_photos_require_explicit_source_choices() {
-    let defaults = Options::decode(b"{}");
+    let (defaults, error) = read(b"{}").unwrap();
+    assert!(error.is_none());
     assert!(!defaults.follow_games && !defaults.cleanup && !defaults.hdr_screenshots);
     assert!(defaults.profiles.is_empty() && defaults.limit_gib == 0);
-    let invalid = Options::decode(br#"{"follow_games":true,"window_only":false}"#);
-    assert!(invalid.window_only && invalid.snapshot().is_err());
+    let (invalid, error) = read(br#"{"follow_games":true,"window_only":false}"#).unwrap();
+    assert!(error.is_some() && invalid.window_only && invalid.snapshot().is_err());
     let mut opts = Options {
         hdr_screenshots: true,
         ..Default::default()
@@ -27,17 +100,42 @@ fn capture_automation_and_hdr_photos_require_explicit_source_choices() {
 }
 
 #[test]
+fn a_lost_source_is_told_apart_from_a_stop_or_a_failed_save() {
+    let end = |finished, warning: Option<&str>, end| {
+        End::of(&end_result(finished, warning.map(str::to_owned), end).unwrap_err())
+    };
+    for lost in [End::Display, End::Window] {
+        assert_eq!(end(Ok(()), Some("Lost."), Some(lost)), Some(lost));
+        let unsaved = Err(anyhow::anyhow!("Disk full."));
+        assert_eq!(end(unsaved, Some("Lost."), Some(lost)), Some(End::Failed));
+    }
+    let unsaved = Err(anyhow::anyhow!("Disk full."));
+    assert_eq!(end(unsaved, None, Some(End::Stopped)), Some(End::Stopped));
+    assert_eq!(end(Ok(()), Some("No encoder."), None), None);
+    assert!(end_result(Ok(()), None, Some(End::Stopped)).is_ok());
+}
+
+#[test]
+fn a_resize_before_the_first_frame_counts_as_a_lost_window() {
+    let end = |error| End::of(&window_lost(&Options::default(), error));
+    assert_eq!(end(window::Resized.into()), Some(End::Window));
+    let started = Err::<(), _>(anyhow::Error::from(window::Resized)).context("Cannot start.");
+    assert_eq!(end(started.unwrap_err()), Some(End::Window));
+    assert_eq!(end(anyhow::anyhow!("No encoder.")), None);
+}
+
+#[test]
 fn private_window_mode_never_recovers_as_desktop_capture() {
     for bytes in [
         br#"{"window_only":true,"system_audio":true}"#.as_slice(),
         b"{broken",
         br#"{"fps":0}"#,
     ] {
-        let opts = Options::decode(bytes);
+        let (opts, _) = read(bytes).unwrap();
         assert!(opts.window_only && opts.window.is_none());
         assert!(!opts.playback());
         assert!(opts.snapshot().is_err());
-        assert!(Session::launch(opts, Mode::Record, Source::Pattern).is_err());
+        assert!(Session::launch(opts, Mode::Record, Source::Pattern, false).is_err());
     }
 }
 
@@ -99,7 +197,7 @@ fn window_round_trip(look: Option<crate::filters::Look>, hdr: bool) -> Result<()
     };
     let saved = serde_json::to_string(&opts)?;
     assert!(!saved.contains("Synthetic colour bars"));
-    assert!(Options::decode(saved.as_bytes()).snapshot().is_err());
+    assert!(Options::decode(saved.as_bytes())?.snapshot().is_err());
     let png = crate::screenshot::save(dir.path(), opts.snapshot()?)?;
     let decoded = image::open(png)?;
     if hdr {
@@ -136,7 +234,7 @@ fn window_round_trip(look: Option<crate::filters::Look>, hdr: bool) -> Result<()
         }
         // Pattern supplies synthetic sound, while the selected window supplies pixels.
         opts.mic.enabled = mode == Mode::Replay;
-        let mut session = Session::launch(opts.clone(), mode, Source::Pattern)?;
+        let mut session = Session::launch(opts.clone(), mode, Source::Pattern, false)?;
         wait(&mut session, if mode == Mode::Replay { 4 } else { 2 })?;
         if mode == Mode::Replay {
             session.save();
@@ -263,7 +361,7 @@ fn window_round_trip(look: Option<crate::filters::Look>, hdr: bool) -> Result<()
                 >= 20
         );
     }
-    let mut closing = Session::launch(opts.clone(), Mode::Record, Source::Pattern)?;
+    let mut closing = Session::launch(opts.clone(), Mode::Record, Source::Pattern, false)?;
     wait(&mut closing, 2)?;
     drop(pattern);
     let deadline = Instant::now() + Duration::from_secs(12);
@@ -287,10 +385,10 @@ fn window_round_trip(look: Option<crate::filters::Look>, hdr: bool) -> Result<()
             .events
             .try_iter()
             .any(|e| matches!(e,Event::Saved { ref path, .. } if path.is_file())),
-        "The window closed before FFmpeg could finalize the existing recording."
+        "The window closed before FFmpeg could finalise the existing recording."
     );
     assert!(opts.snapshot().is_err());
-    assert!(Session::launch(opts, Mode::Record, Source::Pattern).is_err());
+    assert!(Session::launch(opts, Mode::Record, Source::Pattern, false).is_err());
     Ok(())
 }
 
@@ -412,7 +510,7 @@ fn synthetic(audio: bool) -> Result<()> {
         options.codec, options.fps, options.mic.enabled
     );
     for mode in [Mode::Record, Mode::Replay] {
-        let mut session = Session::launch(options.clone(), mode, Source::Pattern)?;
+        let mut session = Session::launch(options.clone(), mode, Source::Pattern, false)?;
         if mode == Mode::Replay {
             wait(&mut session, u64::from(options.seconds + replay::SPARE + 2))?;
             session.save();
@@ -551,7 +649,7 @@ fn synthetic_shared_recording_and_replay() -> Result<()> {
         ..Default::default()
     };
     options.mic.enabled = true;
-    let mut s = Session::launch(options, Mode::Replay, Source::Pattern)?;
+    let mut s = Session::launch(options, Mode::Replay, Source::Pattern, false)?;
     wait(&mut s, 2)?;
     s.change(Mode::Both)?;
     wait(&mut s, 3)?;
@@ -656,7 +754,7 @@ fn gpu_window_resize_during_shared_capture() -> Result<()> {
         ..Default::default()
     };
     let (w, h) = video::gpu_window(&opts, &ffmpeg)?.context("gfxcapture support required")?;
-    let mut s = Session::launch(opts, Mode::Both, Source::Pattern)?;
+    let mut s = Session::launch(opts, Mode::Both, Source::Pattern, false)?;
     wait(&mut s, 2)?;
     window.check()?;
     // SAFETY: this is the isolated synthetic colour-bars window owned by this test.

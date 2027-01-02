@@ -18,28 +18,28 @@ if ((Get-FileHash -LiteralPath $present.FullName).Hash -ne '9bec3083069f58f911e6
     throw 'Expected the original PresentMon 2.5.1 x64 console.'
 }
 $ffhash = (Get-FileHash -LiteralPath $ffmpeg.FullName).Hash.ToLowerInvariant()
-$previous = $env:VECTOR_PANEL_FFMPEG_SHA256
 $dist = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-try {
-    $env:VECTOR_PANEL_FFMPEG_SHA256 = $ffhash
-    & (Join-Path $PSScriptRoot 'package.ps1') -OutputDirectory $dist
-    $folder = Join-Path $dist 'VectorPanel'
-    Copy-Item -LiteralPath $ffmpeg.FullName,$present.FullName -Destination $folder -Force
-    Copy-Item -LiteralPath $ffLicense.FullName -Destination (Join-Path $folder 'FFmpeg-LICENSE.txt') -Force
-    Copy-Item -LiteralPath $pmLicense.FullName -Destination (Join-Path $folder 'PresentMon-LICENSE.txt') -Force
-    if ((Get-FileHash -LiteralPath (Join-Path $folder 'ffmpeg.exe')).Hash -ne $ffhash) {
-        throw 'FFmpeg changed while packaging.'
-    }
-    $names = @('vector-panel.exe','README.md','LICENSE','THIRD_PARTY.md','THIRD_PARTY_NOTICES.html',
-        'ffmpeg.exe','FFmpeg-LICENSE.txt','PresentMon-2.5.1-x64.exe','PresentMon-LICENSE.txt')
-    $items = foreach ($name in $names) { Join-Path $folder $name }
-    $manifest = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
-    if ($manifest -notmatch '(?m)^version\s*=\s*"([0-9.]+)"') { throw 'Version unavailable.' }
-    $bundle = Join-Path $dist "VectorPanel-$($Matches[1])-with-media-windows-x64.zip"
-    Compress-Archive -LiteralPath $items -DestinationPath $bundle -CompressionLevel Optimal -Force
-    Get-Item -LiteralPath $bundle | Select-Object FullName, Length
-    Write-Output "Local media bundle SHA-256 $((Get-FileHash -LiteralPath $bundle).Hash)"
+# The app uses an adjacent ffmpeg.exe by itself only if this list names it.
+# Later updates keep that file, so the entry has to be committed.
+$known = Join-Path $root 'assets\bundled-ffmpeg.txt'
+if (!(Select-String -LiteralPath $known -Pattern "^\s*$ffhash(?:\s|#|$)" -Quiet)) {
+    Add-Content -LiteralPath $known -Value @('', $ffhash) -Encoding ascii
+    Write-Warning 'Added this FFmpeg to assets\bundled-ffmpeg.txt. Commit that line before you hand out the bundle.'
 }
-finally {
-    $env:VECTOR_PANEL_FFMPEG_SHA256 = $previous
+& (Join-Path $PSScriptRoot 'package.ps1') -OutputDirectory $dist
+$folder = Join-Path $dist 'VectorPanel'
+Copy-Item -LiteralPath $ffmpeg.FullName,$present.FullName -Destination $folder -Force
+Copy-Item -LiteralPath $ffLicense.FullName -Destination (Join-Path $folder 'FFmpeg-LICENSE.txt') -Force
+Copy-Item -LiteralPath $pmLicense.FullName -Destination (Join-Path $folder 'PresentMon-LICENSE.txt') -Force
+if ((Get-FileHash -LiteralPath (Join-Path $folder 'ffmpeg.exe')).Hash -ne $ffhash) {
+    throw 'FFmpeg changed while packaging.'
 }
+$names = @('vector-panel.exe','README.md','LICENSE','THIRD_PARTY.md','THIRD_PARTY_NOTICES.html',
+    'ffmpeg.exe','FFmpeg-LICENSE.txt','PresentMon-2.5.1-x64.exe','PresentMon-LICENSE.txt')
+$items = foreach ($name in $names) { Join-Path $folder $name }
+$manifest = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
+if ($manifest -notmatch '(?m)^version\s*=\s*"([0-9.]+)"') { throw 'Version unavailable.' }
+$bundle = Join-Path $dist "VectorPanel-$($Matches[1])-with-media-windows-x64.zip"
+Compress-Archive -LiteralPath $items -DestinationPath $bundle -CompressionLevel Optimal -Force
+Get-Item -LiteralPath $bundle | Select-Object FullName, Length
+Write-Output "Local media bundle SHA-256 $((Get-FileHash -LiteralPath $bundle).Hash)"

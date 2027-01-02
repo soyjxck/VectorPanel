@@ -53,6 +53,9 @@ impl App {
         });
         rule(ui);
         ui.add_space(1.);
+        if let Some((tone, text)) = &self.overlay.message {
+            status(ui, text, *tone);
+        }
         ui.push_id(format!("{view:?}"), |ui| {
             ui.set_width(ui.available_width());
             if view == View::Panel(Tab::Gallery) {
@@ -94,7 +97,7 @@ impl App {
     fn home_controls(&self, ui: &mut Ui) -> Option<Command> {
         // Leave room for the capture source and privacy notice on shorter
         // desktops. Smaller viewports can still scroll to every control.
-        if ui.clip_rect().height() < 530. {
+        if compact(ui) {
             ui.spacing_mut().item_spacing.y = 4.;
         }
         let mode = self.capture.mode();
@@ -110,15 +113,8 @@ impl App {
         let timer = elapsed.as_deref().unwrap_or_default();
         let mut command = None;
         let mut shortcut = |ui: &mut Ui, key, icon, title: &str, detail: &str, enabled, active| {
-            let hint = self.shortcuts.hint(key);
-            if row(
-                ui,
-                icon,
-                title,
-                hint.as_deref().unwrap_or(detail),
-                enabled,
-                active,
-            ) {
+            let keys = self.shortcuts.hint(key);
+            if row_with_keys(ui, icon, title, detail, keys.as_deref(), enabled, active) {
                 command = Some(
                     if needs_window
                         && matches!(
@@ -215,7 +211,13 @@ impl App {
             KeyAction::Save,
             '\u{e74e}',
             "Save replay",
-            "Save clip",
+            if self.capture.ready_to_save() {
+                "Save clip"
+            } else if replay {
+                "Waiting for replay"
+            } else {
+                "Start instant replay first"
+            },
             self.capture.ready_to_save(),
             false,
         );
@@ -252,8 +254,8 @@ impl App {
             });
         }
         ui.columns(columns, |tiles| {
-            let hint = self.shortcuts.hint(KeyAction::Filters);
-            if row(
+            let keys = self.shortcuts.hint(KeyAction::Filters);
+            if row_with_keys(
                 &mut tiles[0],
                 '\u{e790}',
                 "Game filters",
@@ -262,8 +264,9 @@ impl App {
                 } else if self.filters.active() {
                     "Preview on"
                 } else {
-                    hint.as_deref().unwrap_or("Adjust")
+                    "Adjust"
                 },
+                keys.as_deref(),
                 true,
                 self.filters.active() || opts.window_filter.is_some(),
             ) {
@@ -331,7 +334,9 @@ impl App {
         {
             command = Some(Command::View(View::Panel(Tab::Video)));
         }
-        let default = if opts.window_only && opts.window.is_none() {
+        let default = if needs_window && self.capture.following() {
+            "Switch to your game once so VectorPanel can select it."
+        } else if needs_window {
             "Select a window above before capturing."
         } else if opts.window_only {
             "Only the chosen window is visible in captures."
@@ -340,12 +345,7 @@ impl App {
         } else {
             "Choose FFmpeg in Capture to record video."
         };
-        let text = self
-            .overlay
-            .message
-            .as_deref()
-            .or_else(|| self.capture.status())
-            .unwrap_or(default);
+        let text = self.capture.status().unwrap_or(default);
         ui.add(Label::new(note(text)).truncate())
             .on_hover_text(text);
         command
@@ -356,7 +356,7 @@ impl App {
         for (tab, icon, hint) in [
             (Tab::Video, '\u{e7c8}', "Video & replay"),
             (Tab::Audio, '\u{e767}', "Sources & gain"),
-            (Tab::Shortcuts, '\u{e765}', "Customize"),
+            (Tab::Shortcuts, '\u{e765}', "Customise"),
         ] {
             if row(ui, icon, tab.name(), hint, true, false) {
                 action = Some(Command::View(View::Panel(tab)));
@@ -462,7 +462,7 @@ impl App {
             })
             .inner;
         if changed {
-            self.capture.persist();
+            self.capture.persist(ui.ctx());
         }
         if let Some(message) = self.capture.status() {
             ui.label(note(message));
@@ -484,14 +484,35 @@ fn icon_button(ui: &mut Ui, icon: char, label: &str) -> Response {
     response.on_hover_text(label)
 }
 
+/// The home view doesn't fit with full-height rows.
+fn compact(ui: &Ui) -> bool {
+    ui.clip_rect().height() < 670.
+}
+
+/// The state with its shortcut when both fit, otherwise only the state.
+/// `None` when neither fits.
+fn row_detail(detail: &str, keys: Option<&str>, fits: impl Fn(&str) -> bool) -> Option<String> {
+    keys.map(|keys| format!("{detail} · {keys}"))
+        .filter(|both| fits(both))
+        .or_else(|| fits(detail).then(|| detail.to_owned()))
+}
+
 fn row(ui: &mut Ui, icon: char, title: &str, hint: &str, enabled: bool, active: bool) -> bool {
+    row_with_keys(ui, icon, title, hint, None, enabled, active)
+}
+
+fn row_with_keys(
+    ui: &mut Ui,
+    icon: char,
+    title: &str,
+    detail: &str,
+    keys: Option<&str>,
+    enabled: bool,
+    active: bool,
+) -> bool {
     let c = palette(ui);
     let stacked = ui.available_width() < 250.;
-    let height = if !stacked && ui.clip_rect().height() < 530. {
-        39.
-    } else {
-        48.
-    };
+    let height = if !stacked && compact(ui) { 39. } else { 48. };
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), height),
         if enabled {
@@ -541,31 +562,37 @@ fn row(ui: &mut Ui, icon: char, title: &str, hint: &str, enabled: bool, active: 
         bold(16.),
         ink,
     );
-    let hint_galley = p.layout_no_wrap(hint.into(), bold(13.), c.dim);
-    let response = if stacked && hint_galley.size().x + 55. < rect.width() {
-        p.galley(
-            left + vec2(48., 10. - hint_galley.size().y / 2.),
-            hint_galley,
-            c.dim,
-        );
-        response
-    } else if title_rect.right() + 24. + hint_galley.size().x < rect.right() {
-        p.text(
-            rect.right_center() - vec2(16., 0.),
-            Align2::RIGHT_CENTER,
-            hint,
-            bold(13.),
-            if active {
-                c.green
-            } else if enabled {
-                c.dim
-            } else {
-                c.muted
-            },
-        );
-        response
-    } else {
-        response.on_hover_text(hint)
+    let shown = row_detail(detail, keys, |text| {
+        let width = p.layout_no_wrap(text.into(), bold(13.), c.dim).size().x;
+        if stacked {
+            width + 55. < rect.width()
+        } else {
+            title_rect.right() + 24. + width < rect.right()
+        }
+    });
+    if let Some(text) = &shown {
+        let (pos, align, ink) = if stacked {
+            (left + vec2(48., 10.), Align2::LEFT_CENTER, c.dim)
+        } else {
+            (
+                rect.right_center() - vec2(16., 0.),
+                Align2::RIGHT_CENTER,
+                if active {
+                    c.green
+                } else if enabled {
+                    c.dim
+                } else {
+                    c.muted
+                },
+            )
+        };
+        p.text(pos, align, text, bold(13.), ink);
+    }
+    let response = match (shown, keys) {
+        (None, None) => response.on_hover_text(detail),
+        (None, Some(keys)) => response.on_hover_text(format!("{detail} · {keys}")),
+        (Some(text), Some(keys)) if text == detail => response.on_hover_text(keys),
+        _ => response,
     };
     enabled && response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
@@ -573,7 +600,7 @@ fn row(ui: &mut Ui, icon: char, title: &str, hint: &str, enabled: bool, active: 
 #[cfg(feature = "ui-smoke-test")]
 impl App {
     pub(in crate::ui) fn smoke_overlay(&mut self, ui: &mut Ui) {
-        let size = vec2(450., ui.available_height().min(655.));
+        let size = vec2(450., ui.available_height().min(MENU_HEIGHT));
         ui.allocate_ui(size, |ui| {
             Frame::new()
                 .fill(palette(ui).surface)
@@ -586,5 +613,22 @@ impl App {
                     self.menu_contents(ui);
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shortcut_never_replaces_the_state_of_a_row() {
+        let detail = |keys, room| row_detail("00:12:31", keys, |text| text.chars().count() <= room);
+        assert_eq!(
+            detail(Some("Alt+F9"), 20).as_deref(),
+            Some("00:12:31 · Alt+F9")
+        );
+        assert_eq!(detail(Some("Alt+F9"), 10).as_deref(), Some("00:12:31"));
+        assert_eq!(detail(None, 20).as_deref(), Some("00:12:31"));
+        assert_eq!(detail(Some("Alt+F9"), 5), None);
     }
 }

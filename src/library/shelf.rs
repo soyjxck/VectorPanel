@@ -1,16 +1,30 @@
 //! Local library preferences and explicitly chosen folders. A library scan
 //! never executes a program, resolves a shortcut or downloads cover art.
 use super::{Index, Program, candidate};
+use crate::settings;
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
-    io::ErrorKind,
-    os::windows::fs::MetadataExt,
+    ffi::OsStr,
+    fs, io,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    process::Command,
+    ptr::null,
+    thread,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::{
+    Foundation::ERROR_ELEVATION_REQUIRED,
+    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+    System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    },
+    UI::{
+        Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
+        WindowsAndMessaging::SW_SHOWNORMAL,
+    },
+};
 
 const FILE: &str = "library.json";
 pub const MAX_FOLDERS: usize = 12;
@@ -47,23 +61,13 @@ impl Prefs {
         if cfg!(any(test, feature = "ui-smoke-test")) {
             return Ok(Self::default());
         }
-        match fs::read(crate::updater::data_dir()?.join(FILE)) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).context("Invalid library preferences")?),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(settings::load(&crate::updater::data_dir()?.join(FILE))?.unwrap_or_default())
     }
     pub fn save(&self) -> Result<()> {
         if cfg!(any(test, feature = "ui-smoke-test")) {
             return Ok(());
         }
-        let dir = crate::updater::data_dir()?;
-        fs::create_dir_all(&dir)?;
-        let tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer_pretty(tmp.as_file(), self)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(dir.join(FILE))?;
-        Ok(())
+        settings::save(&crate::updater::data_dir()?.join(FILE), self)
     }
     pub fn played(&mut self, key: &str) -> bool {
         if !self.history || self.recent.first().is_some_and(|item| item == key) {
@@ -248,13 +252,79 @@ pub fn launch(program: &Program) -> Result<()> {
             "Steam couldn't open the game. Check that Steam is installed."
         );
     } else {
-        let child = std::process::Command::new(path)
-            .current_dir(path.parent().context("Missing game folder")?)
-            .spawn()
+        let mut command = Command::new(path);
+        command.current_dir(path.parent().context("Missing game folder")?);
+        start(command)
             .context("Couldn't start the game. Some games require their store launcher.")?;
-        drop(child);
     }
     Ok(())
+}
+
+/// Start a program as Explorer would. If it needs administrator rights, Windows
+/// asks for them, and declining isn't an error.
+pub fn start(mut command: Command) -> io::Result<()> {
+    match command.spawn() {
+        Err(e) if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) => {
+            let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<_>>();
+            let file = wide(command.get_program());
+            let args = arguments(command.get_args());
+            let dir = command.get_current_dir().map(|dir| wide(dir.as_os_str()));
+            // The call returns only after the user has answered the prompt.
+            thread::Builder::new()
+                .name("administrator prompt".into())
+                .spawn(move || elevate(&file, &args, dir.as_deref()))?;
+            Ok(())
+        }
+        result => result.map(drop),
+    }
+}
+
+// Quoted the way programs split their command line, NUL terminated.
+fn arguments<'a>(args: impl Iterator<Item = &'a OsStr>) -> Vec<u16> {
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = b'\\' as u16;
+    let mut line = vec![];
+    for arg in args {
+        if !line.is_empty() {
+            line.push(b' ' as u16);
+        }
+        line.push(QUOTE);
+        let mut slashes = 0;
+        for ch in arg.encode_wide() {
+            if ch == QUOTE {
+                line.extend(vec![SLASH; slashes + 1]);
+            }
+            slashes = if ch == SLASH { slashes + 1 } else { 0 };
+            line.push(ch);
+        }
+        line.extend(vec![SLASH; slashes]);
+        line.push(QUOTE);
+    }
+    line.push(0);
+    line
+}
+
+fn elevate(file: &[u16], args: &[u16], dir: Option<&[u16]>) {
+    // SAFETY: a new thread with paired COM teardown. The strings are NUL
+    // terminated and live until the call returns. Without SEE_MASK_FLAG_NO_UI
+    // Windows shows a failure itself.
+    unsafe {
+        let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
+        if CoInitializeEx(null(), flags) < 0 {
+            return;
+        }
+        ShellExecuteExW(&mut SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: windows_sys::w!("runas"),
+            lpFile: file.as_ptr(),
+            lpParameters: args.as_ptr(),
+            lpDirectory: dir.map_or(null(), |dir| dir.as_ptr()),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        });
+        CoUninitialize();
+    }
 }
 
 pub fn cache_dirs() -> Vec<PathBuf> {
@@ -292,6 +362,19 @@ mod tests {
         assert!(p.game);
         assert!(launch(p).is_err());
         assert!(local_file(&root.join("nonexistent.exe")).is_err());
+    }
+    #[test]
+    fn elevated_arguments_keep_their_boundaries() {
+        let line = |args: &[&str]| {
+            let line = arguments(args.iter().map(OsStr::new));
+            String::from_utf16(line.strip_suffix(&[0]).unwrap()).unwrap()
+        };
+        assert_eq!(line(&[]), "");
+        assert_eq!(
+            line(&["--compare", r"D:\My reports\a b.csv", r"D:\end\"]),
+            r#""--compare" "D:\My reports\a b.csv" "D:\end\\""#
+        );
+        assert_eq!(line(&[r#"a\"b"#, ""]), r#""a\\\"b" """#);
     }
     #[test]
     fn preferences_keep_only_recent_unique_games() {

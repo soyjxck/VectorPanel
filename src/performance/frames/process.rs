@@ -7,7 +7,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT},
+    Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT},
     System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         QueryFullProcessImageNameW, WaitForSingleObject,
@@ -90,18 +90,28 @@ impl Game {
     }
 
     pub(super) fn matches(&self, row: &super::stream::Present<'_>) -> bool {
+        // PresentMon's stdout is not UTF-8, so Latin letters can be lost on the
+        // way. That leaves the PID, which --process_id and the held handle already fixed.
         self.pid == row.pid
-            && row
-                .name
-                .rsplit(['/', '\\'])
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&self.name))
+            && row.name.rsplit(['/', '\\']).next().is_some_and(|name| {
+                name.eq_ignore_ascii_case(&self.name)
+                    || name.contains(char::REPLACEMENT_CHARACTER)
+                    || name.to_lowercase() == self.name.to_lowercase()
+            })
     }
 }
 
 pub(in crate::performance) fn alive(handle: &OwnedHandle) -> bool {
     // SAFETY: handle is owned and has SYNCHRONIZE access. A zero timeout only polls.
     unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
+}
+
+/// True only if no process has this PID. One that can't be opened still runs.
+pub(super) fn gone(pid: u32) -> bool {
+    match open(pid) {
+        Ok(handle) => !alive(&handle),
+        Err(error) => error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32),
+    }
 }
 
 pub fn games() -> Result<Vec<Game>> {
@@ -170,5 +180,45 @@ mod tests {
         row.pid = 42;
         row.name = "other.exe";
         assert!(!game.matches(&row));
+    }
+
+    #[test]
+    fn names_match_in_any_script_and_survive_a_lossy_stream() {
+        let mut game = Game {
+            pid: 42,
+            name: "ведьмак.exe".into(),
+            started: 12,
+        };
+        let mut row = super::super::stream::Present {
+            pid: 42,
+            name: "Ведьмак.exe",
+            swap_chain: "0x1",
+            timestamp_ms: 1.0,
+            duration_ms: 12.,
+            render_ms: None,
+            display_ms: None,
+            dropped: None,
+            present_mode: "",
+            generation: None,
+        };
+        assert!(game.matches(&row));
+        game.name = "pokémon.exe".into();
+        assert!(!game.matches(&row));
+        row.name = "Pok\u{fffd}mon.exe";
+        assert!(game.matches(&row));
+        row.pid = 7;
+        assert!(!game.matches(&row));
+    }
+
+    #[test]
+    fn only_an_ended_process_is_gone() {
+        assert!(!gone(std::process::id()));
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        // The child handle is still held, so its PID can't have been reused.
+        assert!(gone(child.id()));
     }
 }

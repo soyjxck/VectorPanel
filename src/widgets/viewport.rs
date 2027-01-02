@@ -57,6 +57,7 @@ pub struct ViewportBuilder {
     pub taskbar: Option<bool>,
     pub mouse_passthrough: Option<bool>,
     pub window_level: Option<WindowLevel>,
+    pub capture_excluded: bool,
 }
 impl ViewportBuilder {
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
@@ -85,6 +86,11 @@ impl ViewportBuilder {
     }
     pub fn with_active(mut self, b: bool) -> Self {
         self.active = Some(b);
+        self
+    }
+    /// Applied when the window opens, before it is first shown.
+    pub fn with_capture_excluded(mut self, b: bool) -> Self {
+        self.capture_excluded = b;
         self
     }
     pub fn with_transparent(mut self, b: bool) -> Self {

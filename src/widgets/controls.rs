@@ -401,17 +401,18 @@ impl Ui {
             WidgetInfo::selected(WidgetType::Checkbox, resp.enabled(), *value, text.text())
         });
         let p = self.painter();
-        let center = rect.left_center() + vec2(9., 0.);
+        // Leaves room for the focus ring, which a scroll area would clip.
+        let center = rect.left_center() + vec2(10., 0.);
         let v = self.visuals();
-        let fill = if *value {
-            v.hyperlink_color
-        } else if resp.hovered() {
-            v.widgets.hovered.bg_fill
+        let state = if resp.hovered() {
+            &v.widgets.hovered
         } else {
-            v.widgets.inactive.bg_fill
+            &v.widgets.inactive
         };
-        p.circle_filled(center, 8., fill);
+        let mark = Rect::from_center_size(center, Vec2::splat(16.));
+        let radius = state.corner_radius;
         if *value {
+            p.rect_filled(mark, radius, v.hyperlink_color);
             let stroke = Stroke::new(
                 1.8,
                 if v.dark_mode {
@@ -423,9 +424,22 @@ impl Ui {
             let tip = center + vec2(-1., 3.);
             p.line_segment([center + vec2(-4., 0.), tip], stroke);
             p.line_segment([tip, center + vec2(4., -3.)], stroke);
+        } else {
+            let outline = if state.bg_stroke.width > 0. {
+                state.bg_stroke
+            } else {
+                Stroke::new(1., v.widgets.noninteractive.fg_stroke.color)
+            };
+            p.rect_filled(mark, radius, state.bg_fill);
+            p.rect_stroke(mark, radius, outline, StrokeKind::Inside);
         }
         if resp.has_focus() {
-            p.circle_stroke(center, 9.5, Stroke::new(1., v.hyperlink_color));
+            p.rect_stroke(
+                mark.expand(2.),
+                radius,
+                Stroke::new(1., v.hyperlink_color),
+                StrokeKind::Inside,
+            );
         }
         paint_line(
             p,

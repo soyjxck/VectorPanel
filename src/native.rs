@@ -30,11 +30,16 @@ pub trait View: 'static {
     fn update(&mut self, ctx: &w::Context);
     fn window_failed(&mut self, _id: w::ViewportId, _message: &str) {}
 }
+/// Passes without a paint before the text layout cache is replaced. A hidden,
+/// minimized or cloaked window never paints, but its model keeps running.
+const UNPAINTED: u32 = 300;
+
 struct Surface {
     context: w::Context,
     model: Option<Box<dyn View>>,
     close: Rc<std::cell::Cell<bool>>,
     focus: gpui::FocusHandle,
+    unpainted: u32,
 }
 impl Surface {
     fn new(
@@ -64,6 +69,7 @@ impl Surface {
             model,
             close,
             focus,
+            unpainted: 0,
         }
     }
     fn info(&self, window: &Window) -> w::ViewportInfo {
@@ -86,6 +92,7 @@ impl Surface {
 }
 impl Render for Surface {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        self.unpainted = 0;
         let context = self.context.clone();
         let keyboard = context.clone();
         let focus = self.focus.clone();
@@ -199,7 +206,12 @@ async fn session(
             }
         }
         let (mut commands, outputs, hwnd, close) = root.update(cx, |view, window, cx| {
-            w::use_text_system(window);
+            view.unpainted += 1;
+            if view.unpainted < UNPAINTED {
+                w::use_text_system(window);
+            } else if view.unpainted.is_multiple_of(UNPAINTED) {
+                w::use_new_text_system(cx);
+            }
             let info = view.info(window);
             raw.screen_rect = info
                 .inner_rect

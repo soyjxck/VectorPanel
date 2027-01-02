@@ -44,6 +44,11 @@ impl Settings {
         self.startup(None);
     }
 
+    /// The Assistant is part of this tab and needs current readings.
+    pub(super) fn shows_assistant(&self) -> bool {
+        self.tab == Tab::Automation
+    }
+
     fn startup(&mut self, change: Option<bool>) {
         match startup::shortcut(change) {
             Ok(enabled) => {
@@ -111,6 +116,9 @@ impl App {
         ui.add_space(6.);
         if let Some(error) = &self.preferences.save_error {
             status(ui, error, Tone::Error);
+        }
+        if let Some(error) = &self.driver.settings_error {
+            status(ui, error, Tone::Warning);
         }
         if let Some(error) = &self.background.error {
             status(ui, error, Tone::Warning);
@@ -220,7 +228,7 @@ impl App {
                 }
             });
         });
-        section(ui, '\u{e7c8}', "In-game overlay", |ui| {
+        section(ui, '\u{e7fc}', "In-game overlay", |ui| {
             ui.horizontal(|ui| {
                 let mut enabled = self.driver.app.alt_z;
                 if toggle(ui, &mut enabled, "Open overlay with Alt+Z").changed() {
@@ -302,7 +310,7 @@ impl App {
                 *changed |= toggle(
                     ui,
                     &mut self.driver.app.minimize_to_tray,
-                    "Minimize to the system tray",
+                    "Minimise to the system tray",
                 )
                 .changed();
             });

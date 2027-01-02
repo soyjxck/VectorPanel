@@ -87,7 +87,7 @@ fn open_driver() -> Result<Driver> {
         ensure!(!dll.is_null(), "Missing nvapi64.dll");
         if nv::NvAPI_Initialize() != nv::NVAPI_OK {
             FreeLibrary(dll);
-            anyhow::bail!("Could not initialize NVAPI");
+            anyhow::bail!("Could not initialise NVAPI");
         }
         Driver(dll)
     };

@@ -123,7 +123,7 @@ fn decode(bytes: &[u8]) -> Result<Catalog> {
     let mut catalog: Catalog = serde_json::from_slice(&json).context("Invalid game data")?;
     ensure!(
         catalog.schema_version == 1 && !catalog.games.is_empty(),
-        "Unsupported game catalog"
+        "Unsupported game catalogue"
     );
     let mut ids = HashSet::new();
     let mut apps = HashSet::new();

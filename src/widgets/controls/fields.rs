@@ -177,7 +177,8 @@ impl<'a> TextEdit<'a> {
                     ..
                 } => {
                     let shift = modifiers.shift;
-                    let ctrl = modifiers.command || modifiers.ctrl;
+                    // AltGr arrives as Ctrl+Alt and types characters such as ą.
+                    let ctrl = (modifiers.command || modifiers.ctrl) && !modifiers.alt;
                     let left = || {
                         self.value[..cursor.end]
                             .char_indices()

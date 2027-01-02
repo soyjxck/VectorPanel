@@ -3,7 +3,7 @@ use super::theme::*;
 use crate::widgets::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    path::Path,
     sync::mpsc::TryRecvError,
     time::{Duration, Instant},
 };
@@ -60,26 +60,23 @@ struct Settings {
 }
 
 impl Settings {
-    fn load() -> Self {
+    fn load() -> anyhow::Result<Self> {
         if cfg!(any(test, feature = "ui-smoke-test")) {
-            return Self::default();
+            return Ok(Self::default());
         }
-        crate::updater::data_dir()
-            .ok()
-            .and_then(|dir| fs::read(dir.join(FILE)).ok())
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .filter(|s| DELAYS.contains(&s.options.delay))
-            .unwrap_or_default()
+        Self::read(&crate::updater::data_dir()?.join(FILE))
+    }
+
+    fn read(path: &Path) -> anyhow::Result<Self> {
+        let mut settings: Self = crate::settings::load(path)?.unwrap_or_default();
+        if !DELAYS.contains(&settings.options.delay) {
+            settings.options.delay = Options::default().delay;
+        }
+        Ok(settings)
     }
 
     fn persist(&self) -> anyhow::Result<()> {
-        let dir = crate::updater::data_dir()?;
-        fs::create_dir_all(&dir)?;
-        let file = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer(&file, self)?;
-        file.as_file().sync_all()?;
-        file.persist(dir.join(FILE))?;
-        Ok(())
+        crate::settings::save(&crate::updater::data_dir()?.join(FILE), self)
     }
 }
 
@@ -149,6 +146,7 @@ impl Moment {
 
 struct Pending {
     moment: Moment,
+    last: Instant,
     due: Instant,
     limit: Instant,
 }
@@ -163,13 +161,22 @@ pub(super) struct State {
     warcraft: logs::Watcher,
     elite: logs::Watcher,
     ready: bool,
+    busy: Option<Duration>,
     pending: Option<Pending>,
     error: Option<String>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        let settings = Settings::load();
+        let (settings, error) = match Settings::load() {
+            Ok(settings) => (settings, None),
+            Err(error) => (
+                Settings::default(),
+                Some(format!(
+                    "Highlight settings are back to their defaults. Changing one keeps the old file as {FILE}.bad. {error:#}"
+                )),
+            ),
+        };
         Self {
             options: settings.options,
             log: logs::Watcher::new(settings.game_log),
@@ -180,8 +187,9 @@ impl Default for State {
             cs2: gsi::Integration::new(gsi::Game::Cs2),
             dota: gsi::Integration::new(gsi::Game::Dota),
             ready: false,
+            busy: None,
             pending: None,
-            error: None,
+            error,
         }
     }
 }
@@ -225,35 +233,64 @@ impl State {
         // Keep even the first event in the shortest (15 s) replay window.
         let pending = self.pending.get_or_insert(Pending {
             moment,
+            last: now,
             due: now,
             limit: now + Duration::from_secs(9),
         });
         pending.moment = pending.moment.max(moment);
+        pending.last = pending.last.max(now);
         pending.due = pending
             .due
             .max(now + Duration::from_secs(self.options.delay.into()))
             .min(pending.limit);
     }
 
-    fn take_request(&mut self, now: Instant) -> bool {
-        let Some(pending) = &self.pending else {
-            return false;
+    /// True when a save is due. The error names a highlight that was dropped.
+    fn take_request(&mut self, now: Instant) -> Result<bool, String> {
+        const GRACE: Duration = Duration::from_secs(2);
+        let Some(pending) = &mut self.pending else {
+            return Ok(false);
         };
-        // Briefly wait for an in-progress save, but never save a stale clip on resume.
-        if now > pending.due + Duration::from_secs(2) {
+        // Wait for a running save while the moment is still in the replay, but
+        // never save a stale clip on resume.
+        let stale = match self.busy {
+            Some(length) => now + GRACE > pending.last + length,
+            None => now > pending.due + GRACE,
+        };
+        if stale {
+            let label = pending.moment.label();
             self.pending = None;
-        } else if now >= pending.due && self.ready {
-            self.pending = None;
-            return true;
+            return Err(format!(
+                "{label} wasn't saved. Instant replay wasn't ready in time."
+            ));
         }
-        false
+        if now < pending.due {
+            return Ok(false);
+        }
+        if self.busy.is_some() {
+            // An event during this wait still gets its full delay.
+            pending.due = now;
+            pending.limit = now + Duration::from_secs(self.options.delay.into());
+        } else if self.ready {
+            self.pending = None;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
-    pub(super) fn tick(&mut self, ctx: &Context, replay: bool, ready: bool) -> bool {
+    /// `busy` is the replay length while a save or a mode change is running.
+    pub(super) fn tick(
+        &mut self,
+        ctx: &Context,
+        replay: bool,
+        ready: bool,
+        busy: Option<Duration>,
+    ) -> Result<bool, String> {
         self.ready = replay && ready && !cfg!(feature = "ui-smoke-test");
+        self.busy = busy;
         if !replay || cfg!(feature = "ui-smoke-test") {
             self.reset();
-            return false;
+            return Ok(false);
         }
         if self.ready
             && self.options.watching()
@@ -320,9 +357,12 @@ impl State {
     pub(super) fn show(&mut self, ui: &mut Ui) {
         let previous = self.options;
         self.save_controls(ui);
-        if let Some(error) = &self.error {
-            status(ui, error, Tone::Error);
-        }
+        // Always present, so a message doesn't change the text fields' ids.
+        ui.scope(|ui| {
+            if let Some(error) = &self.error {
+                status(ui, error, Tone::Error);
+            }
+        });
         self.cs2.show(ui, &mut self.options.cs2);
         self.dota.show(ui, &mut self.options.dota);
         let log_changed = self.log.show(ui);

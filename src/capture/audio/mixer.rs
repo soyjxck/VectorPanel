@@ -159,6 +159,7 @@ impl Mixer {
 
 pub(super) fn run(
     pipe: &mut impl Write,
+    start: Instant,
     mut system: Option<&mut Input>,
     mut voice: Option<&mut Input>,
     settings: &Settings,
@@ -168,7 +169,6 @@ pub(super) fn run(
         separate: settings.separate_tracks,
         ..Default::default()
     };
-    let start = Instant::now();
     let mut written = 0;
     while !stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(6));
@@ -179,6 +179,7 @@ pub(super) fn run(
             .min(FORMAT.rate as usize / 4);
         if let Some(input) = system.as_deref_mut() {
             input.read(target).context("Playback capture failed")?;
+            settings.report(input);
             mixer.system.append(input.format, &input.data, due);
         }
         let mut muted = false;
@@ -188,6 +189,7 @@ pub(super) fn run(
                 .set_live(!muted)
                 .context("Cannot change microphone mute state")?;
             input.read(target).context("Microphone capture failed")?;
+            settings.report(input);
             mixer.voice.append(input.format, &input.data, due);
             // A mute or key release during the read discards this packet.
             if !muted && !input.mic_live(settings) {

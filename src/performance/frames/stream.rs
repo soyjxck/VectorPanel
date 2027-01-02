@@ -1,8 +1,8 @@
-//! PresentMon stdout CSV and bounded stderr diagnostics. The CSV reader owns
+//! PresentMon CSV and bounded stderr diagnostics. The CSV reader owns
 //! its buffers for the entire stream. No per-frame String array or line copy.
 
 use anyhow::{Context, Result, bail, ensure};
-use csv::{ReaderBuilder, StringRecord};
+use csv::{ByteRecord, ReaderBuilder, StringRecord};
 use std::io::{self, BufRead, BufReader, Read};
 
 /// Only explicit generated-frame labels from PresentMon 2.5.1's
@@ -258,50 +258,51 @@ pub(super) fn read(mut input: impl Read, mut visit: impl FnMut(Event<'_>) -> boo
             input: prefix.chain(input),
             remaining: MAX_RECORD_BYTES,
         });
-    let mut record = StringRecord::new();
+    let mut bytes = ByteRecord::new();
     let mut name_buf = String::new();
     let mut columns: Option<Columns> = None;
     let mut preamble = 0;
     loop {
         csv.get_mut().remaining = MAX_RECORD_BYTES;
-        let event = match csv.read_record(&mut record) {
-            Ok(false) => {
-                ensure!(columns.is_some(), "PresentMon ended without a CSV header");
-                return Ok(());
-            }
-            Err(error) if matches!(error.kind(), csv::ErrorKind::Utf8 { .. }) => Event::Rejected,
-            Err(error) => return Err(error).context("Reading PresentMon CSV"),
-            Ok(true) if columns.is_none() && record.len() == 1 && preamble < 8 => {
-                preamble += 1;
-                continue;
-            }
-            Ok(true) => {
-                if let Some(row) = columns
-                    .as_ref()
-                    .and_then(|s| s.frame(&record, &mut name_buf))
-                {
-                    Event::Frame(row)
-                } else if columns.is_none()
-                    || (record
-                        .iter()
-                        .any(|v| v.trim().eq_ignore_ascii_case("ProcessID"))
-                        && record
-                            .iter()
-                            .any(|v| v.trim().eq_ignore_ascii_case("Application")))
-                {
-                    // A repeated header can change the entire order or time unit.
-                    // Resolve it independently, only after rejecting the row as data.
-                    columns =
-                        Some(Columns::parse(&record).context("Unsupported PresentMon CSV header")?);
-                    Event::Header
-                } else {
-                    Event::Rejected
-                }
-            }
-        };
-        if !visit(event) {
+        if !csv
+            .read_byte_record(&mut bytes)
+            .context("Reading PresentMon CSV")?
+        {
+            ensure!(columns.is_some(), "PresentMon ended without a CSV header");
             return Ok(());
         }
+        // PresentMon writes names to stdout in a legacy code page, not UTF-8.
+        let record = StringRecord::from_byte_record(bytes)
+            .unwrap_or_else(|e| StringRecord::from_byte_record_lossy(e.into_byte_record()));
+        if columns.is_none() && record.len() == 1 && preamble < 8 {
+            preamble += 1;
+        } else {
+            let event = if let Some(row) = columns
+                .as_ref()
+                .and_then(|s| s.frame(&record, &mut name_buf))
+            {
+                Event::Frame(row)
+            } else if columns.is_none()
+                || (record
+                    .iter()
+                    .any(|v| v.trim().eq_ignore_ascii_case("ProcessID"))
+                    && record
+                        .iter()
+                        .any(|v| v.trim().eq_ignore_ascii_case("Application")))
+            {
+                // A repeated header can change the entire order or time unit.
+                // Resolve it independently, only after rejecting the row as data.
+                columns =
+                    Some(Columns::parse(&record).context("Unsupported PresentMon CSV header")?);
+                Event::Header
+            } else {
+                Event::Rejected
+            };
+            if !visit(event) {
+                return Ok(());
+            }
+        }
+        bytes = record.into_byte_record();
     }
 }
 

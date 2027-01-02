@@ -2,7 +2,7 @@
 //! shared draft. Only the regular profile editor can save changes to DRS.
 use super::presets::Panel;
 use super::{
-    editor::Editor,
+    editor::{Editor, unavailable},
     theme::{self, *},
 };
 use crate::widgets::*;
@@ -12,6 +12,11 @@ use serde_json::Value;
 impl super::App {
     pub(super) fn review_capture(&mut self, ctx: &Context, action: crate::tray::Action) {
         use crate::{capture::Mode, tray::Action::*};
+        let opts = &self.capture.options;
+        let no_window = matches!(action, ReviewRecord | ReviewReplay)
+            && !self.capture_active()
+            && opts.window_only
+            && opts.window.is_none();
         let (label, available) = match action {
             ReviewRecord => (
                 "Start recording",
@@ -32,6 +37,7 @@ impl super::App {
                 return;
             }
         };
+        let available = available && !no_window;
         let mut accept = false;
         let mut cancel = false;
         let closed = modal(ctx, "capture-review", |ui| {
@@ -57,7 +63,11 @@ impl super::App {
             if !available {
                 status(
                     ui,
-                    "This action is unavailable. Check your capture mode and encoder.",
+                    if no_window {
+                        "Choose a game window on the Capture page first."
+                    } else {
+                        "This action is unavailable. Check your capture mode and encoder."
+                    },
                     Tone::Warning,
                 );
             }
@@ -84,7 +94,7 @@ impl super::App {
                 _ => unreachable!(),
             };
             if let Err(e) = result {
-                self.driver.message = Some(e);
+                self.capture.fail(e);
             }
             ctx.request_repaint();
         }
@@ -115,10 +125,14 @@ impl Review {
                     editor.current = Some(plan.snapshot);
                     editor.changes = plan.changes;
                     editor.draft = plan.draft;
+                    editor.skipped = plan.skipped;
                     editor.review = !backup_only && !editor.changes.is_empty();
                     if !backup_only && editor.changes.is_empty() {
-                        editor.message =
-                            Some("The selected profile already matches this request.".into());
+                        editor.message = Some(if editor.skipped.is_empty() {
+                            "The selected profile already matches this request.".into()
+                        } else {
+                            format!("Nothing to restore. {}", unavailable(&editor.skipped))
+                        });
                     }
                 }
                 Err(e) => editor.error = Some(format!("Could not prepare this request. {e:#}")),
@@ -135,12 +149,15 @@ impl Review {
 }
 impl crate::native::View for Review {
     fn update(&mut self, ctx: &Context) {
+        self.editor.poll(ctx);
         CentralPanel::default().frame(Frame::central_panel(&ctx.style()).inner_margin(26)).show(ctx,|ui|{
             ui.label(heading("VectorPanel  /  Automation",19.));
             ui.add_space(16.);
             if self.editor.review || self.game.as_ref().is_some_and(Panel::reviewing) {return;}
             if let Some((message,tone))=self.game.as_ref().and_then(Panel::review_result) {
                 status(ui,message,*tone);
+            }else if self.editor.saving() {
+                status(ui,"Saving driver settings…",Tone::Info);
             }else if let Some(e)=&self.editor.error {
                 status(ui,e,Tone::Error);
             }else if let Some(m)=&self.editor.message {
@@ -167,7 +184,7 @@ impl crate::native::View for Review {
             }
         } else if self.editor.review {
             self.editor.confirm(ctx, &self.driver);
-            if !self.editor.review && self.editor.error.is_none() && !self.editor.saved {
+            if !self.editor.review && !self.editor.saving() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }

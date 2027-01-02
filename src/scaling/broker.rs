@@ -9,6 +9,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io::{self, Write},
     os::windows::{fs::MetadataExt, io::FromRawHandle},
@@ -25,7 +26,7 @@ use windows_service::{
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{ERROR_SERVICE_EXISTS, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         SECURITY_ATTRIBUTES,
@@ -41,6 +42,11 @@ use windows_sys::Win32::{
 };
 
 const WRITER: &[u8] = include_bytes!(env!("VECTOR_PANEL_WRITER"));
+const STAGE: &str = "VectorPanel-DSR-";
+const WORKER: &str = "vector-panel-dsr-writer.exe";
+// Owner is Administrators. The temporary folder and the worker are both
+// created private, with no inheritance from the staging path.
+const ADMINISTRATORS: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 fn details(state: &State) -> String {
     let mut choices = state
@@ -148,27 +154,36 @@ fn program_files() -> Result<PathBuf> {
     Ok(path)
 }
 
-struct PrivateAccess(SECURITY_ATTRIBUTES);
+pub(super) struct PrivateAccess(SECURITY_ATTRIBUTES);
 impl PrivateAccess {
-    fn new() -> Result<Self> {
+    pub fn new(descriptor: &str) -> Result<Self> {
+        let text = wide(descriptor);
         let mut attrs = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             ..Default::default()
         };
-        // Owner is Administrators. The temporary folder and the worker are
-        // both created private, with no inheritance from the staging path.
+        // SAFETY: the text is NUL-terminated and Windows allocates the result.
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                windows_sys::w!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"),
+                text.as_ptr(),
                 SDDL_REVISION_1,
                 &mut attrs.lpSecurityDescriptor,
                 null_mut(),
             )
         };
         if ok == 0 {
-            return Err(io::Error::last_os_error()).context("Cannot protect the DSR helper");
+            return Err(io::Error::last_os_error()).context("Cannot protect the DSR request");
         }
         Ok(Self(attrs))
+    }
+
+    pub fn attributes(&self) -> *const SECURITY_ATTRIBUTES {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub fn descriptor(&self) -> windows_sys::Win32::Security::PSECURITY_DESCRIPTOR {
+        self.0.lpSecurityDescriptor
     }
 }
 impl Drop for PrivateAccess {
@@ -180,6 +195,57 @@ impl Drop for PrivateAccess {
     }
 }
 
+/// Accept only a folder that Staged::create makes.
+fn is_stage(root: &Path, dir: &Path) -> bool {
+    dir.parent() == Some(root)
+        && dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix(STAGE))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The folder of our worker, if this is the command line of our own service.
+fn service_stage(root: &Path, command: &Path) -> Option<PathBuf> {
+    let text = command.to_str()?;
+    let exe = Path::new(
+        text.strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+            .unwrap_or(text),
+    );
+    let dir = exe.parent()?;
+    (exe.file_name() == Some(OsStr::new(WORKER)) && is_stage(root, dir)).then(|| dir.to_owned())
+}
+
+// Best effort. Never delete recursively.
+fn remove_stage(dir: &Path) {
+    let _ = fs::remove_file(dir.join(WORKER));
+    let _ = fs::remove_dir(dir);
+}
+
+/// Remove folders left by an interrupted helper. Another user's helper may be
+/// at work right now, so leave recent ones alone.
+fn sweep(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_stage(root, &path)
+            && entry.metadata().is_ok_and(|data| {
+                data.is_dir()
+                    && data
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(3600))
+            })
+        {
+            remove_stage(&path);
+        }
+    }
+}
+
 struct Staged {
     cleaned: bool,
     dir: PathBuf,
@@ -187,9 +253,11 @@ struct Staged {
 }
 impl Staged {
     fn create() -> Result<Self> {
-        let dir = program_files()?.join(format!("VectorPanel-DSR-{}", nonce()?));
-        let exe = dir.join("vector-panel-dsr-writer.exe");
-        let private = PrivateAccess::new()?;
+        let root = program_files()?;
+        sweep(&root);
+        let dir = root.join(format!("{STAGE}{}", nonce()?));
+        let exe = dir.join(WORKER);
+        let private = PrivateAccess::new(ADMINISTRATORS)?;
         // Never reuse a pre-existing folder, executable or service.
         if unsafe { CreateDirectoryW(wide(&dir).as_ptr(), &private.0) } == 0 {
             return Err(io::Error::last_os_error())
@@ -247,12 +315,29 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        // Best effort also on early failure. Never delete recursively.
         if !self.cleaned {
-            let _ = fs::remove_file(&self.exe);
-            let _ = fs::remove_dir(&self.dir);
+            remove_stage(&self.dir);
         }
     }
+}
+
+/// Delete the entry of a helper that ended before it could. Never start it.
+fn remove_leftover(scm: &ServiceManager) -> Result<()> {
+    let service = scm.open_service(
+        SERVICE,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::DELETE,
+    )?;
+    let stage = service_stage(&program_files()?, &service.query_config()?.executable_path)
+        .context("The existing service does not belong to VectorPanel.")?;
+    ensure!(
+        service.query_status()?.current_state == ServiceState::Stopped,
+        "The existing service is still running."
+    );
+    service.delete()?;
+    // Windows removes the entry when its last handle closes.
+    drop(service);
+    remove_stage(&stage);
+    Ok(())
 }
 
 fn run_once(exe: &Path, args: &[String]) -> Result<()> {
@@ -272,14 +357,27 @@ fn run_once(exe: &Path, args: &[String]) -> Result<()> {
         account_name: None, // LocalSystem
         account_password: None,
     };
-    let service = scm
-        .create_service(
+    let create = || {
+        scm.create_service(
             &info,
             ServiceAccess::START | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE,
         )
-        .context(
-            "Could not create the one-time DSR service. No existing service will be reused.",
-        )?;
+    };
+    let service = match create() {
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_EXISTS as i32) =>
+        {
+            remove_leftover(&scm).and_then(|()| Ok(create()?))
+        }
+        result => result.map_err(Into::into),
+    }
+    .with_context(|| {
+        format!(
+            "Could not create the one-time DSR service. No settings were written. If an \
+             interrupted change left {SERVICE} behind, restart Windows or run \
+             \"sc.exe delete {SERVICE}\" in an administrator terminal, then try again."
+        )
+    })?;
     // SCM forwards the bounded pieces of one change directly to ServiceMain.
     // Mark for deletion immediately, even when StartService failed. Closing
     // the last handle after the worker stops completes removal.
@@ -337,7 +435,59 @@ mod tests {
     #[test]
     fn compiled_service_is_embedded_and_security_descriptor_parses() -> Result<()> {
         assert!(WRITER.starts_with(b"MZ"));
-        let _descriptor = PrivateAccess::new()?;
+        let _descriptor = PrivateAccess::new(ADMINISTRATORS)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_our_own_leftovers_are_recognised() {
+        let root = Path::new(r"C:\Program Files");
+        let id = "0123456789abcdef0123456789abcdef";
+        let stage = format!(r"C:\Program Files\VectorPanel-DSR-{id}");
+        let exe = format!(r"{stage}\vector-panel-dsr-writer.exe");
+        for command in [exe.clone(), format!("\"{exe}\"")] {
+            assert_eq!(
+                service_stage(root, Path::new(&command)),
+                Some(PathBuf::from(&stage))
+            );
+        }
+        for other in [
+            format!("\"{exe}\" --argument"),
+            format!(r"{stage}\other.exe"),
+            format!(
+                r"C:\Program Files\VectorPanel-DSR-{}\vector-panel-dsr-writer.exe",
+                &id[1..]
+            ),
+            format!(r"C:\Temp\VectorPanel-DSR-{id}\vector-panel-dsr-writer.exe"),
+            format!(r"C:\Program Files\Other\VectorPanel-DSR-{id}\vector-panel-dsr-writer.exe"),
+            format!(r"{stage}\..\vector-panel-dsr-writer.exe"),
+            String::new(),
+        ] {
+            assert_eq!(service_stage(root, Path::new(&other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn sweeping_keeps_recent_and_unrelated_folders() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let old = root.path().join(format!("{STAGE}{}", "a".repeat(32)));
+        let recent = root.path().join(format!("{STAGE}{}", "b".repeat(32)));
+        let other = root.path().join("VectorPanel-DSR-notes");
+        for dir in [&old, &recent, &other] {
+            fs::create_dir(dir)?;
+            fs::write(dir.join(WORKER), b"MZ")?;
+        }
+        for dir in [&old, &other] {
+            use std::os::windows::fs::OpenOptionsExt;
+            const DIRECTORY: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(DIRECTORY)
+                .open(dir)?
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))?;
+        }
+        sweep(root.path());
+        assert!(!old.exists() && recent.exists() && other.exists());
         Ok(())
     }
     #[test]

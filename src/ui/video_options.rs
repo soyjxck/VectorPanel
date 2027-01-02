@@ -158,6 +158,36 @@ fn controls(ui: &mut Ui, options: &mut Options) -> bool {
     changed
 }
 
+const HDR_RESET: &str = "hdr-turned-off";
+
+/// HDR needs differ by source, so a new one starts without it.
+fn reset_hdr(ctx: &Context, options: &mut Options) {
+    if options.hdr || options.hdr_screenshots {
+        ctx.data_mut(|data| data.insert_temp(Id::new(HDR_RESET), true));
+    }
+    options.hdr = false;
+    options.hdr_screenshots = false;
+}
+
+pub(super) fn forget_hdr_note(ctx: &Context) {
+    ctx.data_mut(|data| data.remove::<bool>(Id::new(HDR_RESET)));
+}
+
+fn hdr_note(ui: &mut Ui, options: &Options) {
+    if options.hdr || options.hdr_screenshots {
+        forget_hdr_note(ui.ctx());
+    } else if ui
+        .data(|data| data.get_temp::<bool>(Id::new(HDR_RESET)))
+        .is_some()
+    {
+        status(
+            ui,
+            "HDR was turned off for the new source. Turn it on again in Recording if you need it.",
+            Tone::Warning,
+        );
+    }
+}
+
 pub(super) fn source(ui: &mut Ui, options: &mut Options) -> bool {
     let mut changed = choices(
         ui,
@@ -166,10 +196,11 @@ pub(super) fn source(ui: &mut Ui, options: &mut Options) -> bool {
         &[(false, "Display"), (true, "Game window")],
     );
     if changed {
+        reset_hdr(ui.ctx(), options);
         options.set_window(None);
         options.follow_games = false;
-        options.hdr = false;
-        options.hdr_screenshots = false;
+        // A game profile can hand back the HDR settings it replaced.
+        reset_hdr(ui.ctx(), options);
     }
     ui.horizontal_wrapped(|ui| {
         if options.window_only {
@@ -223,6 +254,7 @@ pub(super) fn source(ui: &mut Ui, options: &mut Options) -> bool {
         } else {
             "Requires gdigrab. For high frame rates or fullscreen games, try Desktop Duplication."
         }));
+        hdr_note(ui, options);
     }
     changed
 }
@@ -233,7 +265,7 @@ fn game_preferences(ui: &mut Ui, options: &mut Options) -> bool {
         ui.label(note("Selects recognised game windows and saved profiles. Choosing a window manually turns this off."));
     } else {
         ui.label(note(
-            "Select the game window again after restarting. Minimizing or closing it stops capture.",
+            "Select the game window again after restarting. Minimising or closing it stops capture.",
         ));
     }
     let selected = options.selected_game().map(str::to_owned);
@@ -361,8 +393,7 @@ pub(super) fn window_picker(ui: &mut Ui, options: &mut Options) -> bool {
                             options.set_window(None);
                             options.follow_games = false;
                             if !options.window_only {
-                                options.hdr = false;
-                                options.hdr_screenshots = false;
+                                reset_hdr(ui.ctx(), options);
                             }
                             options.window_only = true;
                             ui.data_mut(|data| data.remove::<String>(error_key));
@@ -393,5 +424,26 @@ pub(super) fn window_picker(ui: &mut Ui, options: &mut Options) -> bool {
     {
         status(ui, &error, Tone::Error);
     }
+    hdr_note(ui, options);
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_source_says_that_hdr_was_turned_off() {
+        let ctx = Context::default();
+        let flagged = || {
+            ctx.data(|d| d.get_temp::<bool>(Id::new(HDR_RESET)))
+                .is_some()
+        };
+        let mut options = Options::default();
+        reset_hdr(&ctx, &mut options);
+        assert!(!flagged());
+        options.hdr_screenshots = true;
+        reset_hdr(&ctx, &mut options);
+        assert!(flagged() && !options.hdr && !options.hdr_screenshots);
+    }
 }

@@ -35,17 +35,27 @@ impl super::State {
                 Tone::Warning,
             );
         } else if options.hide_overlay_in_captures {
-            ui.label(note("Applies to the desktop menu, HUD, timer and notifications on supported capture paths. Some recorders may still include them."));
+            ui.label(note("Applies to the desktop menu, HUD, timer and notices on supported capture paths. Some recorders may still include them. Windows notifications aren’t hidden."));
         }
         hidden || notices
     }
 
-    pub(super) fn show_notice(&self, ctx: &Context, message: &'static str) {
+    pub(super) fn show_notice(
+        &self,
+        ctx: &Context,
+        message: &'static str,
+        primary: Geometry,
+        hide: bool,
+    ) {
         let id = ViewportId::from_hash_of("vectorpanel-capture-notice");
-        let screen = screen(ctx);
+        let scale = primary.scale * ctx.zoom_factor();
+        let origin = (primary.pixels.center_bottom() + vec2(-194., -110.) * scale)
+            .max(primary.pixels.min)
+            .round();
         let builder = ViewportBuilder::default()
             .with_title("VectorPanel capture notice")
-            .with_position([(screen.x / 2. - 194.).max(0.), (screen.y - 110.).max(0.)])
+            .with_position(window_position(ctx, id, origin, primary))
+            .with_capture_excluded(hide)
             .with_inner_size([388., 54.])
             .with_taskbar(false)
             .with_mouse_passthrough(true)

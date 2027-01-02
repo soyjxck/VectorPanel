@@ -74,6 +74,168 @@ fn apply_and_restore_are_exact_and_both_backed_up() -> Result<()> {
     Ok(())
 }
 
+fn bytes(config: &Config) -> String {
+    fs::read_to_string(config.path()).unwrap()
+}
+
+fn apply(dir: &TempDir, label: &str, value: &str) -> Result<String> {
+    let mut rows = settings();
+    rows.retain(|row| row.label == label);
+    rows[0].value = value.into();
+    let config = load(dir, &rows)?;
+    config.commit(config.review(&rows, &[true])?)?;
+    Ok(bytes(&config))
+}
+
+fn restore(dir: &TempDir) -> Result<String> {
+    let config = load(dir, &[])?;
+    config.commit(config.restore_review()?)?;
+    Ok(bytes(&config))
+}
+
+fn backups(dir: &TempDir) -> Result<Vec<PathBuf>> {
+    let mut list = fs::read_dir(dir.path().join("backups"))?
+        .map(|e| Ok(e?.path()))
+        .collect::<Result<Vec<_>>>()?;
+    list.sort();
+    Ok(list)
+}
+
+// Name every backup the way versions up to 0.15 did.
+fn rename_to_old_format(dir: &TempDir, versions: &[&str]) -> Result<()> {
+    let whole = |short: &str| {
+        versions
+            .iter()
+            .map(|text| digest(text.as_bytes()))
+            .find(|hash| hash.starts_with(short))
+            .unwrap()
+    };
+    for path in backups(dir)? {
+        let backup = Backup::parse(path.clone()).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let time = name.split('-').next().unwrap();
+        let name = format!("{time}-{}-{}.bak", whole(&backup.new), whole(&backup.old));
+        fs::rename(&path, path.with_file_name(name))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_goes_back_to_the_first_version_and_redoes_from_there() -> Result<()> {
+    let dir = fixture()?;
+    let b = apply(&dir, "Wetness", "Off")?;
+    let c = apply(&dir, "Anisotropic Filtering", "4x")?;
+    assert_eq!(restore(&dir)?, b);
+    assert_eq!(restore(&dir)?, ORIGINAL);
+    assert_eq!(restore(&dir)?, b);
+    // A new change after a redo still leads back to the first version.
+    assert_eq!(apply(&dir, "Anisotropic Filtering", "4x")?, c);
+    assert_eq!(restore(&dir)?, b);
+    assert_eq!(restore(&dir)?, ORIGINAL);
+
+    // Returning to an earlier version by applying it is a step of its own.
+    let dir = fixture()?;
+    let b = apply(&dir, "Wetness", "Off")?;
+    let c = apply(&dir, "Anisotropic Filtering", "4x")?;
+    assert_eq!(apply(&dir, "Anisotropic Filtering", "16x")?, b);
+    for expected in [c.as_str(), b.as_str(), ORIGINAL] {
+        assert_eq!(restore(&dir)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn backups_from_older_versions_stay_restorable() -> Result<()> {
+    let dir = fixture()?;
+    let b = apply(&dir, "Wetness", "Off")?;
+    let c = apply(&dir, "Anisotropic Filtering", "4x")?;
+    assert_eq!(restore(&dir)?, b);
+    for path in backups(&dir)? {
+        assert!(path.file_name().unwrap().len() < 70);
+    }
+    // Older versions did not mark the backup made by that restore.
+    rename_to_old_format(&dir, &[ORIGINAL, &b, &c])?;
+    assert_eq!(restore(&dir)?, c);
+    assert_eq!(restore(&dir)?, b);
+    assert_eq!(restore(&dir)?, ORIGINAL);
+
+    for name in ["notes.bak", "a-b-c.bak", "time-0123456789abcdef.bak"] {
+        assert!(Backup::parse(dir.path().join(name)).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_read_only_file_is_refused_before_a_backup_is_made() -> Result<()> {
+    let dir = fixture()?;
+    let rows = settings();
+    let config = load(&dir, &rows)?;
+    let original = fs::metadata(config.path())?.permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(config.path(), locked)?;
+    let error = config.commit(config.review(&rows, &[true, false])?);
+    fs::set_permissions(config.path(), original)?;
+    assert!(error.unwrap_err().to_string().contains("read-only"));
+    assert!(!config.backup_dir().exists());
+    assert_eq!(bytes(&config), ORIGINAL);
+    Ok(())
+}
+
+#[test]
+fn a_failed_restore_can_be_tried_again() -> Result<()> {
+    let dir = fixture()?;
+    apply(&dir, "Wetness", "Off")?;
+    let before = backups(&dir)?;
+    let guard = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(dir.path().join("Fallout4Prefs.ini"))?;
+    assert!(restore(&dir).is_err());
+    drop(guard);
+    assert_eq!(backups(&dir)?, before);
+    assert_eq!(restore(&dir)?, ORIGINAL);
+    Ok(())
+}
+
+#[test]
+fn skyrim_uses_the_settings_file_that_exists_or_was_written_last() -> Result<()> {
+    let dir = fixture()?;
+    let steam = dir
+        .path()
+        .join(r"My Games\Skyrim Special Edition\SkyrimPrefs.ini");
+    let gog = gog_path("skyrim-special-edition", &steam).unwrap();
+    assert_eq!(
+        gog,
+        dir.path()
+            .join(r"My Games\Skyrim Special Edition GOG\SkyrimPrefs.ini")
+    );
+    assert!(gog_path("fallout-4", &steam).is_none());
+    assert_eq!(pick_store(&steam, &gog, None), (Store::Steam, false));
+    let write = |path: &Path, seconds| -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        File::create(path)?.set_modified(time)?;
+        Ok(())
+    };
+    write(&gog, 1_000_000)?;
+    assert_eq!(pick_store(&steam, &gog, None), (Store::Gog, false));
+    write(&steam, 2_000_000)?;
+    assert_eq!(pick_store(&steam, &gog, None), (Store::Steam, true));
+    write(&gog, 3_000_000)?;
+    assert_eq!(pick_store(&steam, &gog, None), (Store::Gog, true));
+    assert_eq!(
+        pick_store(&steam, &gog, Some(Store::Steam)),
+        (Store::Steam, true)
+    );
+    fs::remove_file(&gog)?;
+    assert_eq!(
+        pick_store(&steam, &gog, Some(Store::Gog)),
+        (Store::Steam, false)
+    );
+    Ok(())
+}
+
 #[test]
 fn stale_preview_and_restore_cannot_overwrite_external_edits() -> Result<()> {
     let dir = fixture()?;

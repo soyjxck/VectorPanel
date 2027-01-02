@@ -1,10 +1,11 @@
 //! The selected window is shared with Recording. No preview, target or
 //! permission to apply a filter to captures survives an app restart.
-use super::theme::*;
+use super::{picker::Picker, theme::*};
 use crate::widgets::*;
 use crate::{
     capture::Options,
-    filters::{Look, Preview, Range},
+    filters::{Look, Preview, Range, lut},
+    settings,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -22,12 +23,17 @@ const FILE: &str = "game-filters.json";
 struct Profiles {
     selected: usize,
     slots: [Look; 3],
+    /// Only in a game's own file: 'Use game profiles' was switched off.
+    /// Left out when false, so older versions can still read the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disabled: bool,
 }
 impl Default for Profiles {
     fn default() -> Self {
         Self {
             selected: 0,
             slots: [Look::VIVID, Look::CINEMA, Look::MONO],
+            disabled: false,
         }
     }
 }
@@ -45,25 +51,23 @@ impl Profiles {
         if cfg!(any(test, feature = "ui-smoke-test")) {
             return Ok(Self::default());
         }
-        match fs::read(crate::updater::data_dir()?.join(file)) {
-            Ok(bytes) => Self::decode(&bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
-        }
+        let path = crate::updater::data_dir()?.join(file);
+        Ok(settings::load_with(&path, Self::decode)?.unwrap_or_default())
     }
     fn save(&self, name: &Path) -> Result<()> {
-        let dir = crate::updater::data_dir()?;
-        fs::create_dir_all(&dir)?;
-        let file = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer_pretty(&file, self)?;
-        file.as_file().sync_all()?;
-        file.persist(dir.join(name))?;
-        Ok(())
+        settings::save(&crate::updater::data_dir()?.join(name), self)
+    }
+    fn stored(file: &Path) -> bool {
+        !cfg!(any(test, feature = "ui-smoke-test"))
+            && crate::updater::data_dir().is_ok_and(|dir| dir.join(file).is_file())
     }
     fn current(&self) -> Look {
         self.slots[self.selected]
     }
 }
+
+/// A chosen LUT, with the file and profile slot it was opened for.
+type Import = (PathBuf, usize, Result<lut::Id>);
 
 pub(super) struct State {
     profiles: Profiles,
@@ -73,6 +77,7 @@ pub(super) struct State {
     game: Option<(String, PathBuf)>,
     file: PathBuf,
     preview: Option<Preview>,
+    import: Picker<Import>,
     message: Option<(String, Tone)>,
 }
 
@@ -94,6 +99,7 @@ impl Default for State {
             game: None,
             file: FILE.into(),
             preview: None,
+            import: Default::default(),
             message,
         }
     }
@@ -132,13 +138,70 @@ impl State {
             .game
             .as_ref()
             .map(|(_, f)| f)
-            .filter(|f| {
-                self.drafts.contains_key(*f)
-                    || crate::updater::data_dir().is_ok_and(|dir| dir.join(f).is_file())
-            })
+            .filter(|f| self.wanted(f))
             .cloned()
             .unwrap_or_else(|| FILE.into());
         self.choose(file);
+    }
+
+    /// This game has its own profiles and they are not switched off.
+    fn wanted(&self, file: &Path) -> bool {
+        match self.drafts.get(file) {
+            Some(draft) => !draft.disabled,
+            // Choosing an unreadable file shows why it can't be used.
+            None => {
+                Profiles::stored(file) && Profiles::load(file).map_or(true, |saved| !saved.disabled)
+            }
+        }
+    }
+
+    fn use_game_profiles(&mut self, file: &Path, on: bool) {
+        let mut failed = None;
+        if on {
+            let shared = self.profiles;
+            let new = !self.drafts.contains_key(file) && !Profiles::stored(file);
+            self.choose(file.to_owned());
+            if new {
+                self.profiles = shared;
+            }
+            self.profiles.disabled = false;
+            if std::mem::take(&mut self.saved.disabled) {
+                failed = self.saved.save(file).err();
+            }
+        } else {
+            // Unsaved edits stay in the draft. Only the choice is saved.
+            self.profiles.disabled = true;
+            if Profiles::stored(file) {
+                self.saved.disabled = true;
+                failed = self.saved.save(file).err();
+            }
+            self.choose(FILE.into());
+        }
+        if let Some(e) = failed {
+            self.message = Some((
+                format!("Could not remember this choice. {e:#}"),
+                Tone::Error,
+            ));
+        }
+    }
+
+    fn imported(&mut self, (file, slot, result): Import, recording: bool) {
+        match result {
+            Ok(id) if !recording && file == self.file => {
+                let look = &mut self.profiles.slots[slot];
+                look.lut = Some(id);
+                look.lut_mix = 100;
+                self.message = None;
+            }
+            Ok(_) => {
+                self.message = Some((
+                    "The LUT was not applied because the game changed or capture started. Import it again."
+                        .into(),
+                    Tone::Warning,
+                ));
+            }
+            Err(e) => self.message = Some((format!("Could not import LUT. {e:#}"), Tone::Error)),
+        }
     }
 
     pub(super) fn active(&self) -> bool {
@@ -165,6 +228,9 @@ impl State {
 
     pub(super) fn show(&mut self, ui: &mut Ui, options: &mut Options, recording: bool) -> bool {
         let before = self.profiles;
+        if let Some(import) = self.import.take() {
+            self.imported(import, recording);
+        }
         let count = if ui.available_width() >= 810. { 2 } else { 1 };
         let margin = if ui.available_width() < 480. { 10 } else { 16 };
         let changed = ui.columns(count, |cols| {
@@ -177,14 +243,17 @@ impl State {
                 status(left, text, *tone);
             }
             let right = &mut cols[count - 1];
+            let shown = self.profiles;
             card(right)
                 .inner_margin(margin)
                 .show(right, |ui| self.controls(ui, recording));
+            if self.profiles != shown {
+                self.message = None;
+            }
             changed
         });
         let profiles = &self.profiles;
         if *profiles != before {
-            self.message = None;
             if let Some(preview) = &self.preview {
                 preview.adjust(profiles.current());
             }
@@ -220,18 +289,22 @@ impl State {
             ui.add_enabled_ui(!recording, |ui| {
                 let mut per_game = self.file == file;
                 if toggle(ui, &mut per_game, "Use game profiles").changed() {
-                    let old = self.profiles;
-                    let new = per_game
-                        && !self.drafts.contains_key(&file)
-                        && crate::updater::data_dir().is_ok_and(|d| !d.join(&file).is_file());
-                    self.choose(if per_game { file.clone() } else { FILE.into() });
-                    if new {
-                        self.profiles = old;
-                    }
+                    self.use_game_profiles(&file, per_game);
                 }
                 ui.add(Label::new(note(&game)).truncate())
                     .on_hover_text(game);
-                if per_game && flat(ui, "Forget saved game profiles").clicked() {
+                // The first click counts for this game only.
+                let forget = per_game
+                    && ui
+                        .push_id(&file, |ui| {
+                            flat_twice(
+                                ui,
+                                "Forget saved game profiles",
+                                "Click again to delete these three looks",
+                            )
+                        })
+                        .inner;
+                if forget {
                     match crate::updater::data_dir().and_then(|d| {
                         match fs::remove_file(d.join(&file)) {
                             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -374,22 +447,19 @@ impl State {
                     });
             });
             ui.horizontal_wrapped(|ui| {
-                if regular(ui, "Import .cube LUT").clicked()
+                let idle = !self.import.busy();
+                if ui
+                    .add_enabled_ui(idle, |ui| regular(ui, "Import .cube LUT").clicked())
+                    .inner
                     && !cfg!(any(test, feature = "ui-smoke-test"))
-                    && let Some(file) = rfd::FileDialog::new()
-                        .add_filter("3D colour lookup table", &["cube"])
-                        .pick_file()
                 {
-                    match crate::filters::lut::import(&file) {
-                        Ok(id) => {
-                            look.lut = Some(id);
-                            look.lut_mix = 100;
-                        }
-                        Err(e) => {
-                            self.message =
-                                Some((format!("Could not import LUT. {e:#}"), Tone::Error))
-                        }
-                    }
+                    let (file, slot) = (self.file.clone(), profiles.selected);
+                    self.import.open(ui.ctx(), move || {
+                        let chosen = rfd::FileDialog::new()
+                            .add_filter("3D colour lookup table", &["cube"])
+                            .pick_file()?;
+                        Some((file, slot, lut::import(&chosen)))
+                    });
                 }
                 if look.lut.is_some() && flat(ui, "Remove LUT").clicked() {
                     look.lut = None;
@@ -513,6 +583,45 @@ mod tests {
         assert_eq!(profile.current(), updated.current());
         profile.slots[2].peak_nits = 399;
         assert!(Profiles::decode(&serde_json::to_vec(&profile).unwrap()).is_err());
+    }
+    #[test]
+    fn switched_off_game_profiles_stay_off() {
+        let on = serde_json::to_vec(&Profiles::default()).unwrap();
+        assert!(!String::from_utf8_lossy(&on).contains("disabled"));
+        let off = Profiles {
+            disabled: true,
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&off).unwrap();
+        assert!(Profiles::decode(&bytes).unwrap().disabled);
+
+        let mut state = State::default();
+        let game = Path::new("filters-test.json");
+        assert!(!state.wanted(game));
+        state.use_game_profiles(game, true);
+        state.profiles.slots[0].vibrance = 7;
+        state.choose(FILE.into());
+        assert!(state.wanted(game));
+        state.choose(game.into());
+        state.use_game_profiles(game, false);
+        assert!(state.file == Path::new(FILE) && !state.wanted(game));
+        assert!(!state.profiles.disabled);
+        state.use_game_profiles(game, true);
+        assert_eq!(state.profiles.slots[0].vibrance, 7);
+        assert!(!state.profiles.disabled);
+    }
+    #[test]
+    fn a_lut_goes_to_the_slot_it_was_opened_for() {
+        let mut state = State::default();
+        state.profiles.selected = 2;
+        state.imported((FILE.into(), 1, Ok([3; 32])), false);
+        assert_eq!(state.profiles.slots[1].lut, Some([3; 32]));
+        assert!(state.profiles.slots[2].lut.is_none() && state.message.is_none());
+        for (file, recording) in [("filters-other.json", false), (FILE, true)] {
+            state.message = None;
+            state.imported((file.into(), 0, Ok([3; 32])), recording);
+            assert!(state.profiles.slots[0].lut.is_none() && state.message.is_some());
+        }
     }
     #[test]
     fn controls_fit_on_small_displays_and_start_nothing() {

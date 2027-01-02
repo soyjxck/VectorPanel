@@ -1,12 +1,15 @@
 //! Opt-in WASAPI streams. A single worker owns COM and feeds the encoder
 //! native playback PCM, or a stereo mix with per-source gain.
+mod focus;
 mod game;
 mod mixer;
-use super::{Options, Source, window::Target};
+use super::{Event, Options, Process, Source, window::Target, window_feed::Pipe};
 use anyhow::{Context, Result, ensure};
+pub(crate) use focus::keys_hidden;
 use serde::{Deserialize, Serialize};
 use std::{
     io::Write,
+    os::windows::io::OwnedHandle,
     process::{ChildStdin, Command},
     sync::{
         Arc,
@@ -14,7 +17,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
@@ -98,6 +101,11 @@ impl Mic {
     }
 }
 
+/// How often to look for a new default device or a reconnected one.
+const RECHECK: Duration = Duration::from_secs(1);
+const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const INTEGER: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+
 #[derive(Clone, Copy)]
 pub(super) struct Format {
     name: &'static str,
@@ -110,12 +118,8 @@ pub(super) struct Format {
 impl Format {
     fn from_mix(mix: WAVEFORMATEX, subtype: Option<GUID>) -> Result<Self> {
         let encoding = match (mix.wFormatTag, subtype) {
-            (0xfffe, Some(id)) if id == GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71) => {
-                3
-            }
-            (0xfffe, Some(id)) if id == GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71) => {
-                1
-            }
+            (0xfffe, Some(FLOAT)) => 3,
+            (0xfffe, Some(INTEGER)) => 1,
             (tag, _) => tag,
         };
         let name = match (encoding, mix.wBitsPerSample) {
@@ -144,7 +148,28 @@ impl Format {
         })
     }
 
-    pub fn add_input(self, cmd: &mut Command, first_input: bool, options: &Options) {
+    /// The same layout for a replacement device, which Windows converts to it.
+    fn wave(self) -> WAVEFORMATEXTENSIBLE {
+        let bits = (self.frame / usize::from(self.channels) * 8) as u16;
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: 0xfffe,
+                nChannels: self.channels,
+                nSamplesPerSec: self.rate,
+                nAvgBytesPerSec: self.rate * self.frame as u32,
+                nBlockAlign: self.frame as u16,
+                wBitsPerSample: bits,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: bits,
+            },
+            dwChannelMask: self.channel_mask,
+            SubFormat: if self.name == "f32le" { FLOAT } else { INTEGER },
+        }
+    }
+
+    fn add_input(self, cmd: &mut Command, first_input: bool, options: &Options, path: &str) {
         cmd.args([
             "-probesize",
             "32",
@@ -158,12 +183,12 @@ impl Format {
             &self.channels.to_string(),
         ]);
         let source = if first_input { "0:a:0" } else { "1:a:0" };
-        if options.separate_tracks() {
-            // Both stereo pairs share one pipe and clock. Assign channel order
-            // explicitly so FFmpeg won't downmix the four channels as surround.
+        if self.channels == 4 && self.channel_mask == 0x33 {
+            // FFmpeg takes four channels for a layout with centre speakers. This
+            // is quadraphonic output, or two stereo pairs sharing one pipe and clock.
             cmd.args(["-channel_layout", "quad"]);
         }
-        cmd.args(["-i", "pipe:0", "-map", source]);
+        cmd.args(["-i", path, "-map", source]);
         if options.separate_tracks() {
             cmd.args([
                 "-map",
@@ -278,6 +303,76 @@ fn select_input(enumerator: &IMMDeviceEnumerator, mic: &Mic) -> Result<IMMDevice
     anyhow::bail!("Selected microphone unavailable. Reconnect it or choose another input.")
 }
 
+/// The endpoint behind an input. Keeps it on the default device and brings it
+/// back after a disconnect. A specific microphone is never swapped for another.
+struct Route {
+    enumerator: IMMDeviceEnumerator,
+    mic: Option<Mic>,
+    id: String,
+    checked: Instant,
+    missing: bool,
+    _com: Com,
+}
+
+impl Route {
+    fn open(mic: Option<&Mic>) -> Result<(Self, Device)> {
+        let com = Com::init()?;
+        // SAFETY: fresh worker. The enumerator is dropped before COM is uninitialized.
+        let enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let mut route = Self {
+            enumerator,
+            mic: mic.cloned(),
+            id: String::new(),
+            checked: Instant::now(),
+            missing: false,
+            _com: com,
+        };
+        let (endpoint, id) = route.find()?;
+        let device = Device::open(&endpoint, mic.is_none(), None)?;
+        route.id = id;
+        Ok((route, device))
+    }
+
+    fn find(&self) -> Result<(IMMDevice, String)> {
+        let endpoint = match &self.mic {
+            Some(mic) => select_input(&self.enumerator, mic)?,
+            // SAFETY: the enumerator belongs to this COM thread.
+            None => unsafe {
+                self.enumerator
+                    .GetDefaultAudioEndpoint(eRender, eMultimedia)?
+            },
+        };
+        let id = endpoint_id(&endpoint)?;
+        Ok((endpoint, id))
+    }
+
+    fn fixed(&self) -> bool {
+        self.mic.as_ref().is_some_and(|mic| mic.endpoint.is_some())
+    }
+
+    fn warning(&self) -> &'static str {
+        if self.mic.is_some() {
+            "The microphone is unavailable. Capture continues without it until it is back."
+        } else {
+            "The playback device is unavailable. Capture continues without system audio until one is back."
+        }
+    }
+}
+
+// A device was unplugged, reconfigured or lost with the Windows audio service.
+fn device_lost(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| {
+            [
+                AUDCLNT_E_DEVICE_INVALIDATED,
+                AUDCLNT_E_RESOURCES_INVALIDATED,
+                AUDCLNT_E_SERVICE_NOT_RUNNING,
+            ]
+            .contains(&e.code())
+        })
+}
+
 struct Device {
     capture: IAudioCaptureClient,
     client: IAudioClient,
@@ -287,20 +382,38 @@ struct Device {
 }
 
 impl Device {
-    fn open(mic: Option<&Mic>) -> Result<Self> {
+    /// The encoder's input format is fixed once capture starts, so a replacement
+    /// device must deliver `format` instead of its own mix format.
+    fn open(endpoint: &IMMDevice, loopback: bool, format: Option<Format>) -> Result<Self> {
+        let flags = if loopback {
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+        } else {
+            0
+        };
         // SAFETY: fresh worker. All WASAPI interfaces are dropped before COM is uninitialized.
         unsafe {
             let com = Com::init()?;
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let (endpoint, flags) = match mic {
-                Some(mic) => (select_input(&enumerator, mic)?, 0),
-                None => (
-                    enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
-                ),
-            };
             let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
+            if let Some(format) = format {
+                let wave = format.wave();
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    2_000_000,
+                    0,
+                    (&raw const wave).cast(),
+                    None,
+                )?;
+                return Ok(Self {
+                    capture: client.GetService()?,
+                    client,
+                    format,
+                    game: None,
+                    _com: com,
+                });
+            }
             let mix = client.GetMixFormat()?;
             ensure!(!mix.is_null(), "No shared mix format available.");
             let wave = *mix;
@@ -356,8 +469,9 @@ impl Device {
     }
 }
 
-// Fill long gaps when Windows emits no packets (e.g. a paused game). Keep a
-// small jitter allowance so polling delay does not cut off real samples.
+// Fill long gaps when Windows emits no packets (e.g. a paused game) and drop
+// what a fast device clock sends ahead of time. Keep a small jitter allowance
+// so polling delay does not cut off real samples.
 fn align(written: usize, target: usize, received: usize, rate: usize) -> (usize, usize) {
     let due = target.saturating_sub(written);
     let slack = rate / 25;
@@ -368,16 +482,18 @@ fn align(written: usize, target: usize, received: usize, rate: usize) -> (usize,
     } else {
         0
     };
-    let skip = received.saturating_sub(due + slack);
-    (padding.min(rate / 4), skip)
+    let ahead = (written + received).saturating_sub(target + slack);
+    (padding.min(rate / 4), ahead.min(received))
 }
 
 /// The test source has no native handles, including when a specific mic is set.
 struct Input {
     device: Option<Device>,
+    route: Option<Route>,
     format: Format,
     data: Vec<u8>,
     live: bool,
+    warning: Option<&'static str>,
     #[cfg(test)]
     generated: usize,
 }
@@ -394,21 +510,22 @@ impl Input {
     }
 
     fn open(source: Source, endpoint: Endpoint<'_>) -> Result<Self> {
-        let (device, format) = match source {
+        let (route, device, format) = match source {
             Source::Primary => {
-                let device = match endpoint {
-                    Endpoint::Microphone(mic) => Device::open(Some(mic)).context(
+                let followed = |(route, device)| (Some(route), device);
+                let (route, device) = match endpoint {
+                    Endpoint::Microphone(mic) => Route::open(Some(mic)).map(followed).context(
                         "Cannot open the microphone. Check Windows microphone access or disable it in Capture."
                     )?,
-                    Endpoint::System => Device::open(None).context(
+                    Endpoint::System => Route::open(None).map(followed).context(
                         "Cannot open the default Windows playback device. Check the output or turn off system audio."
                     )?,
-                    Endpoint::Game(target) => game::open(target.clone()).context(
+                    Endpoint::Game(target) => (None, game::open(target.clone()).context(
                         "Cannot capture game audio. Other apps will stay excluded."
-                    )?,
+                    )?),
                 };
                 let format = device.format;
-                (Some(device), format)
+                (route, Some(device), format)
             }
             #[cfg(test)]
             Source::Pattern => {
@@ -418,6 +535,7 @@ impl Input {
                     2
                 };
                 (
+                    None,
                     None,
                     Format {
                         name: "s16le",
@@ -431,9 +549,11 @@ impl Input {
         };
         Ok(Self {
             device,
+            route,
             format,
             data: Vec::new(),
             live: false,
+            warning: None,
             #[cfg(test)]
             generated: 0,
         })
@@ -449,13 +569,15 @@ impl Input {
             }
             // SAFETY: only this worker controls the stream, and drain has released
             // every packet. Reset discards unread samples before a later unmute.
-            unsafe {
+            let switched = unsafe {
                 if live {
-                    device.client.Start()?;
+                    device.client.Start()
                 } else {
-                    device.client.Stop()?;
-                    device.client.Reset()?;
+                    device.client.Stop().and_then(|()| device.client.Reset())
                 }
+            };
+            if let Err(error) = switched {
+                self.lost(error.into())?;
             }
         }
         self.data.clear();
@@ -463,12 +585,66 @@ impl Input {
         Ok(())
     }
 
+    /// Carry on in silence after losing a device that follow can bring back.
+    fn lost(&mut self, error: anyhow::Error) -> Result<()> {
+        match &mut self.route {
+            Some(route) if device_lost(&error) => {
+                // Give Windows time to choose another default device.
+                route.checked = Instant::now();
+                self.device = None;
+                Ok(())
+            }
+            _ => Err(error),
+        }
+    }
+
+    fn follow(&mut self) {
+        let Some(route) = &mut self.route else {
+            return;
+        };
+        if route.checked.elapsed() < RECHECK || (self.device.is_some() && route.fixed()) {
+            return;
+        }
+        route.checked = Instant::now();
+        let current = self.device.is_some().then_some(&route.id);
+        let replacement = route.find().and_then(|(endpoint, id)| {
+            if current == Some(&id) {
+                return Ok(None);
+            }
+            let device = Device::open(&endpoint, route.mic.is_none(), Some(self.format))?;
+            if self.live {
+                // SAFETY: only this worker controls the new stream.
+                unsafe { device.client.Start()? };
+            }
+            Ok(Some((device, id)))
+        });
+        match replacement {
+            Ok(replaced) => {
+                route.missing = false;
+                if let Some((device, id)) = replaced {
+                    route.id = id;
+                    self.device = Some(device);
+                }
+            }
+            Err(_) if !route.missing => {
+                // The old default may still be connected. Do not keep taking
+                // sound from it when Windows selects a different device.
+                self.device = None;
+                route.missing = true;
+                self.warning = Some(route.warning());
+            }
+            Err(_) => {}
+        }
+    }
+
     fn read(&mut self, _target: usize) -> Result<()> {
         self.data.clear();
+        self.follow();
         if self.live
             && let Some(device) = &self.device
+            && let Err(error) = device.drain(&mut self.data)
         {
-            device.drain(&mut self.data)?;
+            self.lost(error)?;
         }
         #[cfg(test)]
         if self.device.is_none() {
@@ -537,13 +713,30 @@ struct Settings {
     mic: Mic,
     separate_tracks: bool,
     muted: Arc<AtomicBool>,
+    events: mpsc::Sender<Event>,
+}
+
+impl Settings {
+    fn report(&self, input: &mut Input) {
+        if let Some(warning) = input.warning.take() {
+            let _ = self.events.send(Event::AudioWarning(warning.into()));
+        }
+    }
+}
+
+/// How PCM reaches FFmpeg, and when sample zero is.
+enum Link {
+    /// The encoder's stdin. Silence fills the time since the given start.
+    Stdin(ChildStdin, Instant),
+    /// Starts when a process in the encoder's job opens the stream.
+    Stream(Pipe, OwnedHandle),
 }
 
 fn pump(
     source: Source,
     settings: Settings,
     ready: mpsc::SyncSender<Format>,
-    pipe: mpsc::Receiver<ChildStdin>,
+    link: mpsc::Receiver<Link>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut system = settings.playback.open(source)?;
@@ -563,8 +756,23 @@ fn pump(
     if ready.send(format).is_err() {
         return Ok(());
     }
-    let Ok(mut pipe) = pipe.recv() else {
+    let Ok(link) = link.recv() else {
         return Ok(());
+    };
+    let (mut pipe, start): (Box<dyn Write>, _) = match link {
+        Link::Stdin(pipe, start) => (Box::new(pipe), start),
+        Link::Stream(pipe, encoder) => {
+            while !pipe.accept(&encoder)? {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            // The job ends the encoder only once every handle is closed, and a
+            // blocked write below waits for that end.
+            drop(encoder);
+            (Box::new(pipe.into_file()), Instant::now())
+        }
     };
     if let Some(input) = &mut system {
         input
@@ -577,9 +785,16 @@ fn pump(
             .context("Cannot start microphone capture")?;
     }
     if mix {
-        mixer::run(&mut pipe, system.as_mut(), voice.as_mut(), &settings, &stop)?;
+        mixer::run(
+            &mut pipe,
+            start,
+            system.as_mut(),
+            voice.as_mut(),
+            &settings,
+            &stop,
+        )?;
     } else if let Some(input) = &mut system {
-        playback(&mut pipe, input, &stop)?;
+        playback(&mut pipe, start, input, &settings, &stop)?;
     }
     // Closing the PCM pipe makes FFmpeg finalize both tracks via -shortest.
     drop(pipe);
@@ -588,9 +803,14 @@ fn pump(
 
 // Retain native PCM for playback alone at unity gain. FFmpeg handles all
 // resampling and channel conversion on this path.
-fn playback(pipe: &mut ChildStdin, input: &mut Input, stop: &AtomicBool) -> Result<()> {
+fn playback(
+    pipe: &mut impl Write,
+    start: Instant,
+    input: &mut Input,
+    settings: &Settings,
+    stop: &AtomicBool,
+) -> Result<()> {
     let format = input.format;
-    let start = Instant::now();
     let mut written = 0;
     let rate = format.rate as usize;
     let zeros = vec![0; rate / 4 * format.frame];
@@ -598,6 +818,7 @@ fn playback(pipe: &mut ChildStdin, input: &mut Input, stop: &AtomicBool) -> Resu
         thread::sleep(Duration::from_millis(6));
         let target = (start.elapsed().as_secs_f64() * f64::from(format.rate)) as usize;
         input.read(target)?;
+        settings.report(input);
         let received = input.data.len() / format.frame;
         let (pad, skip) = align(written, target, received, rate);
         pipe.write_all(&zeros[..pad * format.frame])?;
@@ -620,24 +841,38 @@ impl Drop for Input {
     }
 }
 
+// RTCTIME is the clock time in microseconds. Hold the first frame back by the
+// time since `origin`, and shift every later frame by the same amount.
+fn delay_filter(origin: u128) -> String {
+    format!("setpts='PTS+if(eq(N,0),st(0,round((RTCTIME-{origin})/(TB*1000000))),ld(0))'")
+}
+
 pub(super) struct Audio {
-    pub format: Format,
-    pipe: Option<mpsc::Sender<ChildStdin>>,
+    format: Format,
+    origin: Option<Instant>,
+    stream: Option<Pipe>,
+    link: Option<mpsc::Sender<Link>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
 impl Audio {
-    pub fn prepare(source: Source, options: &Options, muted: Arc<AtomicBool>) -> Result<Self> {
+    pub fn prepare(
+        source: Source,
+        options: &Options,
+        muted: Arc<AtomicBool>,
+        events: mpsc::Sender<Event>,
+    ) -> Result<Self> {
         let settings = Settings {
             playback: Playback::selected(options)?,
             system_gain: options.system_gain,
             mic: options.mic.clone(),
             separate_tracks: options.separate_tracks(),
             muted,
+            events,
         };
         let (ready, format) = mpsc::sync_channel(1);
-        let (pipe, input) = mpsc::channel();
+        let (link, input) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let worker = thread::Builder::new()
@@ -651,17 +886,58 @@ impl Audio {
         };
         Ok(Self {
             format,
-            pipe: Some(pipe),
+            origin: None,
+            stream: None,
+            link: Some(link),
             stop,
             worker: Some(worker),
         })
     }
 
-    pub fn connect(&mut self, input: ChildStdin) -> Result<()> {
-        self.pipe
+    /// For a capture graph, which FFmpeg starts only after opening its inputs.
+    /// Starts the audio clock now and returns a filter that delays the video by
+    /// the time FFmpeg takes to grab its first frame.
+    pub fn start_before_video(&mut self) -> Result<String> {
+        let origin = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
+        self.origin = Some(Instant::now());
+        Ok(delay_filter(origin))
+    }
+
+    pub fn add_input(
+        &mut self,
+        cmd: &mut Command,
+        first_input: bool,
+        options: &Options,
+    ) -> Result<()> {
+        if first_input || options.window_only {
+            self.format.add_input(cmd, first_input, options, "pipe:0");
+        } else {
+            // FFmpeg starts grabbing the display while opening its first input.
+            // A named stream shows when it reaches this one.
+            let stream = Pipe::create()?;
+            self.format
+                .add_input(cmd, first_input, options, &stream.path);
+            self.stream = Some(stream);
+        }
+        Ok(())
+    }
+
+    pub fn connect(&mut self, encoder: &mut Process) -> Result<()> {
+        let link = match self.stream.take() {
+            Some(stream) => Link::Stream(stream, encoder.job.try_clone()?),
+            None => Link::Stdin(
+                encoder
+                    .process
+                    .stdin
+                    .take()
+                    .context("Missing FFmpeg audio input")?,
+                self.origin.unwrap_or_else(Instant::now),
+            ),
+        };
+        self.link
             .take()
             .context("Audio input already connected")?
-            .send(input)
+            .send(link)
             .map_err(|_| anyhow::anyhow!("Cannot start the audio stream."))
     }
 
@@ -684,7 +960,7 @@ impl Audio {
 impl Drop for Audio {
     fn drop(&mut self) {
         self.stop();
-        self.pipe.take();
+        self.link.take();
         // The capture process is scoped inside this worker's lifetime. On any
         // error its pipe is closed first, unblocking a pending PCM write.
         if let Some(worker) = self.worker.take() {
@@ -788,8 +1064,74 @@ mod tests {
         assert_eq!(align(0, 48000, 0, 48000), (12000, 0));
         assert_eq!(align(0, 480, 480, 48000), (0, 0));
         assert_eq!(align(0, 4800, 480, 48000), (4320, 0));
-        assert_eq!(align(10000, 8000, 480, 48000), (0, 0));
+        assert_eq!(align(10000, 8000, 480, 48000), (0, 480));
         assert_eq!(align(10000, 10000, 2400, 48000), (0, 480));
+        // A device clock that is 1% fast must not build up a lead.
+        let (mut written, mut target) = (0, 0);
+        for _ in 0..10_000 {
+            target += 480;
+            let (pad, skip) = align(written, target, 485, 48000);
+            written += pad + 485 - skip;
+            assert!(pad == 0 && written <= target + 1920);
+        }
+    }
+
+    fn input_args(format: Format, options: &Options) -> Vec<String> {
+        let mut cmd = Command::new("test");
+        format.add_input(&mut cmd, true, options, "pipe:0");
+        cmd.get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn four_channels_are_labelled_only_when_they_are_quadraphonic() {
+        let quad = ["-channel_layout", "quad"];
+        let options = Options::default();
+        let has_quad = |format| input_args(format, &options).windows(2).any(|a| a == quad);
+        assert!(has_quad(mixer::QUAD));
+        assert!(!has_quad(mixer::FORMAT));
+        assert!(!has_quad(Format {
+            channel_mask: 0x107,
+            ..mixer::QUAD
+        }));
+    }
+
+    #[test]
+    fn a_replacement_device_keeps_the_original_format() {
+        for format in [
+            mixer::FORMAT,
+            mixer::QUAD,
+            Format {
+                name: "s24le",
+                rate: 44100,
+                channels: 1,
+                channel_mask: 4,
+                frame: 3,
+            },
+        ] {
+            let wave = format.wave();
+            let copy = Format::from_mix(wave.Format, Some(wave.SubFormat)).unwrap();
+            assert_eq!(
+                (copy.name, copy.rate, copy.channels, copy.frame),
+                (format.name, format.rate, format.channels, format.frame)
+            );
+            assert_eq!({ wave.dwChannelMask }, format.channel_mask);
+        }
+    }
+
+    #[test]
+    fn only_lost_devices_are_reopened() {
+        let lost = |code| device_lost(&windows::core::Error::from_hresult(code).into());
+        assert!(lost(AUDCLNT_E_DEVICE_INVALIDATED));
+        assert!(!lost(AUDCLNT_E_UNSUPPORTED_FORMAT));
+        assert!(!device_lost(&anyhow::anyhow!(
+            "The selected game window closed."
+        )));
+        // An input without an endpoint to follow still reports the loss.
+        let mut input = Input::open(Source::Pattern, Endpoint::System).unwrap();
+        let error = windows::core::Error::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED);
+        assert!(input.lost(error.into()).is_err());
     }
     #[test]
     fn default_windows_mix_and_unsupported_formats() {

@@ -8,13 +8,14 @@ use crate::{
     supersampling::{self, Output, factor},
 };
 use anyhow::{Context as _, Result, ensure};
-use std::time::{Duration, Instant};
 
 struct Trial {
     preview: Preview,
     original: Mode,
     target: Target,
     game: Option<Rule>,
+    save_rule: bool,
+    backup_error: Option<anyhow::Error>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -79,6 +80,16 @@ fn choices(out: &Output, game: bool) -> Vec<Mode> {
     rows
 }
 
+/// Start from the current mode. Without one in the list, globally that leaves
+/// Native, and for a game the smallest size above it.
+fn initial(list: &[Mode], above: &[Mode], now: Mode) -> Option<Mode> {
+    if above.contains(&now) || list.contains(&now) {
+        Some(now)
+    } else {
+        list.first().copied()
+    }
+}
+
 impl Panel {
     pub fn new(ctx: &Context) -> Self {
         Self {
@@ -96,7 +107,12 @@ impl Panel {
             driver: Default::default(),
         }
     }
+    /// Read the display list again when it is next shown.
     pub fn invalidate(&mut self) {
+        self.loaded = false;
+    }
+    /// Also forget the driver settings. Only for a refresh the user asked for.
+    pub fn reset(&mut self) {
         self.loaded = false;
         if !self.driver.reviewing() {
             self.driver = Default::default();
@@ -106,7 +122,14 @@ impl Panel {
         if self.previewing() {
             return;
         }
-        let previous = self.outputs.get(self.selected).map(|o| o.key.clone());
+        // A game's rule can select another monitor. Return to the one with
+        // driver settings in progress afterwards.
+        let previous = self
+            .driver
+            .monitor()
+            .filter(|_| self.game.is_none())
+            .map(str::to_owned)
+            .or_else(|| self.outputs.get(self.selected).map(|o| o.key.clone()));
         self.loaded = true;
         self.message = None;
         self.load_error = None;
@@ -118,7 +141,7 @@ impl Panel {
             .and_then(|k| self.outputs.iter().position(|o| o.key == k))
             .unwrap_or(0);
         self.last = game_modes::last_desktop().unwrap_or_default();
-        self.driver = Default::default();
+        self.driver.follow(&self.outputs);
         self.reset_choice(true);
     }
     fn reset_choice(&mut self, restore_monitor: bool) {
@@ -140,15 +163,7 @@ impl Panel {
                 return Some(rule.target.mode);
             }
             let list = choices(out, self.game.is_some());
-            let now = out.screen.current;
-            if out.modes.contains(&now) {
-                Some(now)
-            } else {
-                list.iter()
-                    .find(|m| m.width > out.native.0)
-                    .or(list.first())
-                    .copied()
-            }
+            initial(&list, &out.modes, out.screen.current)
         });
     }
 
@@ -246,6 +261,9 @@ impl Panel {
                 if let Some(e) = &self.manager.error {
                     status(ui, e, Tone::Error);
                 }
+                if self.manager.damaged {
+                    self.recover(ui);
+                }
                 if let Some((msg, c)) = &self.message {
                     status(ui, msg, *c);
                 }
@@ -263,6 +281,7 @@ impl Panel {
                         Tone::Warning,
                     );
                     if regular(ui, "Refresh displays").clicked() {
+                        self.reset();
                         self.refresh();
                     }
                     return;
@@ -310,7 +329,10 @@ impl Panel {
     fn select(&mut self, idx: usize) {
         self.selected = idx;
         self.message = None;
-        self.driver = Default::default();
+        // A game's monitor says nothing about the one with driver settings open.
+        if self.game.is_none() {
+            self.driver = Default::default();
+        }
         self.reset_choice(false);
     }
 
@@ -354,6 +376,8 @@ impl Panel {
             .inner
             .map(|next| self.manager.change(next))
             .transpose()?;
+        } else if game.is_some() {
+            ui.label(note("No rule saved for this game."));
         }
         if out.modes.is_empty() {
             status(
@@ -528,6 +552,8 @@ impl Panel {
             original,
             target,
             game,
+            save_rule: false,
+            backup_error: None,
         });
         Ok(())
     }
@@ -544,7 +570,7 @@ impl Panel {
     }
 
     pub fn confirm(&mut self, ctx: &Context) {
-        let Some(t) = &self.trial else {
+        let Some(t) = &mut self.trial else {
             if let Some(out) = self.driver.confirm(ctx)
                 && self
                     .outputs
@@ -556,15 +582,11 @@ impl Panel {
             }
             return;
         };
-        let seconds = t
-            .preview
-            .until
-            .saturating_duration_since(Instant::now())
-            .as_secs_f32()
-            .ceil() as u32;
-        ctx.request_repaint_after(Duration::from_millis(150));
         let mut decision = None;
         let closed = modal(ctx, "dsr-test", |ui| {
+            let Some(seconds) = super::displays::seconds(ui, &t.preview) else {
+                return;
+            };
             ui.label(heading(
                 if t.game.is_some() {
                     "Save this game rule?"
@@ -603,10 +625,24 @@ impl Panel {
                 })
             });
         });
-        if closed || seconds == 0 || decision.is_some() {
+        if (closed || decision.is_some()) && !t.save_rule {
+            let accept = decision == Some(true) && !closed && t.preview.deadline().is_some();
+            let permanent = accept && t.game.is_none();
+            if permanent {
+                // Back up the original mode before allowing a permanent change.
+                let mut original = t.target.clone();
+                original.mode = t.original;
+                t.backup_error = game_modes::save_desktop(&original)
+                    .context("Could not save the prior desktop. Reverting.")
+                    .err();
+            }
+            t.save_rule = accept && t.game.is_some();
+            t.preview.decide(permanent && t.backup_error.is_none());
+        }
+        if let Some(outcome) = t.preview.result() {
             let test = self.trial.take().unwrap();
-            let accept = decision == Some(true) && !closed && Instant::now() < test.preview.until;
-            let result = self.finish(test, accept);
+            let result = outcome.and_then(|kept| self.finish(test, kept));
+            ctx.request_repaint();
             let message = match result {
                 Ok(msg) => (msg, Tone::Success),
                 Err(e) => (format!("{e:#}"), Tone::Error),
@@ -616,17 +652,13 @@ impl Panel {
         }
     }
 
-    fn finish(&mut self, t: Trial, accept: bool) -> Result<String> {
-        let permanent = accept && t.game.is_none();
-        if permanent {
-            // Complete the desktop backup before allowing the persistent write.
-            let mut original = t.target.clone();
-            original.mode = t.original;
-            game_modes::save_desktop(&original)
-                .context("Could not save the prior desktop. Reverting.")?;
+    fn finish(&mut self, t: Trial, kept: bool) -> Result<String> {
+        if let Some(error) = t.backup_error {
+            return Err(error);
         }
-        let kept = t.preview.finish(permanent)?;
-        if accept && let Some(rule) = t.game {
+        if t.save_rule
+            && let Some(rule) = t.game
+        {
             ensure!(
                 t.target.resolve()?.screen.current == t.original,
                 "Desktop restoration could not be verified. No rule was saved."
@@ -640,6 +672,30 @@ impl Panel {
             "Previous desktop mode restored."
         }
         .into())
+    }
+
+    fn recover(&mut self, ui: &mut Ui) {
+        ui.label(note(
+            "Rules and presets can't be saved until the unreadable file is replaced. It is kept as settings.json.bad.",
+        ));
+        let mut choice = None;
+        ui.horizontal(|ui| {
+            if self.manager.previous.is_some() && regular(ui, "Restore previous rules").clicked() {
+                choice = Some(true);
+            }
+            if regular(ui, "Start without rules").clicked() {
+                choice = Some(false);
+            }
+        });
+        if let Some(previous) = choice {
+            self.message = Some(match self.manager.recover(previous) {
+                Ok(()) => {
+                    self.manager.error = None;
+                    ("Display rules replaced.".into(), Tone::Success)
+                }
+                Err(e) => (format!("{e:#}"), Tone::Error),
+            });
+        }
     }
 
     fn rules(&mut self, ui: &mut Ui) {
@@ -896,6 +952,28 @@ fn tile(ui: &mut Ui, width: f32, title: &str, resolution: &str, selected: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_current_mode_is_preselected() {
+        let mode = |width, height| Mode {
+            width,
+            height,
+            hz: 120,
+            rotation: None,
+        };
+        let (native, small, large) = (mode(3840, 2160), mode(5120, 2880), mode(5760, 3240));
+        let (above, all) = ([small, large], [native, small, large]);
+        for current in all {
+            assert_eq!(initial(&all, &above, current), Some(current));
+        }
+        // Below native, suggest Native rather than a DSR size.
+        assert_eq!(initial(&all, &above, mode(1920, 1080)), Some(native));
+        // A game can only use the sizes above native.
+        assert_eq!(initial(&above, &above, native), Some(small));
+        assert_eq!(initial(&above, &above, large), Some(large));
+        assert_eq!(initial(&[], &[], native), None);
+    }
+
     #[test]
     #[ignore = "Read-only resolution choices from the Windows desktop"]
     fn choices_match_reported_modes() -> Result<()> {

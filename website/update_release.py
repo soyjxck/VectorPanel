@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 REPOSITORY = "soyjxck/vectorpanel"
@@ -11,6 +12,17 @@ RELEASES = f"https://github.com/{REPOSITORY}/releases"
 
 
 def render(html, release):
+    if release is None:
+        # The last stable release was removed. Keep the checked-in catalogue
+        # but don't send visitors to a deleted archive or display its size.
+        html, count = re.subn(r'(?<=class="download" href=")[^"]+', RELEASES, html)
+        if count != 2:
+            raise ValueError("Expected both Windows download links")
+        html = re.sub(r'<a class="release".*?</a>', '', html)
+        html = re.sub(r'<span>[0-9]+(?:\.[0-9]+)? MB</span>', '', html)
+        return (html.replace("Download for Windows", "View releases")
+                .replace(f'"{RELEASES}/latest"', f'"{RELEASES}"'))
+
     tag = release["tag_name"]
     if (release["draft"] is not False or release["prerelease"] is not False
             or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)):
@@ -46,10 +58,15 @@ if __name__ == "__main__":
     request = Request(f"https://api.github.com/repos/{REPOSITORY}/releases/latest")
     if token := os.getenv("GH_TOKEN"):
         request.add_header("Authorization", f"Bearer {token}")
-    with urlopen(request, timeout=30) as response:
-        latest = json.load(response)
+    try:
+        with urlopen(request, timeout=30) as response:
+            latest = json.load(response)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        latest = None
     index = Path(__file__).with_name("public") / "index.html"
     index.write_text(render(index.read_text(encoding="utf-8"), latest), encoding="utf-8")
-    if output := os.getenv("GITHUB_OUTPUT"):
+    if latest is not None and (output := os.getenv("GITHUB_OUTPUT")):
         with open(output, "a", encoding="utf-8") as stream:
             print(f"tag={latest['tag_name']}", file=stream)

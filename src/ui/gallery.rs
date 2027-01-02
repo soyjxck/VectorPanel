@@ -8,12 +8,16 @@ mod player;
 mod tests;
 mod video;
 
-use super::theme::*;
+use super::{picker::Picker, theme::*};
 use crate::widgets::*;
 use media::{Item, Library};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -49,7 +53,13 @@ struct Tile {
 enum Finished {
     Scan(Library),
     Preview(usize, anyhow::Result<(ColorImage, video::Info)>),
-    Export(PathBuf),
+}
+
+/// Runs beside scans and previews, so the gallery stays usable.
+struct Export {
+    worker: JoinHandle<anyhow::Result<PathBuf>>,
+    stop: Arc<AtomicBool>,
+    clip: bool,
 }
 
 #[derive(Default)]
@@ -73,20 +83,21 @@ pub(super) struct State {
     start: f64,
     end: f64,
     job: Option<JoinHandle<anyhow::Result<Finished>>>,
-    saving: bool,
+    export: Option<Export>,
+    import: Picker,
     message: Option<(String, Tone)>,
 }
 
 impl State {
     /// Explicit photo shortcut only. Keep the exact published path until the
-    /// next fresh scan, even if that scan has to wait for an active export.
+    /// next fresh scan.
     pub(super) fn open_screenshot(&mut self, path: PathBuf) {
         self.pending_photo = Some(path);
         self.refresh();
     }
 
-    // A shortcut or automatic highlight can finish while the user is editing
-    // a different file. Keep that selection and its pending edits intact.
+    // A shortcut, automatic highlight or export can finish while the user is
+    // editing a file. Keep that selection and its pending edits intact.
     pub(super) fn capture_saved(&mut self) {
         if self.selected.is_some() {
             self.refresh_on_return = true;
@@ -108,7 +119,9 @@ impl State {
     }
 
     pub(super) fn exporting(&self) -> bool {
-        self.saving && self.job.as_ref().is_some_and(|job| !job.is_finished())
+        self.export
+            .as_ref()
+            .is_some_and(|export| !export.worker.is_finished())
     }
 
     pub(super) fn pause(&mut self) {
@@ -135,24 +148,58 @@ impl State {
             Ok(worker) => self.job = Some(worker),
             Err(err) => {
                 self.message = Some((err.to_string(), Tone::Error));
-                self.saving = false;
                 self.pending_photo = None;
             }
         }
     }
 
+    fn save(
+        &mut self,
+        clip: bool,
+        work: impl FnOnce(&AtomicBool) -> anyhow::Result<PathBuf> + Send + 'static,
+    ) {
+        self.message = None;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        match thread::Builder::new()
+            .name("gallery export".into())
+            .spawn(move || work(&flag))
+        {
+            Ok(worker) => self.export = Some(Export { worker, stop, clip }),
+            Err(err) => self.message = Some((err.to_string(), Tone::Error)),
+        }
+    }
+
+    fn poll_export(&mut self) {
+        let Some(export) = self.export.take_if(|e| e.worker.is_finished()) else {
+            return;
+        };
+        let result = export
+            .worker
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Gallery worker stopped.")));
+        self.message = Some(match result {
+            Ok(path) => {
+                self.capture_saved();
+                (format!("Saved {}", path.display()), Tone::Success)
+            }
+            Err(_) if export.stop.load(Ordering::Relaxed) => {
+                ("Export cancelled.".into(), Tone::Warning)
+            }
+            Err(err) => (format!("{err:#}"), Tone::Error),
+        });
+    }
+
     fn poll(&mut self, ctx: &Context, folder: &Path) {
+        self.poll_export();
         if let Some(job) = self.job.take_if(|j| j.is_finished()) {
-            let saving = std::mem::take(&mut self.saving);
             let result = job
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Gallery worker stopped.")));
-            if !self.dirty || saving {
+            if !self.dirty {
                 match result {
                     Err(err) => {
-                        if !saving {
-                            self.pending_photo = None;
-                        }
+                        self.pending_photo = None;
                         self.message = Some((format!("{err:#}"), Tone::Error));
                     }
                     Ok(Finished::Scan(lib)) => {
@@ -201,17 +248,16 @@ impl State {
                                 img,
                                 TextureOptions::LINEAR,
                             ));
+                            // A reopened clip can be trimmed before its
+                            // picture has loaded again.
+                            let known = self.tiles[i].info.length.is_some();
                             self.tiles[i].info = info;
-                            if self.selected == Some(i) {
+                            if self.selected == Some(i) && !known {
                                 self.end = info.length.unwrap_or_default();
                             }
                         }
                         Err(err) => self.tiles[i].failure = Some(format!("{err:#}")),
                     },
-                    Ok(Finished::Export(path)) => {
-                        self.refresh();
-                        self.message = Some((format!("Saved {}", path.display()), Tone::Success));
-                    }
                 }
             }
         }
@@ -236,7 +282,7 @@ impl State {
         }
         let item = tile.item.clone();
         if item.video() {
-            if self.video_previews
+            if (self.video_previews || self.selected == Some(i))
                 && let Some(path) = ffmpeg
             {
                 let path = path.to_path_buf();
@@ -278,6 +324,17 @@ impl State {
             self.source = Some((folder.to_path_buf(), ffmpeg.map(Path::to_path_buf)));
         }
         self.poll(ui.ctx(), folder);
+        // A file chosen during an export waits until that export is done.
+        if self.export.is_none()
+            && let Some(source) = self.import.take()
+        {
+            self.query.clear();
+            self.game = None;
+            self.page = 0;
+            self.filter = Filter::All;
+            let root = folder.to_path_buf();
+            self.save(false, move |_| media::import_rustcap(&root, &source));
+        }
         if self.selected.is_none() {
             let narrow = ui.available_width() < 350.;
             ui.horizontal_wrapped(|ui| {
@@ -296,34 +353,23 @@ impl State {
                         self.page = 0;
                     }
                 }
-                if ui
-                    .add_enabled(
-                        !self.saving,
-                        Button::new(heading("Refresh", 13.5)).min_size(vec2(40., 35.)),
-                    )
-                    .clicked()
-                {
+                if regular(ui, "Refresh").clicked() {
                     self.refresh();
                 }
                 if ui
                     .add_enabled(
-                        self.job.is_none() && !self.dirty,
+                        self.export.is_none() && !self.import.busy(),
                         Button::new(heading("Import RustCap media…", 13.5)).min_size(vec2(40., 35.)),
                     )
                     .on_hover_text("Copy a RustCap screenshot or MP4 into Games\\RustCap and keep the original.")
                     .clicked()
-                    && let Some(source) = rfd::FileDialog::new()
-                        .set_title("Copy a RustCap capture to the Gallery")
-                        .add_filter("RustCap captures", &["png", "mp4"])
-                        .pick_file()
                 {
-                    self.saving = true;
-                    self.query.clear();
-                    self.game = None;
-                    self.page = 0;
-                    self.filter = Filter::All;
-                    let root = folder.to_path_buf();
-                    self.spawn(move || media::import_rustcap(&root, &source).map(Finished::Export));
+                    self.import.open(ui.ctx(), || {
+                        rfd::FileDialog::new()
+                            .set_title("Copy a RustCap capture to the Gallery")
+                            .add_filter("RustCap captures", &["png", "mp4"])
+                            .pick_file()
+                    });
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -365,12 +411,22 @@ impl State {
         if let Some(i) = self.selected {
             self.navigation(ui, &ids, i);
         }
-        if self.saving {
-            ui.horizontal(|ui| {
+        if let Some(export) = &self.export {
+            ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 ui.label("Saving a new file…");
+                let waiting = !export.stop.load(Ordering::Relaxed);
+                if export.clip
+                    && ui
+                        .add_enabled_ui(waiting, |ui| regular(ui, "Cancel").clicked())
+                        .inner
+                {
+                    export.stop.store(true, Ordering::Relaxed);
+                }
             });
-        } else if let Some((message, tone)) = &self.message {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        }
+        if let Some((message, tone)) = &self.message {
             status(ui, message, *tone);
         }
         if self.dirty {
@@ -432,7 +488,7 @@ impl State {
                 }
                 if self.truncated {
                     ui.label(note(
-                        "Some folders were unavailable or the scan reached 4,096 entries.",
+                        "Some folders were unavailable, or older captures beyond the newest 4,096 are not listed.",
                     ));
                 }
                 if ids.iter().any(|&i| self.tiles[i].item.video()) {
@@ -492,13 +548,16 @@ impl State {
         }
         if let Some(path) = ffmpeg {
             if regular(ui, "Load video previews")
-                .on_hover_text(format!("Use {} to play and export videos.", path.display()))
+                .on_hover_text(format!(
+                    "Use {} to show a picture and the length of each video. You can open a video without this.",
+                    path.display()
+                ))
                 .clicked()
             {
                 self.video_previews = true;
             }
         } else {
-            ui.label(note("Choose FFmpeg in Capture to play and export videos."));
+            ffmpeg_note(ui);
         }
     }
 
@@ -548,8 +607,8 @@ impl State {
     }
 
     fn detail(&mut self, ui: &mut Ui, i: usize, ffmpeg: Option<&Path>) {
-        if self.tiles[i].item.video() {
-            self.video_button(ui, ffmpeg);
+        if self.tiles[i].item.video() && ffmpeg.is_none() {
+            ffmpeg_note(ui);
         }
         self.request(i, ffmpeg);
         let tile = &self.tiles[i];
@@ -563,16 +622,8 @@ impl State {
                 .poll(ui.ctx(), tile.info.length.unwrap_or_default());
             tile.preview(ui, rect, frame, None);
             if let Some(ffmpeg) = ffmpeg {
-                ui.add_enabled_ui(!self.saving, |ui| {
-                    self.player.controls(
-                        ui,
-                        ffmpeg,
-                        item,
-                        tile.info,
-                        &mut self.start,
-                        &mut self.end,
-                    );
-                });
+                self.player
+                    .controls(ui, ffmpeg, item, tile.info, &mut self.start, &mut self.end);
             }
         } else {
             let crop = self.editor.preview_crop();
@@ -614,14 +665,9 @@ impl State {
                     "HDR original · Preview and edited PNG copies use SDR colour.",
                 ));
             }
-            let save = ui
-                .add_enabled_ui(self.job.is_none(), |ui| self.editor.controls(ui))
-                .inner;
-            if let Some(settings) = save {
+            if let Some(settings) = self.editor.controls(ui, self.export.is_none()) {
                 let item = item.clone();
-                self.saving = true;
-                self.message = None;
-                self.spawn(move || settings.save(&item).map(Finished::Export));
+                self.save(false, move |_| settings.save(&item));
             }
             return;
         }
@@ -632,61 +678,60 @@ impl State {
             }
             return;
         };
+        use video::Format;
         rule(ui);
         ui.label(heading("Export a copy", 16.));
         if !self.format.valid(item, info) {
             self.format = video::Format::Precise;
         }
         let mut export = false;
-        ui.add_enabled_ui(self.job.is_none(), |ui| {
-            use video::Format;
-            ComboBox::from_id_salt("clip-output")
-                .width(186.)
-                .selected_text(self.format.label())
-                .show_ui(ui, |ui| {
-                    for format in [Format::Copy, Format::Precise, Format::Mp4, Format::Gif] {
-                        if format.valid(item, info) {
-                            ui.selectable_value(&mut self.format, format, format.label());
-                        }
+        ComboBox::from_id_salt("clip-output")
+            .width(186.)
+            .selected_text(self.format.label())
+            .show_ui(ui, |ui| {
+                for format in [Format::Copy, Format::Precise, Format::Mp4, Format::Gif] {
+                    if format.valid(item, info) {
+                        ui.selectable_value(&mut self.format, format, format.label());
                     }
-                });
-            ui.label(note(if info.hdr {
-                "HDR video uses MKV quick copy to preserve its colour and audio tracks."
-            } else {
-                self.format.note()
-            }));
-            ui.spacing_mut().slider_width = (ui.available_width() - 160.).clamp(80., 420.);
-            for (name, value) in [("Start", &mut self.start), ("End", &mut self.end)] {
-                ui.horizontal(|ui| {
-                    let label = ui.add_sized([45., 28.], Label::new(heading(name, 14.)));
-                    let moved = ui
-                        .add(
-                            Slider::new(value, 0.0..=length)
-                                .step_by(0.001)
-                                .fixed_decimals(3)
-                                .suffix(" s"),
-                        )
-                        .labelled_by(label.id)
-                        .changed();
-                    if moved {
-                        self.player.seek(*value);
-                        ui.ctx().request_repaint_after(Duration::from_millis(100));
-                    }
-                });
-            }
-            ui.horizontal_wrapped(|ui| {
-                let long = self.format == Format::Gif && self.end - self.start > 30.;
-                ui.add_enabled_ui(self.end > self.start && !long, |ui| {
-                    export = primary(ui, "Export clip").clicked();
-                });
-                if long {
-                    ui.label(note("Select up to 30 seconds."));
-                } else if self.end > self.start {
-                    ui.label(note(format!("{:.2} s selected", self.end - self.start)));
-                } else {
-                    ui.label(note("Set End after Start."));
                 }
             });
+        ui.label(note(if info.hdr {
+            "HDR video uses MKV quick copy to preserve its colour and audio tracks."
+        } else {
+            self.format.note()
+        }));
+        ui.spacing_mut().slider_width = (ui.available_width() - 160.).clamp(80., 420.);
+        for (name, value) in [("Start", &mut self.start), ("End", &mut self.end)] {
+            ui.horizontal(|ui| {
+                let label = ui.add_sized([45., 28.], Label::new(heading(name, 14.)));
+                let moved = ui
+                    .add(
+                        Slider::new(value, 0.0..=length)
+                            .step_by(0.001)
+                            .fixed_decimals(3)
+                            .suffix(" s"),
+                    )
+                    .labelled_by(label.id)
+                    .changed();
+                if moved {
+                    self.player.seek(*value);
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            let long = self.format == Format::Gif && self.end - self.start > 30.;
+            let ready = self.end > self.start && !long && self.export.is_none();
+            ui.add_enabled_ui(ready, |ui| {
+                export = primary(ui, "Export clip").clicked();
+            });
+            if long {
+                ui.label(note("Select up to 30 seconds."));
+            } else if self.end > self.start {
+                ui.label(note(format!("{:.2} s selected", self.end - self.start)));
+            } else {
+                ui.label(note("Set End after Start."));
+            }
         });
         if export {
             let ffmpeg = ffmpeg.to_path_buf();
@@ -694,13 +739,15 @@ impl State {
             let (start, end) = (self.start, self.end);
             let format = self.format;
             self.player.pause();
-            self.saving = true;
-            self.message = None;
-            self.spawn(move || {
-                video::export(&ffmpeg, &item, start, end, info, format).map(Finished::Export)
+            self.save(true, move |stop| {
+                video::export(&ffmpeg, &item, start, end, info, format, stop)
             });
         }
     }
+}
+
+fn ffmpeg_note(ui: &mut Ui) {
+    ui.label(note("Choose FFmpeg in Capture to play and export videos."));
 }
 
 impl Tile {

@@ -22,11 +22,14 @@ mod hdr_options;
 mod highlights;
 mod history;
 mod icons;
+mod job;
 mod layout;
 mod links;
 mod obs;
 mod overlay;
+mod pending;
 mod performance;
+mod picker;
 mod presets;
 mod programs;
 mod replay_camera;
@@ -87,7 +90,7 @@ pub struct App {
     overlay: overlay::State,
     obs: obs::Panel,
     assistant: assistant::Panel,
-    companion_error: Option<String>,
+    companions: companions::Panel,
     editor: editor::Editor,
     programs: programs::Programs,
     presets: presets::Panel,
@@ -111,6 +114,9 @@ impl App {
         let ctx = &cc.context;
         theme::install(ctx);
         let driver = Updater::new();
+        if !cfg!(feature = "ui-smoke-test") {
+            driver.remove_leftovers();
+        }
         let backdrop = theme::set_mode(ctx, driver.light_mode && !cfg!(feature = "ui-smoke-test"));
         let mut programs = programs::Programs::default();
         programs.set_sources(&driver.app.sources);
@@ -133,7 +139,7 @@ impl App {
             overlay: Default::default(),
             obs: Default::default(),
             assistant: Default::default(),
-            companion_error: None,
+            companions: Default::default(),
             driver,
             updates: updates::Updates::default(),
             editor: Default::default(),
@@ -175,6 +181,7 @@ impl App {
             self.presets.open(game, &self.driver);
         }
         self.page = page;
+        self.programs.cancel_open();
         self.dsr.invalidate();
         match page {
             Page::Settings if self.editor.changes.is_empty() => self.editor.reload(),
@@ -373,8 +380,7 @@ impl App {
                     label.response.on_hover_text(&gpu.name);
                 }
                 if choice != u.selected {
-                    u.selected = choice;
-                    u.check();
+                    u.select_gpu(choice);
                 }
                 if !narrow_capture {
                     ui.add_space(4.);
@@ -413,12 +419,30 @@ impl App {
             return;
         }
         let downloading = self.driver.task() == Some(Task::Download) || self.updates.downloading();
+        let capture = self.capture.mode();
+        let media = self.gallery.exporting() || self.overlay.saving();
         if self.quitting {
-            if !downloading && !self.gallery.exporting() && !self.overlay.saving() {
+            // Dropping a capture waits for its files, so let it finish first.
+            self.capture.stop();
+            if !downloading && !media && capture.is_none() && !self.editor.saving() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else if ctx.input(|i| i.viewport().close_requested()) {
+                return;
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
+            let title = match capture {
+                Some(mode) if mode.recording() => "Saving recording",
+                Some(_) => "Stopping capture",
+                None if media => "Saving your media",
+                None if self.editor.saving() => "Saving driver settings",
+                None => return,
+            };
+            ctx.request_repaint_after(Duration::from_millis(200));
+            modal(ctx, "saving-on-close", |ui| {
+                ui.label(heading(title, 22.));
+                ui.label("VectorPanel closes when this is done. A long recording can take a few minutes.");
+            });
             return;
         }
         self.handle_window_requests(ctx, downloading);
@@ -430,13 +454,18 @@ impl App {
             if downloading {
                 ui.label("Closing cancels the download.");
             }
-            if self.capture_active() {
-                ui.label("Closing stops capture and discards any unsaved replay.");
+            if capture.is_some_and(crate::capture::Mode::recording) {
+                ui.label("The recording stops and is saved before VectorPanel closes.");
             }
-            if self.gallery.exporting() || self.overlay.saving() {
+            if capture.is_some_and(crate::capture::Mode::replaying) {
+                ui.label("Closing stops instant replay and discards any unsaved replay.");
+            }
+            if media {
                 ui.label("VectorPanel will finish saving your media before closing.");
             }
-            if !self.editor.changes.is_empty() {
+            if self.editor.saving() {
+                ui.label("VectorPanel will finish saving your driver settings before closing.");
+            } else if !self.editor.changes.is_empty() {
                 ui.label("Pending profile edits will be discarded.");
             }
             ui.add_space(6.);
@@ -475,7 +504,16 @@ impl crate::native::View for App {
     }
 
     fn update(&mut self, ctx: &Context) {
-        if self.dsr.poll()
+        self.displays.poll(ctx);
+        let display_changed = self.dsr.poll();
+        if let Some(text) = self.dsr.manager.notice.take() {
+            self.background.notify(
+                "Desktop resolution not restored",
+                &text,
+                crate::tray::Action::Open,
+            );
+        }
+        if display_changed
             && self.page == Page::Displays
             && self.displays.preview.is_none()
             && !self.displays.desktop.previewing()
@@ -491,14 +529,21 @@ impl crate::native::View for App {
             &self.capture.options,
             self.quitting || self.updates.restarting() || self.driver.task() == Some(Task::Launch),
         );
-        if self.highlights.tick(
+        self.finish_companion_dialog();
+        self.replay_camera.finish_dialog();
+        let due = self.highlights.tick(
             ctx,
-            self.capture
-                .mode()
-                .is_some_and(crate::capture::Mode::replaying),
+            self.capture.replaying(),
             self.capture.ready_to_save(),
-        ) && let Err(error) = self.capture.save_replay()
-        {
+            self.capture.replay_busy(),
+        );
+        if let Err(error) = due.and_then(|due| {
+            if due {
+                self.capture.save_replay()
+            } else {
+                Ok(())
+            }
+        }) {
             self.background.notify(
                 "Highlight unavailable",
                 &error,
@@ -628,9 +673,6 @@ impl crate::native::View for App {
             self.preferences.downloads.confirm(ctx, &mut self.driver);
         } else if self.editor.review {
             self.editor.confirm(ctx, driver);
-            if std::mem::take(&mut self.editor.saved) {
-                self.programs.refresh_profiles();
-            }
         } else if self.install {
             if self.capture_active()
                 || self.performance.tuning_busy()
@@ -658,8 +700,11 @@ impl crate::native::View for App {
         }
         self.overlay
             .sync_capture_visibility(self.driver.app.hide_overlay_in_captures);
+        if self.editor.poll(ctx) {
+            self.programs.refresh_profiles();
+        }
         self.close_guard(ctx);
-        self.schedule_background_checks();
+        self.schedule_background_checks(ctx);
         #[cfg(feature = "ui-smoke-test")]
         self.capture(ctx);
     }

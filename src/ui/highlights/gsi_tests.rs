@@ -302,15 +302,15 @@ fn local_post_to_replay_scheduler_including_bad_token_and_duplicate() {
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while state.pending.is_none() {
-        assert!(!state.tick(&ctx, true, true));
+        assert_eq!(state.tick(&ctx, true, true, None), Ok(false));
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
     let pending = state.pending.as_mut().unwrap();
     assert_eq!(pending.moment, Moment::CsKill);
     pending.due = Instant::now();
-    assert!(state.tick(&ctx, true, true));
-    assert!(!state.tick(&ctx, true, true));
-    assert!(!state.tick(&ctx, false, false));
+    assert_eq!(state.tick(&ctx, true, true, None), Ok(true));
+    assert_eq!(state.tick(&ctx, true, true, None), Ok(false));
+    assert_eq!(state.tick(&ctx, false, false, None), Ok(false));
     assert!(state.cs2.monitor.is_none() && state.pending.is_none());
 }

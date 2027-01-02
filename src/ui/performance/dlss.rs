@@ -8,7 +8,6 @@ use crate::{
 };
 use std::thread::{self, JoinHandle};
 
-#[derive(Default)]
 pub(super) struct Panel {
     pub(super) follow: bool,
     pub(super) foreground: Option<Game>,
@@ -18,6 +17,23 @@ pub(super) struct Panel {
     loaded: Option<Snapshot>,
     error: Option<String>,
     defaults: bool,
+    picker: Picker,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            follow: true,
+            foreground: None,
+            monitor: None,
+            start_error: None,
+            worker: None,
+            loaded: None,
+            error: None,
+            defaults: false,
+            picker: Picker::default(),
+        }
+    }
 }
 
 impl Panel {
@@ -69,13 +85,13 @@ impl Panel {
         {
             self.read(path.to_owned());
         }
-        if flat(ui, "Choose game…").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Read DLSS driver settings")
-                .add_filter("Windows program", &["exe"])
-                .pick_file()
-        {
-            self.read(path.display().to_string());
+        if flat(ui, "Choose game…").clicked() {
+            self.picker.open(ui.ctx(), || {
+                rfd::FileDialog::new()
+                    .set_title("Read DLSS driver settings")
+                    .add_filter("Windows program", &["exe"])
+                    .pick_file()
+            });
         }
         if let Some(path) = self.loaded.as_ref().and_then(|s| s.exe.as_ref())
             && flat(ui, "Refresh").clicked()
@@ -127,7 +143,11 @@ impl Panel {
                 self.live(ui, game);
                 ui.collapsing("Saved DLSS driver settings", |ui| {
                     ui.label(note("Read the configured profile separately. A game may use different settings."));
-                    ui.add_enabled_ui(self.worker.is_none(), |ui| {
+                    if let Some(path) = self.picker.take() {
+                        self.read(path.display().to_string());
+                    }
+                    let idle = self.worker.is_none() && !self.picker.busy();
+                    ui.add_enabled_ui(idle, |ui| {
                         ui.horizontal_wrapped(|ui| self.buttons(ui, game.selected_game(), foreground));
                     });
                     self.poll(ui);

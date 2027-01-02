@@ -2,7 +2,7 @@
 //! events to the UI. File contents stay on the worker.
 use super::Moment;
 mod feeds;
-use crate::ui::theme::*;
+use crate::ui::{picker::Picker, theme::*};
 use crate::widgets::{Context, TextEdit, Ui};
 use anyhow::{Context as _, Result, ensure};
 pub(super) use feeds::{Feed, FeedSettings};
@@ -71,6 +71,11 @@ fn log_extension(path: &Path) -> bool {
             .is_some_and(|n| !n.to_string_lossy().contains([':', '"', '\0']))
 }
 
+fn check_log(path: &Path) -> Result<()> {
+    ensure!(log_extension(path), "Choose a .log or .txt file.");
+    crate::capture::storage::check_directory(path.parent().context("Missing log folder.")?)
+}
+
 impl Profile {
     fn configured(&self) -> bool {
         if let Some((kind, options)) = &self.feed {
@@ -93,8 +98,11 @@ impl Profile {
             return line.contains(self.text.trim()).then_some(Moment::LogMatch);
         }
         // Match the beginning of a system message, skipping ordinary player chat.
+        // Older game versions mark both as [CHAT]. Chat then starts with <Name>.
         let (_, message) = line.split_once("]: ")?;
-        let message = message.strip_prefix("[System] [CHAT] ")?;
+        let message = message
+            .strip_prefix("[System] [CHAT] ")
+            .or_else(|| message.strip_prefix("[CHAT] "))?;
         if self.advancements
             && let Some(rest) = message.strip_prefix(&self.player)
             && rest.ends_with(']')
@@ -102,6 +110,8 @@ impl Profile {
                 " has made the advancement [",
                 " has completed the challenge [",
                 " has reached the goal [",
+                // Before Minecraft 1.12
+                " has just earned the achievement [",
             ]
             .iter()
             .any(|s| rest.starts_with(s))
@@ -149,8 +159,7 @@ impl Cursor {
             } else {
                 profile.file.as_deref().context("Choose a game log.")?
             };
-        ensure!(log_extension(path), "Choose a .log or .txt file.");
-        crate::capture::storage::check_directory(path.parent().context("Missing log folder.")?)?;
+        check_log(path)?;
         let mut file = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -231,12 +240,12 @@ impl Cursor {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 enum Status {
     #[default]
     Idle,
     Watching,
-    Unavailable,
+    Unavailable(String),
     Stopped,
 }
 
@@ -258,13 +267,13 @@ impl Worker {
                     let now = Instant::now();
                     let (status, hit) = match cursor.poll(&profile, now) {
                         Ok(hit) => (Status::Watching, hit),
-                        Err(_) => {
+                        Err(error) => {
                             cursor = Cursor::default();
-                            (Status::Unavailable, None)
+                            (Status::Unavailable(format!("{error:#}")), None)
                         }
                     };
                     if (last != status || hit.is_some())
-                        && send.try_send((now, status, hit)).is_ok()
+                        && send.try_send((now, status.clone(), hit)).is_ok()
                     {
                         last = status;
                         ctx.request_repaint();
@@ -284,9 +293,42 @@ impl Worker {
     }
 }
 
+/// The dialog for a log or its folder. A path that can't be read later is
+/// refused here, with the reason.
+#[derive(Default)]
+struct Choice {
+    dialog: Picker<Result<PathBuf>>,
+    error: Option<String>,
+}
+
+impl Choice {
+    fn open(
+        &mut self,
+        ctx: &Context,
+        dialog: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+        check: fn(&Path) -> Result<()>,
+    ) {
+        self.error = None;
+        self.dialog.open(ctx, move || {
+            dialog().map(|path| check(&path).map(|()| path))
+        });
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        match self.dialog.take()? {
+            Ok(path) => Some(path),
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                None
+            }
+        }
+    }
+}
+
 pub(super) struct Watcher {
     pub profile: Profile,
     draft: Profile,
+    choice: Choice,
     worker: Option<Worker>,
     status: Status,
 }
@@ -296,6 +338,7 @@ impl Watcher {
         Self {
             draft: profile.clone(),
             profile,
+            choice: Default::default(),
             worker: None,
             status: Status::Idle,
         }
@@ -305,8 +348,11 @@ impl Watcher {
         self.status = Status::Idle;
     }
 
+    /// `ready` is also false during a save. Only a new reader waits for it, so
+    /// events logged meanwhile still count.
     pub fn tick(&mut self, ctx: &Context, ready: bool) -> Option<(Instant, Moment)> {
-        if !ready || !self.profile.enabled || !self.profile.configured() {
+        if !self.profile.enabled || !self.profile.configured() || (!ready && self.worker.is_none())
+        {
             self.stop();
             return None;
         }
@@ -352,9 +398,9 @@ impl Watcher {
                 let (label, tone) = if !self.profile.enabled {
                     ("Off", Tone::Muted)
                 } else {
-                    match self.status {
+                    match &self.status {
                         Status::Idle => ("Waiting for replay", Tone::Info),
-                        Status::Unavailable => ("Log unavailable", Tone::Warning),
+                        Status::Unavailable(_) => ("Log unavailable", Tone::Warning),
                         Status::Watching => ("Watching new lines", Tone::Success),
                         Status::Stopped => ("Reader stopped", Tone::Error),
                     }
@@ -365,7 +411,13 @@ impl Watcher {
                 "Matching new log lines saves a replay from your selected source, \
                  even when another game has focus.",
             ));
+            if let Some(file) = self.choice.take() {
+                self.draft.file = Some(file);
+            }
             if self.profile.enabled {
+                if let Status::Unavailable(reason) = &self.status {
+                    status(ui, reason, Tone::Warning);
+                }
                 ui.label(note(if self.profile.minecraft {
                     format!("Minecraft Java · {}", self.profile.player)
                 } else {
@@ -379,25 +431,30 @@ impl Watcher {
             } else {
                 self.edit(ui);
                 ui.horizontal_wrapped(|ui| {
+                    if self.choice.dialog.busy() {
+                        ui.disable();
+                    }
                     if regular(ui, "Choose log…").clicked()
                         && !cfg!(any(test, feature = "ui-smoke-test"))
                     {
-                        let mut chooser =
-                            rfd::FileDialog::new().add_filter("Game logs", &["log", "txt"]);
-                        if self.draft.minecraft
-                            && let Some(base) = std::env::var_os("APPDATA")
-                        {
-                            chooser = chooser
-                                .set_directory(PathBuf::from(base).join(".minecraft").join("logs"));
-                        }
-                        if let Some(file) = chooser.pick_file() {
-                            self.draft.file = Some(file);
-                        }
+                        let minecraft = self.draft.minecraft;
+                        let dialog = move || {
+                            let mut chooser =
+                                rfd::FileDialog::new().add_filter("Game logs", &["log", "txt"]);
+                            if minecraft && let Some(base) = std::env::var_os("APPDATA") {
+                                chooser = chooser.set_directory(
+                                    PathBuf::from(base).join(".minecraft").join("logs"),
+                                );
+                            }
+                            chooser.pick_file()
+                        };
+                        self.choice.open(ui.ctx(), dialog, check_log);
                     }
                     let enable = ui.add_enabled_ui(self.draft.configured(), |ui| {
                         primary(ui, "Enable log highlights")
                     });
                     if enable.inner.clicked() {
+                        self.choice.error = None;
                         self.draft.enabled = true;
                         self.profile = self.draft.clone();
                         changed = true;
@@ -405,9 +462,13 @@ impl Watcher {
                     if self.profile.file.is_some() && flat(ui, "Forget log").clicked() {
                         self.profile = Profile::default();
                         self.draft = Profile::default();
+                        self.choice.error = None;
                         changed = true;
                     }
                 });
+                if let Some(error) = &self.choice.error {
+                    status(ui, error, Tone::Error);
+                }
             }
             if let Some(path) = &self.draft.file {
                 ui.label(note(path.display().to_string()));
@@ -479,12 +540,32 @@ mod tests {
             p.event("[Render thread/INFO]: [CHAT] <Other> [System] [CHAT] Other was shot by Ada_1"),
             None
         );
+        let older = |text: &str| format!("[03:04:05] [Render thread/INFO]: [CHAT] {text}");
+        assert_eq!(
+            p.event(&older("Ada_1 has made the advancement [First]")),
+            Some(Moment::Advancement)
+        );
+        assert_eq!(
+            p.event(&older(
+                "Ada_1 has just earned the achievement [Taking Inventory]"
+            )),
+            Some(Moment::Advancement)
+        );
+        assert_eq!(
+            p.event(&older("Other was slain by Ada_1")),
+            Some(Moment::MinecraftKill)
+        );
+        assert_eq!(p.event(&older("<Friend> Other was slain by Ada_1")), None);
+        assert_eq!(
+            p.event(&older("<Ada_1> Ada_1 has made the advancement [First]")),
+            None
+        );
         p.kills = false;
         assert_eq!(p.event(&event("Other was slain by Ada_1")), None);
     }
 
     #[test]
-    fn new_local_events_reach_the_scheduler_only_while_ready() {
+    fn a_reader_starts_when_ready_and_keeps_collecting_during_a_save() {
         let dir = tempfile::tempdir_in(std::path::absolute("target").unwrap()).unwrap();
         let path = dir.path().join("local-game.log");
         fs::write(&path, b"Victory\n").unwrap();
@@ -498,6 +579,7 @@ mod tests {
         let ctx = Context::default();
         let mut watcher = Watcher::new(profile.clone());
         assert!(watcher.tick(&ctx, false).is_none());
+        assert!(watcher.worker.is_none());
         let worker = Worker::start(ctx.clone(), profile).unwrap();
         let (_, status, hit) = worker.reports.recv_timeout(Duration::from_secs(4)).unwrap();
         assert!(status == Status::Watching && hit.is_none());
@@ -511,12 +593,35 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut result = None;
         while result.is_none() && Instant::now() < deadline {
-            result = watcher.tick(&ctx, true);
+            result = watcher.tick(&ctx, false);
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(result.map(|(_, event)| event), Some(Moment::LogMatch));
-        assert!(watcher.tick(&ctx, false).is_none());
+        assert!(watcher.worker.is_some());
+        watcher.stop();
         assert!(watcher.worker.is_none());
+        // A reader that failed is tried again after the next save.
+        watcher.status = Status::Stopped;
+        assert!(watcher.tick(&ctx, false).is_none());
+        assert!(watcher.status == Status::Idle);
+    }
+
+    #[test]
+    fn a_refused_path_keeps_its_reason() {
+        let dir = tempfile::tempdir_in(std::path::absolute("target").unwrap()).unwrap();
+        let log = dir.path().join("latest.log");
+        assert!(check_log(&log).is_ok());
+        assert!(check_log(&dir.path().join("latest.exe")).is_err());
+        assert!(check_log(Path::new(r"\\server\share\latest.log")).is_err());
+        let profile = Profile {
+            file: Some(log),
+            minecraft: false,
+            text: "Victory".into(),
+            ..Default::default()
+        };
+        let worker = Worker::start(Context::default(), profile).unwrap();
+        let (_, status, _) = worker.reports.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(matches!(status, Status::Unavailable(reason) if !reason.is_empty()));
     }
 
     #[test]

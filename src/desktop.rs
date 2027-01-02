@@ -2,16 +2,14 @@
 //! IDs, signatures and v1 layouts are documented by both community wrappers:
 //! https://github.com/falahati/NvAPIWrapper/blob/master/NvAPIWrapper/Native/Delegates/Display.cs
 //! https://github.com/jNizM/NVIDIA_NvAPI/blob/master/src/Class_NvAPI.ahk
-use anyhow::{Context, Result, ensure};
+use crate::display::Preview;
+use anyhow::{Context, Result, bail, ensure};
 use nvidia_profile_sys as nv;
 use std::{
     ffi::{CString, c_char, c_void},
     mem::transmute,
     ops::RangeInclusive,
     ptr::null_mut,
-    sync::mpsc,
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{FreeLibrary, HMODULE},
@@ -84,7 +82,7 @@ impl Driver {
             ensure!(!dll.is_null(), "NVIDIA driver unavailable.");
             if nv::NvAPI_Initialize() != nv::NVAPI_OK {
                 FreeLibrary(dll);
-                anyhow::bail!("NVIDIA driver unavailable.");
+                bail!("NVIDIA driver unavailable.");
             }
             let module = Module(dll);
             let symbol = GetProcAddress(dll, c"nvapi_QueryInterface".as_ptr().cast())
@@ -105,7 +103,32 @@ impl Driver {
             })
         }
     }
+}
 
+/// The driver calls behind a preview, simulated in the tests.
+trait Controls {
+    fn read(&self, device: &str) -> Result<(Handle, Desktop)>;
+    /// Set what differs from `state`, which was just read with this handle.
+    fn set(&self, handle: Handle, state: &Desktop, target: Levels) -> Result<()>;
+
+    fn write(&self, handle: Handle, state: &Desktop, target: Levels) -> Result<()> {
+        ensure!(
+            state.valid(target),
+            "Colour values are outside the driver's range."
+        );
+        self.set(handle, state, target)?;
+        let (_, now) = self
+            .read(&state.device)
+            .context("Could not check the desktop colours")?;
+        ensure!(
+            state.same_output(&now) && now.current == target,
+            "NVIDIA did not apply the requested desktop colours."
+        );
+        Ok(())
+    }
+}
+
+impl Controls for Driver {
     fn read(&self, device: &str) -> Result<(Handle, Desktop)> {
         let name = CString::new(device)?;
         let (mut handle, mut id, mut output) = (null_mut(), 0, 0);
@@ -161,11 +184,7 @@ impl Driver {
         Ok((handle, state))
     }
 
-    fn write(&self, handle: Handle, state: &Desktop, target: Levels) -> Result<()> {
-        ensure!(
-            state.valid(target),
-            "Colour values are outside the driver's range."
-        );
+    fn set(&self, handle: Handle, state: &Desktop, target: Levels) -> Result<()> {
         let mut dvc = Dvc {
             version: DVC_V1,
             level: target.vibrance,
@@ -185,7 +204,7 @@ impl Driver {
             vibrance && hue,
             "NVIDIA rejected a desktop colour adjustment."
         );
-        state.verify(target)
+        Ok(())
     }
 }
 
@@ -214,6 +233,8 @@ impl Levels {
     }
 }
 
+const ACTIVE: &str = "The previewed colours may still be active";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Desktop {
     pub device: String,
@@ -233,24 +254,18 @@ impl Desktop {
         self.vibrance.contains(&levels.vibrance) && HUE_RANGE.contains(&levels.hue)
     }
 
-    fn verify(&self, target: Levels) -> Result<()> {
-        let actual = Self::read(&self.device)?;
-        ensure!(
-            actual.id == self.id && actual.output == self.output && actual.current == target,
-            "NVIDIA desktop colours changed. Refresh to check the current values."
-        );
-        Ok(())
+    fn same_output(&self, now: &Self) -> bool {
+        now.id == self.id && now.output == self.output
     }
 
-    fn restore(&self, target: Levels) -> Result<()> {
-        let driver = Driver::open()?;
-        let (handle, now) = driver.read(&self.device)?;
+    fn restore(&self, driver: &impl Controls, target: Levels) -> Result<()> {
+        let (handle, now) = driver.read(&self.device).context(ACTIVE)?;
         ensure!(
-            now.id == self.id && now.output == self.output,
-            "The display changed during the preview."
+            self.same_output(&now),
+            "The display changed during the preview. {ACTIVE}."
         );
         let restored = now.current.restore(target, self.current);
-        driver.write(handle, &now, restored)?;
+        driver.write(handle, &now, restored).context(ACTIVE)?;
         ensure!(
             restored == self.current,
             "Another app changed some colours during the preview. Those changes were preserved."
@@ -258,93 +273,199 @@ impl Desktop {
         Ok(())
     }
 
-    fn apply(&self, target: Levels) -> Result<()> {
-        let driver = Driver::open()?;
+    fn apply(&self, driver: &impl Controls, target: Levels) -> Result<()> {
         let (handle, now) = driver.read(&self.device)?;
         ensure!(
             now == *self,
             "Display settings changed. Refresh before previewing colours."
         );
         if let Err(error) = driver.write(handle, self, target) {
-            self.restore(target)
+            self.restore(driver, target)
                 .context("Could not fully restore desktop colours")?;
-            return Err(error);
+            bail!("{error:#} The previous colours were restored.");
         }
         Ok(())
     }
-}
 
-pub struct Preview {
-    _lease: crate::display::Lease,
-    pub until: Instant,
-    decision: Option<mpsc::Sender<bool>>,
-    worker: Option<JoinHandle<Result<bool>>>,
+    /// Keep or undo a preview that `apply` started.
+    fn settle(&self, driver: &impl Controls, target: Levels, keep: bool) -> Result<bool> {
+        if !keep {
+            self.restore(driver, target)
+                .context("Could not fully restore desktop colours")?;
+            return Ok(false);
+        }
+        let now = match driver.read(&self.device) {
+            Ok((_, now)) => now,
+            Err(error) => {
+                self.restore(driver, target)?;
+                return Err(error.context(
+                    "Could not check the desktop colours. The previous ones were restored",
+                ));
+            }
+        };
+        ensure!(
+            self.same_output(&now),
+            "The display changed during the preview. {ACTIVE}."
+        );
+        ensure!(
+            now.current == target,
+            "Desktop colours changed again during the preview. Digital vibrance {} and hue {}° are active.",
+            now.current.vibrance,
+            now.current.hue
+        );
+        Ok(true)
+    }
 }
 
 impl Preview {
-    pub fn begin(state: &Desktop, target: Levels) -> Result<Self> {
-        let lease = crate::display::Lease::acquire()?;
+    pub fn desktop(state: &Desktop, target: Levels) -> Result<Self> {
         ensure!(
             target != state.current && state.valid(target),
             "Choose valid desktop colour settings."
         );
         let state = state.clone();
-        let (tx, rx) = mpsc::channel();
-        let (ready, start) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("desktop-preview".into())
-            .spawn(move || {
-                if let Err(e) = state.apply(target) {
-                    let _ = ready.send(Err(e));
-                    return Ok(false);
-                }
-                let until = Instant::now() + Duration::from_secs(15);
-                let _ = ready.send(Ok(until));
-                if rx.recv_timeout(until.saturating_duration_since(Instant::now())) == Ok(true) {
-                    state.verify(target)?;
-                    Ok(true)
-                } else {
-                    state
-                        .restore(target)
-                        .context("Could not fully restore desktop colours")?;
-                    Ok(false)
-                }
-            })?;
-        let until = start.recv()??;
-        Ok(Self {
-            until,
-            decision: Some(tx),
-            worker: Some(worker),
-            _lease: lease,
+        Self::start("desktop-preview", move |watchdog| {
+            Driver::open().and_then(|driver| state.apply(&driver, target))?;
+            let keep = watchdog.confirm();
+            let driver = Driver::open().context(ACTIVE)?;
+            state.settle(&driver, target, keep)
         })
-    }
-
-    pub fn finish(mut self, keep: bool) -> Result<bool> {
-        let _ = self
-            .decision
-            .take()
-            .unwrap()
-            .send(keep && Instant::now() < self.until);
-        self.worker
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| anyhow::anyhow!("Desktop preview ended unexpectedly."))?
-    }
-}
-
-impl Drop for Preview {
-    fn drop(&mut self) {
-        self.decision.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    const OLD: Levels = Levels {
+        vibrance: 50,
+        hue: 0,
+    };
+    const TRIAL: Levels = Levels {
+        vibrance: 65,
+        hue: 125,
+    };
+
+    /// A screen that fails the numbered reads and can ignore hue changes.
+    struct Fake {
+        state: RefCell<Desktop>,
+        reads: Cell<u32>,
+        fail: &'static [u32],
+        fixed_hue: bool,
+    }
+
+    impl Fake {
+        fn new(current: Levels, fail: &'static [u32]) -> Self {
+            Self {
+                state: RefCell::new(before(current)),
+                reads: Cell::new(0),
+                fail,
+                fixed_hue: false,
+            }
+        }
+        fn current(&self) -> Levels {
+            self.state.borrow().current
+        }
+    }
+
+    impl Controls for Fake {
+        fn read(&self, _: &str) -> Result<(Handle, Desktop)> {
+            self.reads.set(self.reads.get() + 1);
+            ensure!(!self.fail.contains(&self.reads.get()), "No display.");
+            Ok((null_mut(), self.state.borrow().clone()))
+        }
+        fn set(&self, _: Handle, _: &Desktop, target: Levels) -> Result<()> {
+            let current = &mut self.state.borrow_mut().current;
+            current.vibrance = target.vibrance;
+            if !self.fixed_hue {
+                current.hue = target.hue;
+            }
+            Ok(())
+        }
+    }
+
+    fn before(current: Levels) -> Desktop {
+        Desktop {
+            device: String::new(),
+            id: 1,
+            output: 1,
+            vibrance: 0..=100,
+            current,
+            defaults: OLD,
+        }
+    }
+
+    #[test]
+    fn a_preview_is_kept_or_reverted() -> Result<()> {
+        for keep in [true, false] {
+            let screen = Fake::new(OLD, &[]);
+            before(OLD).apply(&screen, TRIAL)?;
+            assert_eq!(screen.current(), TRIAL);
+            assert_eq!(before(OLD).settle(&screen, TRIAL, keep)?, keep);
+            assert_eq!(screen.current(), if keep { TRIAL } else { OLD });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_check_never_brings_the_preview_back() {
+        // Read 1 finds the preview, read 2 checks the restored colours.
+        let screen = Fake::new(TRIAL, &[2]);
+        let error = before(OLD).settle(&screen, TRIAL, false).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("may still be active"), "{error}");
+        assert!(!error.contains("were restored"), "{error}");
+        assert_eq!(screen.current(), OLD);
+    }
+
+    #[test]
+    fn keeping_without_a_readable_state_reverts_or_warns() {
+        let screen = Fake::new(TRIAL, &[1]);
+        let error = before(OLD).settle(&screen, TRIAL, true).unwrap_err();
+        assert!(error.to_string().contains("were restored"), "{error}");
+        assert_eq!(screen.current(), OLD);
+
+        let screen = Fake::new(TRIAL, &[1, 2]);
+        let error = before(OLD).settle(&screen, TRIAL, true).unwrap_err();
+        assert!(error.to_string().contains("may still be active"), "{error}");
+        assert_eq!(screen.current(), TRIAL);
+    }
+
+    #[test]
+    fn keeping_names_the_colours_of_another_app() {
+        let other = Levels { hue: 35, ..TRIAL };
+        let screen = Fake::new(other, &[]);
+        let error = before(OLD).settle(&screen, TRIAL, true).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("vibrance 65 and hue 35° are active"),
+            "{error}"
+        );
+        assert_eq!(screen.current(), other);
+    }
+
+    #[test]
+    fn a_preview_that_does_not_start_reports_the_restored_colours() {
+        let ignored = Fake {
+            fixed_hue: true,
+            ..Fake::new(OLD, &[])
+        };
+        // Read 2 checks the colours that were just set.
+        for (screen, reason) in [
+            (ignored, "did not apply"),
+            (Fake::new(OLD, &[2]), "Could not check"),
+        ] {
+            let error = before(OLD).apply(&screen, TRIAL).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(
+                error.ends_with("The previous colours were restored."),
+                "{error}"
+            );
+            assert!(!error.contains("active"), "{error}");
+            assert_eq!(screen.current(), OLD);
+        }
+    }
 
     #[test]
     fn input_validation_uses_the_range_reported_by_the_driver() {
@@ -400,6 +521,7 @@ mod tests {
         let state = Desktop::read(r"\\.\DISPLAY1")?;
         println!("{state:?}");
         assert!(state.valid(state.current) && state.valid(state.defaults));
-        state.verify(state.current)
+        assert_eq!(Desktop::read(&state.device)?, state);
+        Ok(())
     }
 }

@@ -1,19 +1,35 @@
 //! One encoder produces independently decodable, immutable one-second segments.
 //! The replay history and the recording each retain the segments they need.
 //! Starting or stopping either output never reopens a source or changes audio.
-use super::{Action, Event, Mode, Options, Process, free_bytes, output, storage::Budget};
+use super::{
+    Action, Event, Mode, Options, Process, free_bytes, output,
+    recovery::{BUFFER, CLIP, Folder, LIST, RECORDING},
+    storage::Budget,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
-    fs,
+    fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{Receiver, Sender},
     time::{Duration, Instant},
 };
-use tempfile::{TempDir, TempPath};
+use tempfile::TempPath;
 
 pub(super) const SPARE: u32 = 8;
+pub(super) const LIST_HEADER: &str = "ffconcat version 1.0\n";
+
+fn segment_name(id: u64) -> String {
+    format!("clip-{id:03}.mkv")
+}
+
+pub(super) fn segment_id(name: &str) -> Option<u64> {
+    let id = name.strip_prefix("clip-")?.strip_suffix(".mkv")?;
+    let id = id.parse().ok()?;
+    (segment_name(id) == name).then_some(id)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Segment {
@@ -23,17 +39,13 @@ struct Segment {
 
 impl Segment {
     fn name(self) -> String {
-        format!("clip-{:03}.mkv", self.id)
+        segment_name(self.id)
     }
 
     fn parse(line: &str) -> Result<Self> {
         let mut fields = line.split(',');
         let name = fields.next().unwrap_or_default();
-        let id = name
-            .strip_prefix("clip-")
-            .and_then(|s| s.strip_suffix(".mkv"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .context("Invalid segment name.")?;
+        let id = segment_id(name).context("Invalid segment name.")?;
         let start: f64 = fields
             .next()
             .context("Missing segment timestamp.")?
@@ -48,7 +60,6 @@ impl Segment {
         };
         ensure!(
             id < u64::from(u32::MAX)
-                && segment.name() == name
                 && fields.next().is_none()
                 && start >= 0.
                 && end.is_finite()
@@ -62,30 +73,27 @@ impl Segment {
 // NTFS hard links can safely be shared because sequence numbers never wrap.
 // An output on an exFAT volume falls back to copying an immutable segment.
 struct Archive {
-    folder: TempDir,
-    manifest: String,
+    // Written as segments arrive, so a crash leaves a recording to recover.
+    manifest: File,
+    folder: Folder,
     bytes: u64,
     recording: bool,
 }
 
 impl Archive {
     fn new(opts: &Options, recording: bool) -> Result<Self> {
+        let folder = Folder::create(&opts.folder, if recording { RECORDING } else { CLIP })?;
+        let mut manifest = File::create_new(folder.path().join(LIST))?;
+        manifest.write_all(LIST_HEADER.as_bytes())?;
         Ok(Self {
-            folder: tempfile::Builder::new()
-                .prefix(if recording {
-                    ".vectorpanel-recording-"
-                } else {
-                    ".vectorpanel-clip-"
-                })
-                .tempdir_in(&opts.folder)?,
-            manifest: String::from("ffconcat version 1.0\n"),
+            manifest,
+            folder,
             bytes: 0,
             recording,
         })
     }
 
     fn add(&mut self, ring: &Path, segment: Segment) -> Result<()> {
-        use std::fmt::Write;
         let name = segment.name();
         let original = ring.join(&name);
         let info = fs::symlink_metadata(&original)?;
@@ -100,11 +108,8 @@ impl Archive {
         }
         self.bytes += info.len();
         // Anchor audio packets straddling a GOP to the video clock.
-        writeln!(
-            self.manifest,
-            "file {name}\nduration {:.6}",
-            segment.duration
-        )?;
+        let entry = format!("file {name}\nduration {:.6}\n", segment.duration);
+        self.manifest.write_all(entry.as_bytes())?;
         Ok(())
     }
 
@@ -115,7 +120,6 @@ impl Archive {
             return reason;
         }
         let folder = self.folder.keep();
-        let _ = fs::write(folder.join("clips.ffconcat"), self.manifest);
         reason.context(format!("Recording segments kept in {}.", folder.display()))
     }
 
@@ -123,33 +127,8 @@ impl Archive {
         let file = self.folder.path().join("video.mkv");
         let run = || -> Result<Process> {
             ensure!(self.bytes > 0, "No complete video frames yet.");
-            fs::write(self.folder.path().join("clips.ffconcat"), &self.manifest)?;
-            let mut cmd = Command::new(opts.ffmpeg.as_deref().context("Choose FFmpeg first.")?);
-            cmd.current_dir(self.folder.path())
-                .args([
-                    "-nostdin",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-xerror",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "1",
-                    "-i",
-                    "clips.ffconcat",
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
-                    "-c",
-                    "copy",
-                    "-n",
-                    "-f",
-                    "matroska",
-                ])
-                .arg(&file);
-            Process::spawn(&mut cmd, self.folder.path())
+            let ffmpeg = opts.ffmpeg.as_deref().context("Choose FFmpeg first.")?;
+            join(ffmpeg, self.folder.path(), LIST, &file)
         };
         match run() {
             Ok(process) => Ok(Export {
@@ -161,6 +140,36 @@ impl Archive {
             Err(error) => Err(self.preserve(error)),
         }
     }
+}
+
+/// Join the listed segments without encoding them again.
+pub(super) fn join(ffmpeg: &Path, folder: &Path, list: &str, file: &Path) -> Result<Process> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.current_dir(folder)
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-xerror",
+            "-f",
+            "concat",
+            "-safe",
+            "1",
+            "-i",
+            list,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-c",
+            "copy",
+            "-n",
+            "-f",
+            "matroska",
+        ])
+        .arg(file);
+    Process::spawn(&mut cmd, folder)
 }
 
 struct Export {
@@ -250,7 +259,7 @@ pub(super) fn persist_video(
 }
 
 pub(super) struct Buffer {
-    ring: TempDir,
+    ring: Folder,
     budget: Option<Budget>,
     // The writer publishes a short rolling CSV of *closed* segments.
     next: u64,
@@ -286,9 +295,7 @@ impl Buffer {
         budget: Option<Budget>,
         mode: Mode,
     ) -> Result<Self> {
-        let ring = tempfile::Builder::new()
-            .prefix(".vectorpanel-buffer-")
-            .tempdir_in(&opts.folder)?;
+        let ring = Folder::create(&opts.folder, BUFFER)?;
         if opts.nvenc {
             cmd.args(["-forced-idr", "1"]);
         }
@@ -337,6 +344,10 @@ impl Buffer {
 
     pub fn recording(&self) -> bool {
         self.recording.is_some()
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.next > 0
     }
 
     pub fn copying(&self) -> bool {
@@ -390,7 +401,11 @@ impl Buffer {
             .map_or(from, |s| from.min(s.id));
         while self.history.front().is_some_and(|s| s.id < keep) {
             let segment = self.history.front().unwrap();
-            fs::remove_file(self.ring.path().join(segment.name()))?;
+            // FFmpeg lists a segment just before closing it, and a virus
+            // scanner can hold it too. Try again on the next pass.
+            if fs::remove_file(self.ring.path().join(segment.name())).is_err() {
+                break;
+            }
             self.history.pop_front();
         }
         Ok(())
@@ -403,7 +418,7 @@ impl Buffer {
         let first = self.next + 1;
         if mode.replaying() && self.replay_from.is_none() {
             ensure!(
-                free_bytes(&opts.folder)? > opts.replay_space_bytes() + self.reserved(),
+                free_bytes(&opts.folder)? > opts.replay_space_bytes() + self.unwritten(),
                 "Not enough room for instant replay alongside this recording."
             );
         }
@@ -446,6 +461,15 @@ impl Buffer {
                 .recording_export
                 .as_ref()
                 .map_or(0, |e| e.archive.bytes)
+    }
+
+    /// Like `reserved`, less what a running copy has already put on the disk.
+    pub fn unwritten(&self) -> u64 {
+        let copied = self
+            .recording_export
+            .as_ref()
+            .and_then(|e| Some(fs::metadata(&e.file).ok()?.len().min(e.archive.bytes)));
+        self.reserved() - copied.unwrap_or(0)
     }
 
     pub fn check_space(&mut self) -> Result<()> {
@@ -595,6 +619,59 @@ mod tests {
         assert!(!ring.exists());
         let manifest = fs::read_to_string(archive.join("clips.ffconcat"))?;
         assert_eq!(manifest.matches("file clip-").count(), 24);
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_segment_is_removed_later_and_the_list_is_on_disk_at_once() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir_in(std::path::absolute("target")?)?;
+        let opts = Options {
+            folder: root.path().to_owned(),
+            ..Default::default()
+        };
+        let mut buffer = Buffer::configure(&mut Command::new("unused"), &opts, None, Mode::Record)?;
+        let ring = buffer.ring.path().to_owned();
+        let first = ring.join("clip-000.mkv");
+        fs::write(&first, b"segment")?;
+        fs::write(ring.join("clips.csv"), b"clip-000.mkv,0,1\n")?;
+        // Shared for reading and writing only, like a file FFmpeg has open.
+        let busy = File::options().read(true).share_mode(3).open(&first)?;
+        buffer.collect(&opts)?;
+        assert!(first.exists() && buffer.history.len() == 1);
+        let folder = buffer.recording.as_ref().unwrap().1.folder.path();
+        assert_eq!(
+            fs::read_to_string(folder.join(LIST))?,
+            "ffconcat version 1.0\nfile clip-000.mkv\nduration 1.000000\n"
+        );
+        drop(busy);
+        buffer.collect(&opts)?;
+        assert!(!first.exists() && buffer.history.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_copy_counts_only_what_it_still_has_to_write() -> Result<()> {
+        let root = tempfile::tempdir_in(std::path::absolute("target")?)?;
+        let opts = Options {
+            folder: root.path().to_owned(),
+            ..Default::default()
+        };
+        let mut buffer = Buffer::configure(&mut Command::new("unused"), &opts, None, Mode::Replay)?;
+        let mut archive = Archive::new(&opts, true)?;
+        archive.bytes = 100;
+        let file = archive.folder.path().join("video.mkv");
+        buffer.recording_export = Some(Export {
+            process: Process::spawn(Command::new("cmd").args(["/c", "exit"]), root.path())?,
+            file: file.clone(),
+            started: Instant::now(),
+            archive,
+        });
+        assert_eq!((buffer.reserved(), buffer.unwritten()), (100, 100));
+        fs::write(&file, [0; 60])?;
+        assert_eq!((buffer.reserved(), buffer.unwritten()), (100, 40));
+        fs::write(&file, [0; 130])?;
+        assert_eq!((buffer.reserved(), buffer.unwritten()), (100, 0));
         Ok(())
     }
 

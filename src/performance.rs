@@ -27,6 +27,9 @@ pub struct Sample {
     pub power_limit_mw: Option<u32>,
     pub power_range: Option<PowerRange>,
     pub automatic_fans: Option<bool>,
+    /// A boost that VectorPanel could not end still holds fans at 100%.
+    #[serde(skip)]
+    pub boost_left: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -40,6 +43,15 @@ impl PowerRange {
     fn valid(self) -> bool {
         self.min_mw > 0 && self.min_mw <= self.default_mw && self.default_mw <= self.max_mw
     }
+}
+
+/// NVIDIA documents power and fan writes as administrator only.
+pub fn elevated() -> bool {
+    use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+    // SAFETY: IsUserAnAdmin checks the caller's effective token.
+    static ELEVATED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| unsafe { IsUserAnAdmin() } != 0);
+    *ELEVATED
 }
 
 /// Read-only entry point, also suitable for reporting via CLI.
@@ -131,6 +143,7 @@ mod tests {
             memory_total_bytes: None,
             fan_percent: vec![Some(0), Some(30)],
             automatic_fans: Some(true),
+            boost_left: false,
             power_limit_mw: Some(200_000),
             power_range: Some(PowerRange {
                 min_mw: 120_000,

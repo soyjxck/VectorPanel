@@ -18,7 +18,7 @@ use std::{
     io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::{FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::PathBuf,
     ptr::null,
@@ -45,25 +45,51 @@ use windows_sys::Win32::{
     },
 };
 
+/// What an offer stays tied to for as long as it is kept.
 #[derive(Debug, PartialEq)]
-struct Binding {
+struct Gpu {
     instance: String,
     version: String,
     driver: String,
-    native: (u32, u32),
+    /// The monitor interface path, which survives DISPLAYn renumbering.
     key: String,
+}
+
+/// The desktop may change while an offer waits, but not during one request.
+#[derive(Debug, PartialEq)]
+struct Binding {
+    gpu: Gpu,
+    native: (u32, u32),
     device: String,
     topology: Vec<layout::Monitor>,
 }
 
 #[derive(Debug)]
 pub(super) struct Offer {
-    binding: Binding,
+    gpu: Gpu,
     pub adapter: String,
     pub display: String,
     before: DlFactors,
     after: DlFactors,
 }
+
+/// A restart that wasn't requested, with the offer if it is still of use.
+#[derive(Debug)]
+pub(super) struct Refused {
+    pub error: anyhow::Error,
+    pub offer: Option<Box<Offer>>,
+}
+
+#[derive(Debug)]
+struct Resolved;
+
+impl std::fmt::Display for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The changed resolutions now match. No GPU restart is needed.")
+    }
+}
+
+impl std::error::Error for Resolved {}
 
 impl Offer {
     /// Capture the route before the protected write. No device is restarted here.
@@ -73,9 +99,9 @@ impl Offer {
             return None;
         }
         let out = target.detect(before.edid()).ok()?;
-        let binding = Binding::resolve(&out).ok()?;
+        let gpu = Binding::resolve(&out).ok()?.gpu;
         Some(Box::new(Self {
-            binding,
+            gpu,
             adapter: out.screen.adapter,
             display: out.screen.name,
             before: old,
@@ -84,7 +110,7 @@ impl Offer {
     }
 
     pub fn instance(&self) -> &str {
-        &self.binding.instance
+        &self.gpu.instance
     }
 
     /// Ambiguous readbacks, unrelated custom sizes and smoothness-only edits do
@@ -92,57 +118,85 @@ impl Offer {
     pub fn pending(&self, report: &Report) -> bool {
         report.warning
             && report.output.as_ref().is_some_and(|out| {
-                out.key == self.binding.key
-                    && out.screen.device_name() == self.binding.device
-                    && out.native == self.binding.native
-                    && out.screen.adapter == self.adapter
-                    && mismatch(self.before, self.after, out.native, &out.modes)
+                out.key == self.gpu.key
+                    && mismatch(
+                        self.before,
+                        self.after,
+                        out.native,
+                        &out.modes,
+                        &report.leftover,
+                    )
             })
     }
 
-    fn verify(&self, target: &Target, state: &State) -> Result<()> {
-        let report = target.check(state);
-        ensure!(
-            self.pending(&report),
-            "The mismatch is gone or no longer verifiable. Check Windows modes again."
-        );
-        let out = report.output.context("Monitor unavailable.")?;
-        ensure!(
-            state.dl_factors() == Some(self.after) && self.binding == Binding::resolve(&out)?,
-            "The driver, GPU or display configuration changed. Refresh before continuing."
-        );
-        Ok(())
+    /// Later changes that leave the factors alone keep the offer.
+    pub fn applies(&self, state: &State) -> bool {
+        state.dl_factors() == Some(self.after)
     }
 
-    /// Called only from the separate restart confirmation. The existing
-    /// scaling write grant cannot authorize either of these requests.
-    pub fn run(
-        self,
+    fn verify(&self, target: &Target, state: &State) -> Result<Binding> {
+        const CHANGED: &str =
+            "The driver, GPU or saved settings changed. Refresh before continuing.";
+        let report = target.check(state);
+        let Some(out) = &report.output else {
+            bail!("{}", report.message);
+        };
+        ensure!(self.applies(state) && out.key == self.gpu.key, CHANGED);
+        ensure!(self.pending(&report), Resolved);
+        let binding = Binding::resolve(out)?;
+        ensure!(binding.gpu == self.gpu, CHANGED);
+        Ok(binding)
+    }
+
+    /// Everything up to starting PnPUtil can be tried again.
+    fn request(
+        &self,
         ctx: &crate::widgets::Context,
-        target: Target,
-        state: State,
-    ) -> Result<Report> {
+        target: &Target,
+        state: &State,
+    ) -> Result<(Lease, Option<OwnedHandle>)> {
         ensure!(
             !cfg!(feature = "ui-smoke-test") && !restart_blocked(ctx),
             "Finish active tasks first."
         );
-        let _lease = Lease::acquire()?;
-        self.verify(&target, &state)?;
+        let lease = Lease::acquire()?;
+        let binding = self.verify(target, state)?;
         let fresh = match scaling::read(state.edid()) {
             Err(e) if access_denied(&e) => scaling::read_once(state.edid())?,
             other => other?,
         };
         ensure!(
-            fresh == state,
+            fresh == *state,
             "The saved settings changed. No GPU restart was requested."
         );
-        self.verify(&target, &state)?;
+        ensure!(
+            self.verify(target, state)? == binding,
+            "The display configuration changed during the check. Try again."
+        );
         ensure!(
             !restart_blocked(ctx),
             "Another task started. No GPU restart was requested."
         );
-        let code = pnputil(&self.binding.instance)?;
-        let mut report = target.check(&state);
+        Ok((lease, pnputil(&binding.gpu.instance)?))
+    }
+
+    /// Called only from the separate restart confirmation. The existing
+    /// scaling write grant cannot authorize either of these requests.
+    pub fn run(
+        self: Box<Self>,
+        ctx: &crate::widgets::Context,
+        target: &Target,
+        state: &State,
+    ) -> Result<Report, Refused> {
+        let (_lease, process) = match self.request(ctx, target, state) {
+            Ok(started) => started,
+            Err(error) => {
+                let offer = (!error.is::<Resolved>()).then_some(self);
+                return Err(Refused { error, offer });
+            }
+        };
+        let code = exit_code(process).map_err(|error| Refused { error, offer: None })?;
+        let mut report = target.check(state);
         if code == 0 {
             // The graphics device can disappear during the restart. Never
             // retry the operation itself, only the read-only enumeration.
@@ -151,7 +205,7 @@ impl Offer {
                     break;
                 }
                 thread::sleep(Duration::from_millis(500));
-                report = target.check(&state);
+                report = target.check(state);
             }
         }
         let result = match code {
@@ -167,12 +221,18 @@ impl Offer {
     }
 }
 
-fn mismatch(old: DlFactors, new: DlFactors, native: (u32, u32), modes: &[Mode]) -> bool {
+fn mismatch(
+    old: DlFactors,
+    new: DlFactors,
+    native: (u32, u32),
+    modes: &[Mode],
+    leftover: &[f64],
+) -> bool {
     [(old.x178, new.x178, 1.78), (old.x225, new.x225, 2.25)]
         .iter()
         .any(|&(was, want, factor)| {
-            was != want
-                && (reload::listed(modes, reload::dimensions(native, factor)).is_some() != want)
+            let listed = reload::listed(modes, reload::dimensions(native, factor)).is_some();
+            was != want && listed != want && (want || leftover.contains(&factor))
         })
 }
 
@@ -216,7 +276,7 @@ impl Binding {
         })?;
         ensure!(
             valid_instance(&instance),
-            "The GPU is not a recognized NVIDIA PCI device instance."
+            "The GPU is not a recognised NVIDIA PCI device instance."
         );
         let id = wide(&instance);
         let (mut node, mut status, mut problem) = (0, 0, 0);
@@ -242,11 +302,13 @@ impl Binding {
             "The selected device is not an active NVIDIA display adapter."
         );
         Ok(Self {
-            instance,
-            driver: hardware::driver_version()?,
-            version: read(&DEVPKEY_Device_DriverVersion)?,
+            gpu: Gpu {
+                instance,
+                driver: hardware::driver_version()?,
+                version: read(&DEVPKEY_Device_DriverVersion)?,
+                key: out.key.clone(),
+            },
             native: out.native,
-            key: out.key.clone(),
             device,
             topology,
         })
@@ -307,7 +369,8 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn pnputil(id: &str) -> Result<u32> {
+/// Start the restart. Windows can report success without a process to follow.
+fn pnputil(id: &str) -> Result<Option<OwnedHandle>> {
     let args = wide(&parameters(id)?);
     let mut dir = [0u16; 32768];
     // SAFETY: the system directory comes from Windows, never PATH or user input.
@@ -341,7 +404,7 @@ fn pnputil(id: &str) -> Result<u32> {
                 (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
             )
         } >= 0,
-        "Could not initialize the administrator prompt."
+        "Could not initialise the administrator prompt."
     );
     let _apartment = Apartment;
     let mut info = SHELLEXECUTEINFOW {
@@ -363,16 +426,19 @@ fn pnputil(id: &str) -> Result<u32> {
         }
         return Err(error).context("Windows could not launch PnPUtil");
     }
-    ensure!(
-        !info.hProcess.is_null(),
-        "Windows returned no process to verify. Check the active modes."
-    );
     // SAFETY: SEE_MASK_NOCLOSEPROCESS transfers this handle to the caller.
-    let _handle = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+    Ok((!info.hProcess.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(info.hProcess) }))
+}
+
+fn exit_code(process: Option<OwnedHandle>) -> Result<u32> {
+    let process =
+        process.context("Windows returned no process to verify. Check the active modes.")?;
+    let handle = process.as_raw_handle();
     let mut code = 0;
+    // SAFETY: the owned process handle stays open for both calls.
     ensure!(
-        unsafe { WaitForSingleObject(info.hProcess, INFINITE) } == WAIT_OBJECT_0
-            && unsafe { GetExitCodeProcess(info.hProcess, &mut code) } != 0,
+        unsafe { WaitForSingleObject(handle, INFINITE) } == WAIT_OBJECT_0
+            && unsafe { GetExitCodeProcess(handle, &mut code) } != 0,
         "Could not verify the GPU restart. Check Windows modes."
     );
     Ok(code)
@@ -417,10 +483,20 @@ mod tests {
             hz: 120,
             rotation: None,
         };
-        assert!(mismatch(before, after, (3840, 2160), &[mode]));
-        assert!(!mismatch(before, after, (3840, 2160), &[]));
-        assert!(mismatch(after, before, (3840, 2160), &[]));
-        assert!(!mismatch(before, before, (3840, 2160), &[]));
+        let native = (3840, 2160);
+        assert!(mismatch(before, after, native, &[mode], &[2.25]));
+        assert!(!mismatch(before, after, native, &[], &[2.25]));
+        assert!(mismatch(after, before, native, &[], &[]));
+        assert!(!mismatch(before, before, native, &[], &[]));
+        // Turning the monitor after the change doesn't settle it.
+        let portrait = Mode {
+            width: mode.height,
+            height: mode.width,
+            ..mode
+        };
+        assert!(mismatch(before, after, (2160, 3840), &[portrait], &[2.25]));
+        // The monitor provides this size itself, so a restart can't remove it.
+        assert!(!mismatch(before, after, native, &[mode], &[]));
     }
 
     #[test]
@@ -432,7 +508,7 @@ mod tests {
             .context("No RTX display")?;
         let a = Binding::resolve(&out)?;
         ensure!(
-            valid_instance(&a.instance) && a == Binding::resolve(&out)?,
+            valid_instance(&a.gpu.instance) && a == Binding::resolve(&out)?,
             "Unstable adapter identity."
         );
         println!(

@@ -1,9 +1,9 @@
 //! D3D11 shared by the desktop composition layer and capture export.
 //! The only shader input is built into the executable.
 use super::{Look, lut::Texture};
-use crate::capture::window::{self, Frame};
+use crate::capture::window::{Frame, Readback};
 use anyhow::{Context as _, Result, ensure};
-use std::cell::RefCell;
+use std::{cell::RefCell, time::Duration};
 use windows::{
     Win32::Graphics::{
         Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile, ID3DBlob},
@@ -188,6 +188,7 @@ pub(super) struct Export {
     pixels: ID3D11Texture2D,
     render: ID3D11RenderTargetView,
     staging: ID3D11Texture2D,
+    readback: Readback,
 }
 
 impl Export {
@@ -216,17 +217,38 @@ impl Export {
             pixels,
             shader,
             staging: staging.context("Missing staging texture.")?,
+            readback: Readback::default(),
         })
     }
 
-    pub(super) fn read(&self, context: &ID3D11DeviceContext, look: Look) -> Result<Frame> {
+    pub(super) fn start(&self, context: &ID3D11DeviceContext, look: Look) -> Result<()> {
         self.shader.draw(context, &self.render, look)?;
         // SAFETY: source and destination have matching size, format and samples.
         unsafe {
             context.CopyResource(&self.staging, &self.pixels);
             context.Flush();
         }
-        window::read_staging(context, &self.staging)
+        self.readback.started();
+        Ok(())
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.readback.pending()
+    }
+
+    pub(super) fn finish(
+        &self,
+        context: &ID3D11DeviceContext,
+        wait: Duration,
+    ) -> Result<Option<Frame>> {
+        self.readback.finish(context, &self.staging, wait)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read(&self, context: &ID3D11DeviceContext, look: Look) -> Result<Frame> {
+        self.start(context, look)?;
+        self.finish(context, Duration::MAX)?
+            .context("The test frame is still being copied.")
     }
 }
 

@@ -149,6 +149,14 @@ pub(super) fn show(ui: &mut Ui, options: &mut Options) -> bool {
         });
         if mic.push_to_talk() {
             ui.label(note("Hold the selected key to talk. Muting overrides the key. Games still receive the key press."));
+            let game = options.window.as_ref().filter(|_| options.window_only);
+            if audio::keys_hidden(game) {
+                status(
+                    ui,
+                    "The game or the app in front runs as administrator, so Windows hides the key from VectorPanel. Turn push to talk off and use mute instead.",
+                    Tone::Warning,
+                );
+            }
         } else {
             ui.label(note("Each recording and replay starts with the mic live. Mute it from Capture or the overlay."));
         }

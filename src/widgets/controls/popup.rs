@@ -15,6 +15,7 @@ struct Open {
 fn popup<R>(
     ctx: &Context,
     id: Id,
+    owner: Id,
     trigger: Option<Rect>,
     width: f32,
     render: impl FnOnce(&mut Ui) -> R,
@@ -36,6 +37,9 @@ fn popup<R>(
                         .is_none_or(|pos| !prior.bounds.contains(pos))
         });
         if close || ctx.blocked(POPUP) {
+            if close {
+                ctx.return_focus(owner);
+            }
             ctx.data_mut(|d| d.remove::<Open>(id));
             ctx.request_repaint();
             return None;
@@ -78,6 +82,7 @@ fn popup<R>(
         })
         .inner;
     if panel.is_closed() {
+        ctx.return_focus(owner);
         ctx.data_mut(|d| d.remove::<Open>(id));
         ctx.request_repaint();
     } else {
@@ -147,7 +152,14 @@ impl ComboBox {
         let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
         let trigger = resp.clicked().then_some(rect);
         let inner = if ui.is_enabled() && ui.is_rect_visible(rect) {
-            popup(ui.ctx(), id, trigger, rect.width().max(205.), render)
+            popup(
+                ui.ctx(),
+                id,
+                resp.id,
+                trigger,
+                rect.width().max(205.),
+                render,
+            )
         } else {
             None
         };
@@ -188,7 +200,7 @@ impl Response {
             let position = self.interact_pointer_pos().unwrap_or(self.rect.center());
             Rect::from_min_size(position, Vec2::ZERO)
         });
-        popup(&self.ctx, self.id, trigger, 248., render)
+        popup(&self.ctx, self.id, self.id, trigger, 248., render)
     }
 }
 
@@ -260,6 +272,7 @@ impl Ui {
         if self.is_enabled() && self.is_rect_visible(rect) {
             popup(
                 self.ctx(),
+                resp.id,
                 resp.id,
                 resp.clicked().then_some(rect),
                 258.,

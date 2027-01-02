@@ -3,7 +3,7 @@ use crate::library::shelf;
 use crate::widgets::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::{
     collections::{HashMap, VecDeque},
-    fs::File,
+    fs::{self, File},
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -87,16 +87,46 @@ impl Covers {
         self.recent.push_back(art.clone());
         self.items.get(&art)?.as_ref()
     }
+    /// Look again for covers that weren't there before.
+    pub(super) fn retry(&mut self) {
+        // A rescan can find new Steam cache folders. Drop pending requests
+        // and let the new worker discover them on the next visible tile.
+        self.worker = None;
+        self.items.retain(|_, image| image.is_some());
+        self.recent.retain(|art| self.items.contains_key(art));
+    }
 }
 
+// Landscape images first. Newer games keep each one in a folder named after
+// its hash, and the images of one game can be in different folders.
 fn steam(root: &Path, id: u32) -> Option<ColorImage> {
     let folder = root.join(id.to_string());
-    ["header", "library_hero", "library_600x900"]
-        .iter()
-        .find_map(|stem| {
-            decode(&folder.join(format!("{stem}.jpg")))
-                .or_else(|| decode(&root.join(format!("{id}_{stem}.jpg"))))
+    let hashed: Vec<_> = fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(256)
+        .filter(|e| {
+            let name = e.file_name();
+            name.len() == 40 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
         })
+        .map(|e| e.path())
+        .take(32)
+        .collect();
+    [
+        "header",
+        "library_header",
+        "library_hero",
+        "library_600x900",
+        "library_capsule",
+    ]
+    .iter()
+    .find_map(|stem| {
+        let file = format!("{stem}.jpg");
+        decode(&folder.join(&file))
+            .or_else(|| decode(&root.join(format!("{id}_{file}"))))
+            .or_else(|| hashed.iter().find_map(|dir| decode(&dir.join(&file))))
+    })
 }
 
 fn decode(path: &Path) -> Option<ColorImage> {
@@ -149,5 +179,45 @@ mod tests {
         let result = steam(root.path(), 11).unwrap();
         assert_eq!(result.size[0], result.size[1]);
         assert!(steam(root.path(), 17).is_none());
+    }
+
+    #[test]
+    fn hashed_steam_folders_prefer_landscape_images() {
+        let root = tempfile::tempdir().unwrap();
+        let save = |folder: &str, file: &str, width, height| {
+            let dir = root.path().join("12").join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            let image = image::RgbImage::new(width, height);
+            image.save(dir.join(file)).unwrap();
+        };
+        let (a, b) = ("0a".repeat(20), "f3".repeat(20));
+        save("not a hash", "header.jpg", 50, 50);
+        assert!(steam(root.path(), 12).is_none());
+        save(&a, "library_capsule.jpg", 30, 40);
+        assert_eq!(steam(root.path(), 12).unwrap().size[1], 400);
+        save(&b, "library_hero.jpg", 300, 100);
+        assert_eq!(steam(root.path(), 12).unwrap().size, [600, 200]);
+        save("", "library_header.jpg", 200, 100);
+        assert_eq!(steam(root.path(), 12).unwrap().size, [600, 300]);
+    }
+
+    #[test]
+    fn a_retry_keeps_loaded_covers_only() {
+        let ctx = Context::default();
+        let mut covers = Covers::default();
+        let image = ColorImage::from_rgba_unmultiplied([1, 1], &[0; 4]);
+        for (id, image) in [(1, Some(image)), (2, None)] {
+            let art = Art {
+                path: None,
+                steam: Some(id),
+            };
+            let image = image.map(|v| ctx.load_texture("test", v, TextureOptions::LINEAR));
+            covers.items.insert(art.clone(), image);
+            covers.recent.push_back(art);
+        }
+        covers.retry();
+        assert_eq!(covers.items.len(), 1);
+        assert_eq!(covers.recent.len(), 1);
+        assert_eq!(covers.recent[0].steam, Some(1));
     }
 }

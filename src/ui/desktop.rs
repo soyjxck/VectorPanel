@@ -1,10 +1,11 @@
 use super::theme::*;
-use crate::desktop::{Desktop, HUE_RANGE, Levels, Preview};
+use crate::desktop::{Desktop, HUE_RANGE, Levels};
+use crate::display::Preview;
 use crate::widgets::*;
-use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Panel {
+    read: super::job::Job<Desktop>,
     state: Option<Desktop>,
     pending: Option<Levels>,
     preview: Option<Preview>,
@@ -17,10 +18,26 @@ impl Panel {
             return;
         }
         self.message = None;
-        self.state = match Desktop::read(device) {
+        self.state = None;
+        self.pending = None;
+        let device = device.to_owned();
+        self.read = super::job::Job::read(move || Desktop::read(&device));
+    }
+
+    pub(super) fn reading(&self) -> bool {
+        self.read.busy()
+    }
+
+    pub(super) fn poll(&mut self, ctx: &Context) {
+        let Some(result) = self.read.take(ctx) else {
+            return;
+        };
+        self.state = match result {
             Ok(state) => Some(state),
             Err(error) => {
-                self.message = Some((format!("{error:#}"), Tone::Muted));
+                if !matches!(&self.message, Some((_, Tone::Error))) {
+                    self.message = Some((format!("{error:#}"), Tone::Muted));
+                }
                 None
             }
         };
@@ -80,7 +97,7 @@ impl Panel {
                             .clicked()
                         {
                             self.message = None;
-                            match Preview::begin(state, *next) {
+                            match Preview::desktop(state, *next) {
                                 Ok(p) => self.preview = Some(p),
                                 Err(e) => self.message = Some((format!("{e:#}"), Tone::Error)),
                             }
@@ -95,15 +112,14 @@ impl Panel {
     }
 
     pub fn confirm(&mut self, ctx: &Context) {
-        let Some(preview) = &self.preview else { return };
-        let secs = preview
-            .until
-            .saturating_duration_since(Instant::now())
-            .as_secs_f32()
-            .ceil() as u32;
-        ctx.request_repaint_after(Duration::from_millis(200));
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
         let mut decision = None;
         let closed = modal(ctx, "keep-desktop-colours", |ui| {
+            let Some(secs) = super::displays::seconds(ui, preview) else {
+                return;
+            };
             ui.label(heading("Keep these desktop colours?", 22.));
             if let Some(values) = self.pending {
                 ui.label(format!(
@@ -126,16 +142,16 @@ impl Panel {
                 });
             });
         });
-        if closed || secs == 0 || decision.is_some() {
-            let outcome = self
-                .preview
-                .take()
-                .unwrap()
-                .finish(decision.unwrap_or(false));
+        if closed || decision.is_some() {
+            preview.decide(!closed && decision == Some(true));
+        }
+        if let Some(outcome) = preview.result() {
+            self.preview = None;
+            ctx.request_repaint();
             let device = self.state.as_ref().unwrap().device.clone();
             self.refresh(&device);
             match outcome {
-                Ok(kept) if self.state.is_some() => {
+                Ok(kept) => {
                     self.message = Some(if kept {
                         ("Desktop colours saved.".into(), Tone::Success)
                     } else {
@@ -143,7 +159,6 @@ impl Panel {
                     });
                 }
                 Err(error) => self.message = Some((format!("{error:#}"), Tone::Error)),
-                _ => {}
             }
         }
     }

@@ -11,6 +11,7 @@ mod color;
 mod desktop;
 mod display;
 mod drivers;
+mod explorer;
 mod filters;
 mod game_modes;
 mod game_overlay;
@@ -26,6 +27,7 @@ mod profiles;
 mod running;
 mod scaling;
 mod screenshot;
+mod settings;
 mod startup;
 mod supersampling;
 mod tray;
@@ -55,7 +57,7 @@ fn main() -> anyhow::Result<()> {
         _ => tray::Action::Open,
     };
     let at_login = argument.is_some_and(|a| a == startup::ARG);
-    if !cfg!(feature = "ui-smoke-test") && tray::open_existing(action) {
+    if !cfg!(feature = "ui-smoke-test") && !tray::claim(action) {
         return Ok(());
     }
     native::run(

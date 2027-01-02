@@ -1,5 +1,5 @@
 //! An explicitly bound Windows Graphics Capture item feeds one FFmpeg input.
-//! The usual stdin stays available for WASAPI audio. Only the encoder child can
+//! The usual stdin stays available for WASAPI audio. Only the encoder's job can
 //! receive pixels, even if another local process opens the pipe first.
 use super::window::{Frame, PixelFormat, Target};
 use crate::filters::{Capture, Look};
@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
     io::{self, Write},
-    os::windows::io::{AsRawHandle, FromRawHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     process::Command,
     ptr::{null, null_mut},
     sync::{
@@ -20,18 +20,22 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND},
-    System::Pipes::*,
+    System::{
+        JobObjects::IsProcessInJob,
+        Pipes::*,
+        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    },
 };
 
-struct Pipe {
-    path: String,
+pub(super) struct Pipe {
+    pub path: String,
     file: File,
 }
 
 impl Pipe {
-    fn create() -> Result<Self> {
+    pub fn create() -> Result<Self> {
         let id =
-            getrandom::u64().map_err(|e| anyhow::anyhow!("Cannot name the video pipe. {e}"))?;
+            getrandom::u64().map_err(|e| anyhow::anyhow!("Cannot name the encoder stream. {e}"))?;
         let path = format!(r"\\.\pipe\vectorpanel-{}-{id:016x}", std::process::id());
         let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
         // SAFETY: a local, single-instance byte stream. The nul-terminated
@@ -49,7 +53,7 @@ impl Pipe {
             )
         };
         if h == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error()).context("Cannot create window video stream");
+            return Err(io::Error::last_os_error()).context("Cannot create the encoder stream");
         }
         // SAFETY: the new server handle has one owner from this point on.
         Ok(Self {
@@ -58,40 +62,63 @@ impl Pipe {
         })
     }
 
-    fn connect(&self, expected_pid: u32, deadline: Instant) -> Result<()> {
-        let handle = self.file.as_raw_handle();
-        loop {
-            // SAFETY: synchronous, non-blocking handle, no OVERLAPPED pointer.
-            if unsafe { ConnectNamedPipe(handle, null_mut()) } == 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error().map(|e| e as u32) {
-                    Some(ERROR_PIPE_LISTENING) => {
-                        ensure!(
-                            Instant::now() < deadline,
-                            "FFmpeg did not open the window video stream."
-                        );
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    Some(ERROR_PIPE_CONNECTED) => {}
-                    _ => return Err(err).context("Cannot connect the window video stream"),
-                }
-            }
-            let mut pid = 0;
-            // SAFETY: this process still owns the handle and the PID output is valid.
+    fn connect(&self, encoder: &OwnedHandle, deadline: Instant) -> Result<()> {
+        while !self.accept(encoder)? {
             ensure!(
-                unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } != 0
-                    && pid == expected_pid,
-                "The window video stream was not opened by the selected encoder."
+                Instant::now() < deadline,
+                "FFmpeg did not open the window video stream."
             );
-            // SAFETY: switch to blocking writes on the isolated writer thread.
-            // Process::drop closes the child before this thread is joined.
-            let mode = PIPE_WAIT;
-            if unsafe { SetNamedPipeHandleState(handle, &mode, null(), null()) } == 0 {
-                return Err(io::Error::last_os_error()).context("Cannot set video pipe mode");
-            }
-            return Ok(());
+            thread::sleep(Duration::from_millis(5));
         }
+        Ok(())
+    }
+
+    /// Returns false until a process in the encoder's job opens the stream. A
+    /// package manager's ffmpeg.exe can be a launcher for the real one.
+    pub fn accept(&self, encoder: &OwnedHandle) -> Result<bool> {
+        let handle = self.file.as_raw_handle();
+        // SAFETY: synchronous, non-blocking handle, no OVERLAPPED pointer.
+        if unsafe { ConnectNamedPipe(handle, null_mut()) } == 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error().map(|e| e as u32) {
+                Some(ERROR_PIPE_LISTENING) => return Ok(false),
+                Some(ERROR_PIPE_CONNECTED) => {}
+                _ => return Err(err).context("Cannot connect the encoder stream"),
+            }
+        }
+        ensure!(
+            self.client_in(encoder),
+            "The stream was not opened by the selected encoder."
+        );
+        // SAFETY: switch to blocking writes on the isolated writer thread.
+        // Process::drop closes the child before this thread is joined.
+        let mode = PIPE_WAIT;
+        if unsafe { SetNamedPipeHandleState(handle, &mode, null(), null()) } == 0 {
+            return Err(io::Error::last_os_error()).context("Cannot set the encoder stream mode");
+        }
+        Ok(true)
+    }
+
+    fn client_in(&self, job: &OwnedHandle) -> bool {
+        let (mut pid, mut inside) = (0, 0);
+        // SAFETY: the pipe and job handles are live and both outputs are valid.
+        // The opened process handle has one owner.
+        unsafe {
+            if GetNamedPipeClientProcessId(self.file.as_raw_handle(), &mut pid) == 0 {
+                return false;
+            }
+            let client = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if client.is_null() {
+                return false;
+            }
+            let client = OwnedHandle::from_raw_handle(client);
+            IsProcessInJob(client.as_raw_handle(), job.as_raw_handle(), &mut inside) != 0
+                && inside != 0
+        }
+    }
+
+    pub fn into_file(self) -> File {
+        self.file
     }
 }
 
@@ -145,12 +172,12 @@ impl Feed {
         super::video::window_input(cmd, path, opts, (self.last.width, self.last.height))
     }
 
-    pub fn start(&mut self, pid: u32) -> Result<()> {
+    pub fn start(&mut self, encoder: &OwnedHandle) -> Result<()> {
         let mut pipe = self
             .pipe
             .take()
             .context("The window stream was already started.")?;
-        pipe.connect(pid, Instant::now() + Duration::from_secs(4))?;
+        pipe.connect(encoder, Instant::now() + Duration::from_secs(4))?;
         // Keep one queued frame at most. A slow or hung encoder must never
         // grow the queue or prevent the capture loop from handling Stop.
         let (send, recv) = mpsc::sync_channel::<Arc<Frame>>(1);
@@ -188,17 +215,17 @@ impl Feed {
             "The window encoder cannot keep up. Lower the frame rate or resolution."
         );
         if self.sent > 0
-            && let Some(frame) = self.source.next(Duration::from_millis(1))?
+            && let Some(frame) = self.source.poll(copy_wait(now, due, self.fps))?
         {
             frame.validate(self.last.format == PixelFormat::Rgba16Float)?;
             ensure!(
                 (frame.width, frame.height) == (self.last.width, self.last.height),
-                "The game window changed size. Restart capture at the new size."
+                super::window::Resized
             );
             self.last = Arc::new(frame);
         }
-        // WGC may emit no frames for an unchanged window. Repeat the last
-        // bound frame at the selected cadence to keep the audio clock aligned.
+        // WGC may emit no frames for an unchanged window, and a busy GPU can hold
+        // one back. Repeat the last bound frame at the selected cadence to keep the audio clock aligned.
         match self
             .sender
             .as_ref()
@@ -215,6 +242,14 @@ impl Feed {
     pub fn stop(&mut self) {
         self.sender.take();
     }
+}
+
+/// How long a tick can wait for pixels and still send the next frame on time.
+/// Nothing when late: repeating the last frame lets the loop catch up.
+fn copy_wait(now: Instant, due: Instant, fps: u32) -> Duration {
+    // Time to take the pixels out of the finished copy.
+    let margin = Duration::from_millis(2);
+    (due + Duration::from_secs(1) / fps).saturating_duration_since(now + margin)
 }
 
 pub(super) fn raw_input(
@@ -254,12 +289,35 @@ impl Drop for Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::Process;
+    use windows_sys::Win32::System::{
+        JobObjects::{AssignProcessToJobObject, CreateJobObjectW},
+        Threading::GetCurrentProcess,
+    };
+
+    fn job() -> Result<OwnedHandle> {
+        // SAFETY: an unnamed job without limits, uniquely owned here.
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        ensure!(!job.is_null(), "Cannot create a test job.");
+        Ok(unsafe { OwnedHandle::from_raw_handle(job) })
+    }
+
+    #[test]
+    fn a_late_tick_does_not_wait_for_pixels() {
+        let due = Instant::now();
+        let after = |micros| copy_wait(due + Duration::from_micros(micros), due, 120);
+        assert_eq!(after(0), Duration::from_nanos(6_333_333));
+        assert_eq!(after(3_000), Duration::from_nanos(3_333_333));
+        assert_eq!(after(6_400), Duration::ZERO);
+        assert_eq!(after(500_000), Duration::ZERO);
+    }
+
     #[test]
     fn an_unexpected_client_gets_no_pixels() -> Result<()> {
         let pipe = Pipe::create()?;
         let mut reader = File::open(&pipe.path)?;
         let error = pipe
-            .connect(0, Instant::now() + Duration::from_secs(1))
+            .connect(&job()?, Instant::now() + Duration::from_secs(1))
             .unwrap_err();
         assert!(error.to_string().contains("selected encoder"));
         drop(pipe);
@@ -273,11 +331,29 @@ mod tests {
     fn a_bound_local_reader_receives_exact_bytes() -> Result<()> {
         let mut pipe = Pipe::create()?;
         let mut reader = File::open(&pipe.path)?;
-        pipe.connect(std::process::id(), Instant::now() + Duration::from_secs(1))?;
+        let own = job()?;
+        // SAFETY: both handles are live. The job has no limits, so it changes
+        // nothing for this process.
+        ensure!(
+            unsafe { AssignProcessToJobObject(own.as_raw_handle(), GetCurrentProcess()) } != 0,
+            "Cannot join the test job."
+        );
+        pipe.connect(&own, Instant::now() + Duration::from_secs(1))?;
         pipe.file.write_all(b"test frame")?;
         let mut bytes = [0u8; 10];
         io::Read::read_exact(&mut reader, &mut bytes)?;
         assert_eq!(&bytes, b"test frame");
         Ok(())
+    }
+
+    #[test]
+    fn an_encoder_behind_a_launcher_is_accepted() -> Result<()> {
+        let pipe = Pipe::create()?;
+        let folder = tempfile::tempdir()?;
+        // The escaped redirection makes the inner shell open the stream.
+        let mut launcher = Command::new("cmd.exe");
+        launcher.args(["/d", "/c", "cmd.exe", "/d", "/c", "pause", "^<", &pipe.path]);
+        let child = Process::spawn(&mut launcher, folder.path())?;
+        pipe.connect(&child.job, Instant::now() + Duration::from_secs(10))
     }
 }

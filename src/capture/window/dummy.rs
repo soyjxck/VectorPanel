@@ -366,7 +366,7 @@ fn only_synthetic_window() -> Result<()> {
     let hwnd = HWND(pattern.handle as *mut _);
     // SAFETY: the Pattern guard owns this test window until the end of the test.
     unsafe { SetWindowTextW(hwnd, w!("Different synthetic title"))? };
-    assert!(FrameSource::new(target.clone(), false).is_err());
+    assert!(FrameSource::new(target.clone(), false).is_ok());
     unsafe { SetWindowTextW(hwnd, w!("Synthetic colour bars"))? };
     let mut source = FrameSource::new(target.clone(), false)?;
     let limit = Instant::now() + Duration::from_secs(5);
