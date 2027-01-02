@@ -34,11 +34,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/images/drivers-light.png">
-    <img src="docs/images/drivers-dark.png" width="900" alt="VectorPanel Drivers page showing the installed driver, Game Ready and Studio channels, and rollback controls">
+    <img src="docs/images/drivers-dark.png" width="900" alt="VectorPanel Drivers in Liquid Glass, showing the installed driver, Game Ready and Studio channels, and rollback controls">
   </picture>
 </p>
 
 VectorPanel works directly with the NVIDIA driver you already have. You can use it without the NVIDIA App, an NVIDIA account or a permanent background service. Your profiles, backups and recordings stay on your PC.
+
+**Liquid Glass** is the default style in [dark](docs/images/drivers-dark.png) and [light](docs/images/drivers-light.png) mode. Updates keep your preferred mode. For the original solid panels, choose **Classic** under [Settings → General → Appearance → Style](docs/guide.md#settings). You can switch between light and dark from the header in either style.
 
 ## Getting started
 

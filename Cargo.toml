@@ -1,6 +1,6 @@
 [package]
 name = "vector-panel"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 license = "MIT"
 description = "A native Windows driver updater and graphics profile editor for NVIDIA GPUs"

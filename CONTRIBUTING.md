@@ -4,7 +4,7 @@ A small, reproducible example is often the fastest way to help. For a bug, inclu
 
 ## Build on Windows
 
-VectorPanel pins the [Hibiki GPUI fork](https://github.com/soyjxck/gpui/tree/v0.3.0-hibiki.1). The [desktop host](src/native.rs) manages the GPUI event loop, native windows and tray wakeups. The [shared controls](src/widgets) use GPUI's canvas, DirectWrite text and Direct3D 11 renderer. Keep page state and actions in [src/ui](src/ui). Test any input or layout change in both themes and at compact window sizes.
+VectorPanel pins the [Hibiki GPUI fork](https://github.com/soyjxck/gpui/tree/v0.3.0-hibiki.1). The [desktop host](src/native.rs) manages the GPUI event loop, native windows and tray wakeups. The [shared controls](src/widgets) use GPUI's canvas, DirectWrite text and Direct3D 11 renderer. Keep page state and actions in [src/ui](src/ui). Test input and layout changes in both Liquid Glass and Classic, in light and dark mode, including at compact window sizes.
 
 Use an x64 Windows machine with stable Rust for MSVC, Visual Studio Build Tools with **Desktop development with C++**, and a Windows SDK. Run these commands in PowerShell from the repository root.
 
@@ -41,7 +41,7 @@ cargo test --workspace --locked
 git diff --check
 ```
 
-**Optional UI check.** Run `cargo run --locked --features ui-smoke-test` to render both themes into `target/ui-smoke`. Set `$env:VECTOR_PANEL_COMPACT = '1'` to check the minimum window size. Remove that variable with `Remove-Item Env:VECTOR_PANEL_COMPACT` when finished. Run without the feature to return to the interactive app.
+**Optional UI check.** Run `cargo run --locked --features ui-smoke-test` to capture dark and light modes for the style selected in **Settings → General → Appearance**. Liquid Glass captures go in `target/ui-smoke` and Classic captures in `target/ui-smoke/classic`. Each has a `light` subfolder. Set `$env:VECTOR_PANEL_COMPACT = '1'` to check the minimum window size. Remove that variable with `Remove-Item Env:VECTOR_PANEL_COMPACT` when finished. Run without the feature to return to the interactive app.
 
 **Optional integration checks.** Use `cargo test --locked --bin vector-panel -- --ignored --list` to list skipped cases. Read each test's prerequisites before running it by its full name with `--ignored --exact`. Some use a real display, local game files, network services or test windows. For capture tests, choose a synthetic source and generated audio. Describe any hardware checks you skipped.
 
