@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>A native Windows control panel for GeForce GPUs, built in Rust.</strong><br>
-  Update drivers, tune each game and save your best moments with Alt+Z.
+  Update drivers, tune each game and save clips while you play.
 </p>
 
 <div align="center">
@@ -66,9 +66,9 @@ You'll need **Windows 10 or 11 x64**, a supported GeForce GPU and an installed N
 
 ## Capture a game
 
-Enable **Settings → General → Open overlay with Alt+Z**. Choose a game window or display under **Capture**, then press <kbd>Alt</kbd> + <kbd>Z</kbd> to open the menu. You can record a full session and keep Instant Replay running on the same encoder.
+Enable **Settings → General → Open overlay with Alt+Z**. Choose a game window or display under **Capture**, then press <kbd>Alt</kbd> + <kbd>Z</kbd> to open the in-game overlay. You can record a full session and keep Instant Replay running on the same encoder.
 
-| [Alt+Z overlay](docs/guide.md#altz-overlay) | [Automatic highlights](docs/game-highlights.md) |
+| [In-game overlay](docs/guide.md#in-game-overlay) | [Automatic highlights](docs/game-highlights.md) |
 | :---: | :---: |
 | [![Overlay with recording, replay, microphone and gallery controls](docs/images/overlay.png)](docs/images/overlay.png) | [![Highlights setup for game events and the clip delay](docs/images/highlights.png)](docs/images/highlights.png) |
 

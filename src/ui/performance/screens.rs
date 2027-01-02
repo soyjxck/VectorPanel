@@ -1,5 +1,5 @@
 //! Read-only desktop geometry for the passive HUD. Cache the display list
-//! across the Performance page, the Alt+Z menu and the HUD viewport.
+//! across the Performance page, the overlay menu and the HUD viewport.
 use super::*;
 use windows::{
     Win32::{

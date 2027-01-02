@@ -1,6 +1,6 @@
 # Game camera controls
 
-Choose a game under **Capture → Game cameras** or **Alt+Z → Settings → Game cameras**. Camera controls work independently of recording and instant replay. Check your capture source before taking a photo.
+Choose a game under **Capture → Game cameras** or **Overlay → Settings → Game cameras**. Camera controls work independently of recording and instant replay. Check your capture source before taking a photo.
 
 ## Skyrim Special Edition, Fallout 3 and Fallout New Vegas
 

@@ -269,7 +269,7 @@ impl App {
                 ui.label(note("Choosing a game here only grants permission. VectorPanel won’t install files or load code into a game."));
             }
             if self.driver.app.game_overlay {
-                ui.label(note("Enable Alt+Z above. While the game menu is open, Alt+1 through Alt+6 control capture and stats. Capture uses your chosen window or entire display and enabled audio."));
+                ui.label(note("Enable the Alt+Z shortcut above. While the overlay is open, Alt+1 through Alt+6 control capture and stats. Capture uses your chosen window or entire display and enabled audio."));
             }
             *changed |= toggle(
                 ui,

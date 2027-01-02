@@ -2,7 +2,7 @@
 
 A native Rust desktop app for managing GeForce drivers, graphics profiles and display modes on Windows 10 and 11 x64. VectorPanel works with the installed NVIDIA driver. You can use the app without the NVIDIA App, an NVIDIA account or a permanent VectorPanel service.
 
-[Getting started](#getting-started) · [Updates](#updates) · [Drivers](#drivers) · [Library](#games--apps) · [Game presets](#game-presets) · [3D settings](#3d-settings) · [Displays](#displays) · [Performance](#performance) · [Overlay](#altz-overlay) · [Recording](#recording-and-instant-replay) · [DSR](#dsr-and-dldsr) · [Automation](#local-cli-and-mcp)
+[Getting started](#getting-started) · [Updates](#updates) · [Drivers](#drivers) · [Library](#games--apps) · [Game presets](#game-presets) · [3D settings](#3d-settings) · [Displays](#displays) · [Performance](#performance) · [In-game overlay](#in-game-overlay) · [Recording](#recording-and-instant-replay) · [DSR](#dsr-and-dldsr) · [Automation](#local-cli-and-mcp)
 
 ## Getting started
 
@@ -151,9 +151,13 @@ FPS and frame time use the last second of presents on the busiest swap chain. Th
 
 The driver can report Super Resolution, Ray Reconstruction and Frame Generation evaluation, preset, quality, scale ratio and a target frame count. Driver feedback may persist between frames. A target is different from a measured delivery rate. Unreported settings stay unknown. See **Saved DLSS driver settings** for the choices stored in your driver profile. PresentMon may separately identify Intel XeSS-FG and AMD AFMF frames.
 
-## Alt+Z overlay
+<a id="altz-overlay"></a>
 
-Enable **Settings → General → Open overlay with Alt+Z** or choose **Open overlay** in Capture or the tray menu. If another app owns Alt+Z, change its shortcut first. Opening the menu starts no capture. In windowed and borderless games, press **Esc** to go back, or **Alt+Z** to close it. The gear opens recording, audio, performance and shortcut controls. Click the current capture source at the bottom of the menu to change it. The optional timer shows capture and microphone status.
+## In-game overlay
+
+Choose **Open overlay** in Capture or the tray menu. To use the keyboard, enable **Settings → General → Open overlay with Alt+Z**. If another app uses that shortcut, change it in that app first.
+
+In windowed and borderless games, press **Alt+Z** to open or close the overlay and **Esc** to go back. Opening the overlay does not start a capture. The gear opens recording, audio, performance and shortcut controls. Click the current capture source at the bottom of the menu to change it. The optional timer shows capture and microphone status.
 
 The desktop menu uses a Windows window above the game, including in windowed and borderless DirectX 12 and Vulkan titles. It opens on the display that contains the foreground window. It takes focus while open, which may pause the game. Recording, Instant Replay and screenshot shortcuts use the selected capture source even when the menu is closed.
 
@@ -176,7 +180,7 @@ For native rendering, the application developer must integrate VectorPanel’s D
 3. Choose a mode. For either native mode, confirm that the game includes and permits the integration. Select **Save choice**.
 
 - **Desktop only** is the default for unlisted games. Use this when support or anti-cheat compatibility is uncertain.
-- **Automatic** uses a connected native renderer while the approved game has focus. If it disconnects, the next Alt+Z uses the desktop menu where possible. A disconnect never opens the menu. If the renderer doesn’t return within a few seconds, the HUD and timer move to their desktop windows until it does.
+- **Automatic** uses a connected native renderer while the approved game has focus. If it disconnects, pressing **Alt+Z** opens the desktop menu where possible. A disconnect never opens the menu. If the renderer doesn’t return within a few seconds, the HUD and timer move to their desktop windows until it does.
 - **In-game only** keeps the desktop menu, timer and HUD hidden while that game has focus, even without a working renderer. Independent capture shortcuts stay available.
 
 VectorPanel saves choices locally by full executable path. Moving a game requires a new choice. A replacement at the same path inherits the choice. Review choices after game updates. **Remove choice** restores the desktop default. Switching off native rendering pauses all choices.
@@ -191,7 +195,7 @@ See `extras/native-d3d11/README.md` for the 32-bit and 64-bit demos, integration
 
 Capture still uses the window or entire display and audio selected in VectorPanel. In-game rendering cannot guarantee that a particular game will record correctly. The HUD and menu may appear in videos. The desktop app leaves game files alone and accepts no capture commands through the overlay connection.
 
-Under **Alt+Z → Settings → Display colour**, choose a monitor and preview NVIDIA digital vibrance and hue for 15 seconds. This changes the whole display, including other apps. Keep or revert the preview. Closing the panel before confirmation requests rollback. Driver support varies. These controls do not apply Freestyle shaders to a game.
+Under **Overlay → Settings → Display colour**, choose a monitor and preview NVIDIA digital vibrance and hue for 15 seconds. This changes the whole display, including other apps. Keep or revert the preview. Closing the panel before confirmation requests rollback. Driver support varies. These controls do not apply Freestyle shaders to a game.
 
 In **Capture → Shortcuts**, enable only the actions you want. Shortcuts work while VectorPanel runs, including in the tray. Turn a shortcut off to rebind it. The menu shows active bindings. Shortcuts act immediately and use the chosen window or the entire selected display. Very short key taps can be missed. If a game runs as administrator, Windows may prevent VectorPanel from verifying a shortcut. VectorPanel ignores unverified presses. Run the game as a standard user where possible.
 
@@ -208,7 +212,7 @@ In **Capture → Shortcuts**, enable only the actions you want. Shortcuts work w
 
 ## Game filters
 
-Open **Alt+Z → Game filters** or **Capture → Game filters** and choose a game window. This also sets your recording source. Adjust colour, sharpening, bloom, grain, vignette, letterboxing and accessibility settings. **Import .cube LUT** accepts 3D colour tables from 2 to 65 samples per axis. **Save profiles** stores three looks and a selected slot. Enable **Use game profiles** for separate looks per executable. Starting live preview and applying a look to media each require a separate choice. The RTX shortcut opens the existing NVIDIA 3D profile controls for RTX HDR and Dynamic Vibrance where supported.
+Open **Overlay → Game filters** or **Capture → Game filters** and choose a game window. This also sets your recording source. Adjust colour, sharpening, bloom, grain, vignette, letterboxing and accessibility settings. **Import .cube LUT** accepts 3D colour tables from 2 to 65 samples per axis. **Save profiles** stores three looks and a selected slot. Enable **Use game profiles** for separate looks per executable. Starting live preview and applying a look to media each require a separate choice. The RTX shortcut opens the existing NVIDIA 3D profile controls for RTX HDR and Dynamic Vibrance where supported.
 
 The **Adaptive** preset adjusts colour, local contrast and the tone curve. **Native HDR** retains a game’s linear scRGB highlights during grading. **SDR → HDR** expands bright regions using paper white, peak white and highlight strength. It may brighten game UI too and cannot recover details clipped by the game. These effects run in VectorPanel’s shader, independently of NVIDIA’s RTX filters.
 
@@ -217,7 +221,7 @@ The **Adaptive** preset adjusts colour, local contrast and the tone curve. **Nat
 
 ## Game cameras
 
-Open **Capture → Game cameras** or **Alt+Z → Settings → Game cameras**. League replays and X-Plane 12 support camera adjustments, three session bookmarks and restore. Skyrim Special Edition, Fallout 3 and Fallout New Vegas use their built-in PC console and optional photo presets. See [game camera setup](replay-camera.md) before using them.
+Open **Capture → Game cameras** or **Overlay → Settings → Game cameras**. League replays and X-Plane 12 support camera adjustments, three session bookmarks and restore. Skyrim Special Edition, Fallout 3 and Fallout New Vegas use their built-in PC console and optional photo presets. See [game camera setup](replay-camera.md) before using them.
 
 ## Recording and instant replay
 
@@ -229,7 +233,7 @@ The standard release ships without FFmpeg. VectorPanel recognises FFmpeg from me
 - **Quality** offers H.264, HEVC or AV1 through NVIDIA NVENC and H.264 through software x264. Set 5–250 Mb/s, a native or capped output size and a target of 30, 60, 120 or 240 FPS. A high target can repeat frames when the source, GPU or display cannot keep up. GDI uses SDR. Use Native HDR filtering for tone mapping when saving an HDR game window to SDR. Protected content may be unavailable.
 - **HDR video** uses 10-bit BT.2020 PQ for recording and replay. Choose NVENC HEVC or AV1 and enable **HDR video (10-bit PQ)**. Native HDR requires Windows HDR and HDR content. Display capture uses Desktop Duplication on the default graphics adapter. Game-window capture uses [Windows Graphics Capture in FP16](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture) with twice the pixel transfer size of SDR. Start with 30 or 60 FPS. Both paths require FFmpeg with Vulkan and libplacebo support.
 - **HDR screenshots (16-bit PNG)** saves PQ colour information from the selected game window or HDR display. Gallery previews and edits use SDR. To expand an SDR window, choose **SDR → HDR** and **Apply to captures** in Game filters, then enable the HDR video or screenshot switch. Expansion can save HDR files without an HDR monitor. Reapply filters after selecting a different source or restarting.
-- **Record** and **Instant replay** can run separately or together. **Start both** uses a single encoder, source, audio mix and microphone setting. Toggle either output independently in Capture or Alt+Z. Adding a recording to automatic replay respects the replay microphone choice. Mode changes use whole one-second segments. A recording is assembled into an MKV without re-encoding. Keep room for a second copy while saving. The replay buffer holds 15 or 30 seconds or 1–20 minutes. Save the replay before stopping it. Ctrl+Shift+F9 stops both outputs and cancels a pending restart.
+- **Record** and **Instant replay** can run separately or together. **Start both** uses a single encoder, source, audio mix and microphone setting. Toggle either output independently in Capture or the overlay. Adding a recording to automatic replay respects the replay microphone choice. Mode changes use whole one-second segments. A recording is assembled into an MKV without re-encoding. Keep room for a second copy while saving. The replay buffer holds 15 or 30 seconds or 1–20 minutes. Save the replay before stopping it. Ctrl+Shift+F9 stops both outputs and cancels a pending restart.
 - **After an interruption**, VectorPanel retries display capture in a new file. Automatic game replay resumes with an empty buffer when the game returns. Start game recording again manually. After a crash, VectorPanel checks the capture folder and uses FFmpeg to join recoverable recording segments. If joining fails, the segments stay in place.
 - **During capture**, Ctrl+Shift+F8 saves a replay and Ctrl+Shift+F9 stops capture when Windows grants those shortcuts. See Capture for registration status.
 - **Audio** starts off. In window mode, enable **Record game audio** for the selected process and its children. Other windows of that app can be audible. [Windows process loopback](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) requires build 20348 or later. Unavailable game audio never falls back to system sound. In display mode, system sound includes calls and notifications on the default playback device. Choose the default input or a specific microphone, then adjust each gain separately. A disconnected selected microphone prevents capture. Mix into one stereo AAC track or enable a separate microphone track when capturing both sources. Some players play only the first track. Use a recent FFmpeg with AAC and `-shortest_buf_duration`.

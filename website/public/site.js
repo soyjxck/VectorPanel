@@ -74,7 +74,7 @@ const screenDescriptions = {
   displays: 'Display layout showing GPU scaling options and aspect ratio selected at 3840 × 2160, 120 Hz',
   performance: 'Overlay setup showing frame times, GPU usage and temperature options',
   capture: 'Capture settings with automatic highlights for Counter-Strike 2, Dota 2 and game logs',
-  overlay: 'VectorPanel’s full Alt+Z menu with capture, statistics, game filters, Gallery, OBS and Assistant controls',
+  overlay: 'VectorPanel’s in-game overlay with capture, statistics, game filters, Gallery, OBS and Assistant controls',
 };
 function screenshotPath(key) {
   const name = root.dataset.theme === 'light' ? key + '-light' : key;

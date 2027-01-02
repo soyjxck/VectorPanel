@@ -76,7 +76,7 @@ fn send_error(error: reqwest::Error) -> anyhow::Error {
 
 fn ask(port: u16, model: &str, question: &str, stats: Value, mode: &str) -> Result<String> {
     ensure!(local_name(model), "Choose a local Ollama model.");
-    let instructions = "You are VectorPanel's gaming assistant. Answer the player's question briefly. Measurements are a single snapshot. Null means unavailable. DLSS evaluation flags are driver feedback. Frame generation count is a target, not delivered frames. Distinguish measured data from hypotheses. You cannot change settings or perform actions. For controls, use Recording, Instant replay, Gallery, Game filters, Performance or Broadcast in Alt+Z.";
+    let instructions = "You are VectorPanel's gaming assistant. Answer the player's question briefly. Measurements are a single snapshot. Null means unavailable. DLSS evaluation flags are driver feedback. Frame generation count is a target, not delivered frames. Distinguish measured data from hypotheses. You cannot change settings or perform actions. For controls, use Recording, Instant replay, Gallery, Game filters, Performance or Broadcast in the in-game overlay.";
     let prompt = json!({"model":model,"stream":false,"think":false,"messages":[
         {"role":"system","content":instructions},
         {"role":"user","content":format!("Current readings: {stats}\nCapture mode: {mode}\nQuestion: {question}")}

@@ -1,4 +1,4 @@
-//! Shared by the Capture page and Alt+Z. Grid previews are requested on
+//! Shared by the Capture page and the in-game overlay. Grid previews are requested on
 //! demand and released when a page leaves the gallery.
 mod edit;
 mod hdr;

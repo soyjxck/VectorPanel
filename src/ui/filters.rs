@@ -346,7 +346,7 @@ impl State {
             }
         });
         if self.active() {
-            ui.label(note("Windows captures this window for the preview. Focus the game or open Alt+Z to see it. Preview can add latency."));
+            ui.label(note("Windows captures this window for the preview. Focus the game or open the in-game overlay to see it. Preview can add latency."));
         }
         if recording {
             ui.label(note(
