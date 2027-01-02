@@ -180,6 +180,38 @@ fn card_background_does_not_cover_content_and_keeps_rtl_alignment() {
     });
 }
 
+#[test]
+fn glass_underlays_stay_behind_children_as_a_single_clipped_command() {
+    let ctx = Context::default();
+    run(&ctx, vec2(320., 120.), vec![], |ui| {
+        let frame = Frame::new()
+            .fill(Color32::WHITE)
+            .glass(Glass::Dock, true)
+            .inner_margin(6)
+            .corner_radius(24)
+            .show(ui, |ui| {
+                Frame::new().glass(Glass::Control, true).show(ui, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(80., 36.), Sense::hover());
+                    ui.painter().rect_filled(rect, 0, Color32::BLACK);
+                });
+            });
+        let shapes = ctx.paint_list().shapes();
+        assert_eq!(shapes.len(), 3);
+        assert_eq!(shapes[0].clip_rect, ui.clip_rect());
+        assert!(
+            matches!(shapes[0].shape, Shape::Glass { material: Glass::Dock, rect, dark: true, .. } if rect == frame.response.rect)
+        );
+        assert!(matches!(
+            shapes[1].shape,
+            Shape::Glass {
+                material: Glass::Control,
+                ..
+            }
+        ));
+        assert!(matches!(shapes[2].shape, Shape::Quad { fill, .. } if fill == Color32::BLACK));
+    });
+}
+
 fn tab(shift: bool) -> Vec<Event> {
     vec![Event::Key {
         key: Key::Tab,

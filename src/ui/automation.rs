@@ -102,6 +102,7 @@ impl super::App {
 }
 
 struct Review {
+    backdrop: Option<TextureHandle>,
     game: Option<Panel>,
     editor: Editor,
     driver: String,
@@ -109,7 +110,7 @@ struct Review {
     finished: bool,
 }
 impl Review {
-    fn new(request: &Value) -> Self {
+    fn new(request: &Value, backdrop: Option<TextureHandle>) -> Self {
         let mut editor = Editor::default();
         let mut game = None;
         let mut backup_only = false;
@@ -139,6 +140,7 @@ impl Review {
             }
         }
         Self {
+            backdrop,
             game,
             editor,
             driver: crate::hardware::driver_version().unwrap_or_else(|_| "Unknown".into()),
@@ -150,7 +152,13 @@ impl Review {
 impl crate::native::View for Review {
     fn update(&mut self, ctx: &Context) {
         self.editor.poll(ctx);
-        CentralPanel::default().frame(Frame::central_panel(&ctx.style()).inner_margin(26)).show(ctx,|ui|{
+        let frame = if let Some(backdrop) = &self.backdrop {
+            theme::paint_backdrop(ctx, backdrop);
+            Frame::NONE
+        } else {
+            Frame::central_panel(&ctx.style())
+        };
+        CentralPanel::default().frame(frame.inner_margin(26)).show(ctx,|ui|{
             ui.label(heading("VectorPanel  /  Automation",19.));
             ui.add_space(16.);
             if self.editor.review || self.game.as_ref().is_some_and(Panel::reviewing) {return;}
@@ -203,9 +211,9 @@ pub(crate) fn review(request: &Value) -> Result<()> {
         [560., 600.],
         false,
         move |cc| {
-            theme::install(&cc.context);
-            let _ = theme::set_mode(&cc.context, crate::automation::light_mode());
-            Review::new(&request)
+            let (light, glass) = crate::automation::saved_appearance();
+            let backdrop = theme::set_appearance(&cc.context, light, glass);
+            Review::new(&request, glass.then_some(backdrop))
         },
     )
 }

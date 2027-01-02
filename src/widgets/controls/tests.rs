@@ -41,6 +41,78 @@ fn key(key: Key) -> Event {
 }
 
 #[test]
+fn glass_controls_preserve_primary_actions_and_flat_rows() {
+    for dark in [false, true] {
+        let ctx = Context::default();
+        frame(&ctx, vec![], |ui| {
+            let v = ui.visuals_mut();
+            v.liquid_glass = true;
+            v.dark_mode = dark;
+            v.widgets.inactive.weak_bg_fill = Color32::GREEN;
+            ui.button("Secondary");
+            ui.add(Button::new("Primary").solid());
+            ui.add(Button::new("Custom").fill(Color32::RED));
+            ui.add(Button::new("Flat").frame(false));
+            ui.selectable_label(false, "Row");
+            ComboBox::from_id_salt("normal").show_ui(ui, |_| {});
+            ComboBox::from_id_salt("driver")
+                .refractive()
+                .show_ui(ui, |_| {});
+        });
+        let shapes = ctx.paint_list().shapes();
+        let surfaces: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match s.shape {
+                Shape::Glass { material, dark, .. } => Some((material, dark)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            surfaces,
+            [
+                (Glass::Button, dark),
+                (Glass::Button, dark),
+                (Glass::Control, dark),
+            ]
+        );
+        let fills: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match s.shape {
+                Shape::Quad { fill, .. } => Some(fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, [Color32::GREEN, Color32::RED]);
+    }
+}
+
+#[test]
+fn classic_mode_keeps_solid_buttons_and_selectors() {
+    let ctx = Context::default();
+    frame(&ctx, vec![], |ui| {
+        ui.visuals_mut().liquid_glass = false;
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::GRAY;
+        ui.button("Secondary");
+        ComboBox::from_id_salt("driver")
+            .refractive()
+            .show_ui(ui, |_| {});
+    });
+    let shapes = ctx.paint_list().shapes();
+    assert!(
+        !shapes
+            .iter()
+            .any(|s| matches!(s.shape, Shape::Glass { .. }))
+    );
+    assert_eq!(
+        shapes
+            .iter()
+            .filter(|s| matches!(s.shape, Shape::Quad { fill, .. } if fill == Color32::GRAY))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn fast_click_redraws_once_and_held_enter_does_not_repeat() {
     let (send, _recv) = async_channel::bounded(1);
     let ctx = Context::connected(send);

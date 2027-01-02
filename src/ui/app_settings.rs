@@ -220,7 +220,21 @@ impl App {
         let ready = self.background.available();
         section(ui, '\u{e790}', "Appearance", |ui| {
             ui.horizontal(|ui| {
-                ui.label(note("Choose the theme for VectorPanel."));
+                ui.label("Style");
+                right(ui, |ui| {
+                    for (glass, label) in [(false, "Classic"), (true, "Liquid Glass")] {
+                        let selected = self.driver.app.liquid_glass == glass;
+                        if segment(ui, label, selected).clicked() && !selected {
+                            self.driver.app.liquid_glass = glass;
+                            self.backdrop =
+                                theme::set_appearance(ui.ctx(), self.driver.light_mode, glass);
+                            *changed = true;
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Mode");
                 if let Some(light) = right(ui, theme::appearance) {
                     self.driver.light_mode = light;
                     self.backdrop = theme::set_mode(ui.ctx(), light);

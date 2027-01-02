@@ -6,6 +6,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
+    pub liquid_glass: bool,
     pub alt_z: bool,
     pub game_overlay: bool,
     pub overlay_games: crate::game_overlay::policy::Catalog,
@@ -30,6 +31,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            liquid_glass: true,
             alt_z: false,
             game_overlay: false,
             overlay_games: Default::default(),
@@ -61,6 +63,7 @@ mod tests {
         let options: Options =
             serde_json::from_str(r#"{"minimize_to_tray":true,"notify_app":false}"#).unwrap();
         assert!(options.minimize_to_tray && options.close_to_tray);
+        assert!(options.liquid_glass);
         assert!(!options.game_overlay);
         assert!(!options.notify_app && options.notify_driver && !options.start_in_tray);
         let options = Options {

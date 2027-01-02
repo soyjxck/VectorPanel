@@ -153,10 +153,14 @@ fn read_object() -> Result<Value> {
 
 pub(crate) use proposal::build as profile_plan;
 
-pub(crate) fn light_mode() -> bool {
-    crate::updater::data_dir()
+pub(crate) fn saved_appearance() -> (bool, bool) {
+    let prefs = crate::updater::data_dir()
         .ok()
         .and_then(|root| std::fs::read(root.join("settings.json")).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|prefs| prefs["light_mode"] == true)
+        .unwrap_or_default();
+    (
+        prefs["light_mode"] == true,
+        prefs["app"]["liquid_glass"] != false,
+    )
 }

@@ -62,7 +62,7 @@ impl super::State {
             .with_always_on_top()
             .with_active(false);
         ctx.show_viewport_immediate(id, builder, |ctx, _| {
-            let c = colors(ctx.theme() == Theme::Dark);
+            let c = context_palette(ctx);
             CentralPanel::default()
                 .frame(
                     Frame::NONE

@@ -109,6 +109,7 @@ pub struct ComboBox {
     label: RichText,
     width: Option<f32>,
     truncate: bool,
+    material: Glass,
 }
 impl ComboBox {
     pub fn from_id_salt(id: impl Hash) -> Self {
@@ -117,7 +118,13 @@ impl ComboBox {
             label: RichText::default(),
             width: None,
             truncate: false,
+            material: Glass::Button,
         }
+    }
+    /// Reserve backdrop sampling for prominent selectors outside dense lists.
+    pub fn refractive(mut self) -> Self {
+        self.material = Glass::Control;
+        self
     }
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
@@ -171,7 +178,12 @@ impl ComboBox {
             &ui.visuals().widgets.inactive
         };
         let paint = ui.painter();
-        paint.rect_filled(rect, state.corner_radius, state.weak_bg_fill);
+        if ui.visuals().liquid_glass {
+            let active = inner.is_some() || (resp.hovered() && ui.ctx().active(resp.id));
+            glass_control(ui, &resp, state.corner_radius, self.material, active);
+        } else {
+            paint.rect_filled(rect, state.corner_radius, state.weak_bg_fill);
+        }
         focus_ring(ui, &resp, state.corner_radius);
         let text_rect = Rect::from_min_max(rect.min + vec2(12., 0.), rect.max - vec2(30., 0.));
         let text = galley(ui, label, font, ink, text_rect.width(), false);

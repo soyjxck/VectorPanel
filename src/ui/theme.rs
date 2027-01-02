@@ -1,7 +1,14 @@
 use crate::widgets::*;
 
+mod backdrop;
 mod palette;
+pub use backdrop::paint_backdrop;
 pub use palette::*;
+
+pub fn set_appearance(ctx: &Context, light: bool, glass: bool) -> TextureHandle {
+    configure(ctx, glass);
+    set_mode(ctx, light)
+}
 
 /// Switch the entire window without recreating any of the page state.
 /// Generate the backdrop only on startup and on an appearance change.
@@ -14,15 +21,7 @@ pub fn set_mode(ctx: &Context, light: bool) -> TextureHandle {
     ctx.set_theme(theme);
     ctx.send_viewport_cmd(ViewportCommand::SetTheme(chrome));
     ctx.request_repaint();
-    let c = colors(!light);
-    // A small cached texture lets the soft overhead light follow window resizes.
-    let mut background = ColorImage::filled([128, 96], c.bg);
-    for (i, pixel) in background.pixels.iter_mut().enumerate() {
-        let x = ((i % 128) as f32 - 69.) / 83.;
-        let y = ((i / 128) as f32 - 14.) / 60.;
-        let t = (1. - x.hypot(y)).max(0.);
-        *pixel = c.bg.lerp_to_gamma(c.glow, t * t * (3. - 2. * t));
-    }
+    let background = backdrop::image(!light, ctx.style().visuals.liquid_glass);
     ctx.load_texture("Window background", background, TextureOptions::LINEAR)
 }
 
@@ -46,9 +45,15 @@ pub fn heading(s: impl Into<String>, size: f32) -> RichText {
 pub fn note(s: impl Into<String>) -> RichText {
     RichText::new(s).size(13.0).weak()
 }
+#[cfg(test)]
 pub fn install(ctx: &Context) {
+    configure(ctx, true);
+}
+
+fn configure(ctx: &Context, glass: bool) {
     ctx.all_styles_mut(|s| {
-        let c = colors(s.visuals.dark_mode);
+        s.visuals.liquid_glass = glass;
+        let c = colors(s.visuals.dark_mode, glass);
         s.text_styles
             .insert(TextStyle::Body, FontId::proportional(14.5));
         s.text_styles.insert(TextStyle::Button, bold(14.));
@@ -101,7 +106,7 @@ pub fn install(ctx: &Context) {
             state.expansion = 0.;
         }
         v.widgets.inactive.bg_fill = c.soft;
-        v.widgets.open.bg_stroke = Stroke::new(1_f32, ACCENT);
+        v.widgets.open.bg_stroke = Stroke::new(1_f32, c.accent);
     });
 }
 
@@ -110,7 +115,14 @@ fn panel(fill: Color32) -> Frame {
 }
 
 pub fn card(ui: &Ui) -> Frame {
-    panel(palette(ui).surface)
+    if ui.visuals().liquid_glass {
+        Frame::new()
+            .glass(Glass::Panel, ui.visuals().dark_mode)
+            .inner_margin(20)
+            .corner_radius(24)
+    } else {
+        panel(palette(ui).surface)
+    }
 }
 
 /// The header is laid out from the right so the two buttons read Light, Dark.
@@ -118,63 +130,75 @@ pub fn appearance(ui: &mut Ui) -> Option<bool> {
     let c = palette(ui);
     let dark = ui.visuals().dark_mode;
     let mut change = None;
-    Frame::new()
-        .fill(c.surface)
-        .inner_margin(3)
-        .corner_radius(19)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
-            for (light, name, glyph) in [(false, "Dark", '\u{e708}'), (true, "Light", '\u{e706}')] {
-                let selected = light != dark;
-                let (rect, response) = ui.allocate_exact_size(vec2(76., 28.), Sense::click());
-                response.widget_info(|| {
-                    WidgetInfo::selected(
-                        WidgetType::SelectableLabel,
-                        ui.is_enabled(),
-                        selected,
-                        format!("{name} mode"),
-                    )
-                });
-                let p = ui.painter();
-                let hot = response.hovered() || response.has_focus();
-                let ink = if selected { ON_ACCENT } else { c.dim };
-                if selected || hot {
-                    p.rect_filled(rect, 15, if selected { ACCENT } else { c.hover });
-                }
-                p.text(
-                    rect.left_center() + vec2(18., 0.),
-                    Align2::CENTER_CENTER,
-                    glyph,
-                    symbols(14.),
-                    ink,
-                );
-                p.text(
-                    rect.center() + vec2(9., 0.),
-                    Align2::CENTER_CENTER,
-                    name,
-                    bold(13.),
-                    ink,
-                );
-                if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
-                    change = Some(light);
-                }
+    let frame = if ui.visuals().liquid_glass {
+        Frame::new().glass(Glass::Button, dark)
+    } else {
+        Frame::new().fill(c.surface)
+    };
+    frame.inner_margin(3).corner_radius(19).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.;
+        for (light, name, glyph) in [(false, "Dark", '\u{e708}'), (true, "Light", '\u{e706}')] {
+            let selected = light != dark;
+            let (rect, response) = ui.allocate_exact_size(vec2(76., 28.), Sense::click());
+            response.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::SelectableLabel,
+                    ui.is_enabled(),
+                    selected,
+                    format!("{name} mode"),
+                )
+            });
+            let p = ui.painter();
+            let hot = response.hovered() || response.has_focus();
+            let ink = if selected { ON_ACCENT } else { c.dim };
+            if selected || hot {
+                p.rect_filled(rect, 15, if selected { c.accent } else { c.hover });
             }
-        });
+            p.text(
+                rect.left_center() + vec2(18., 0.),
+                Align2::CENTER_CENTER,
+                glyph,
+                symbols(14.),
+                ink,
+            );
+            p.text(
+                rect.center() + vec2(9., 0.),
+                Align2::CENTER_CENTER,
+                name,
+                bold(13.),
+                ink,
+            );
+            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
+                change = Some(light);
+            }
+        }
+    });
     change
+}
+
+fn accent_hover(ui: &Ui) -> Color32 {
+    if ui.visuals().liquid_glass {
+        palette(ui).accent.lerp_to_gamma(Color32::WHITE, 0.18)
+    } else {
+        ACCENT_HOVER
+    }
 }
 
 pub fn primary(ui: &mut Ui, text: &str) -> Response {
     ui.scope(|ui| {
         let mut label = heading(text, 14.);
         if ui.is_enabled() {
+            let accent = palette(ui).accent;
+            let hover = accent_hover(ui);
             let w = &mut ui.visuals_mut().widgets;
-            w.inactive.weak_bg_fill = ACCENT;
-            w.hovered.weak_bg_fill = ACCENT_HOVER;
+            w.inactive.weak_bg_fill = accent;
+            w.hovered.weak_bg_fill = hover;
             w.active.weak_bg_fill = ACCENT_PRESSED;
             label = label.color(ON_ACCENT);
         }
         ui.add(
             Button::new(label)
+                .solid()
                 .stroke(Stroke::NONE)
                 .min_size(vec2(106., 35.))
                 .corner_radius(20),
@@ -200,7 +224,7 @@ pub fn toggle(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
     let hot = response.hovered() || response.has_focus();
     let track = Rect::from_center_size(rect.left_center() + vec2(20., 0.), vec2(40., 22.));
     let p = ui.painter();
-    p.rect_filled(track, 12, if *checked { ACCENT } else { c.soft });
+    p.rect_filled(track, 12, if *checked { c.accent } else { c.soft });
     if hot {
         p.rect_stroke(
             track.expand(2.),
@@ -270,13 +294,17 @@ pub fn slider<T: emath::Numeric>(
         let rail = Rect::from_center_size(rect.center(), vec2(rect.width(), 6.));
         let p = ui.painter();
         p.rect_filled(rail, 3, c.soft);
-        p.rect_filled(Rect::from_min_max(rail.min, pos2(x, rail.max.y)), 3, ACCENT);
+        p.rect_filled(
+            Rect::from_min_max(rail.min, pos2(x, rail.max.y)),
+            3,
+            c.accent,
+        );
         let center = pos2(x, rail.center().y);
         let hot = track.hovered() || track.dragged() || track.has_focus();
         p.circle(
             center,
             if hot { 10. } else { 9. },
-            ACCENT,
+            c.accent,
             Stroke::new(2_f32, c.surface),
         );
         track.changed() || field.changed()
@@ -373,7 +401,7 @@ pub fn modal(ctx: &Context, id: &str, content: impl FnOnce(&mut Ui)) -> bool {
     let id = Id::new(id);
     Modal::new(id)
         .backdrop_color(Color32::from_black_alpha(168))
-        .frame(panel(colors(ctx.theme() == Theme::Dark).surface).inner_margin(24))
+        .frame(panel(context_palette(ctx).surface).inner_margin(24))
         .show(ctx, |ui| {
             ui.set_width(475.);
             content(ui)
@@ -396,17 +424,13 @@ pub fn segment(ui: &mut Ui, label: &str, selected: bool) -> Response {
     });
     let hot = response.hovered() || response.has_focus();
     let p = ui.painter();
-    p.rect_filled(
-        rect,
-        18,
-        if selected {
-            if hot { ACCENT_HOVER } else { ACCENT }
-        } else if hot {
-            c.hover
-        } else {
-            c.tile
-        },
-    );
+    if selected {
+        p.rect_filled(rect, 18, if hot { accent_hover(ui) } else { c.accent });
+    } else if ui.visuals().liquid_glass && !hot {
+        p.glass(rect, 18, Glass::Button, ui.visuals().dark_mode);
+    } else {
+        p.rect_filled(rect, 18, if hot { c.hover } else { c.tile });
+    }
     p.galley(rect.center() - text.size() * 0.5, text, color);
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -455,12 +479,41 @@ mod tests {
     }
 
     #[test]
+    fn switching_styles_replaces_both_modes_and_preserves_the_current_mode() {
+        let ctx = Context::default();
+        for glass in [true, false, true] {
+            let _texture = set_appearance(&ctx, true, glass);
+            assert_eq!(ctx.theme(), Theme::Light);
+            for light in [false, true] {
+                let _texture = set_mode(&ctx, light);
+                let v = &ctx.style().visuals;
+                assert_eq!(v.liquid_glass, glass);
+                assert_eq!(v.dark_mode, !light);
+                assert_eq!(v.window_fill, colors(!light, glass).surface);
+                let frame = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        card(ui).show(ui, |ui| {
+                            regular(ui, "Check for updates");
+                            segment(ui, "Studio", false);
+                        });
+                    });
+                });
+                let has_glass = frame
+                    .shapes
+                    .iter()
+                    .any(|op| matches!(op.shape, Shape::Glass { .. }));
+                assert_eq!(has_glass, glass);
+            }
+        }
+    }
+
+    #[test]
     fn header_requests_only_the_other_mode() {
         for light in [false, true] {
             // The right-aligned header presents Light on the left and Dark on the right.
             for (x, target) in [(521., true), (599., false)] {
                 let changed = click(light, pos2(x, 17.), |ui| {
-                    assert_eq!(palette(ui).surface, colors(!light).surface);
+                    assert_eq!(palette(ui).surface, colors(!light, true).surface);
                     assert_eq!(ui.visuals().window_fill, palette(ui).surface);
                     let requested = ui.horizontal(|ui| right(ui, appearance)).inner;
                     if let Some(next) = requested {

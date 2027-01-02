@@ -754,18 +754,36 @@ mod tests {
         assert!(!prefs.automatic);
         assert!(prefs.automatic_app);
         assert!(!prefs.light_mode);
+        assert!(prefs.app.liquid_glass);
         assert!(prefs.app.download_folder.is_none());
     }
 
     #[test]
-    fn preferences_round_trip_both_themes_with_driver_choices() {
-        for light_mode in [false, true] {
+    fn new_install_uses_dark_liquid_glass() {
+        let updater = Updater::from_saved(Ok(None));
+        assert!(!updater.light_mode && updater.app.liquid_glass);
+    }
+
+    #[test]
+    fn upgrade_to_liquid_glass_preserves_light_mode() {
+        let prefs: Preferences =
+            serde_json::from_str(r#"{"light_mode":true,"app":{"start_in_tray":true}}"#).unwrap();
+        let updater = Updater::from_preferences(prefs);
+        assert!(updater.light_mode && updater.app.liquid_glass && updater.app.start_in_tray);
+    }
+
+    #[test]
+    fn preferences_round_trip_styles_and_modes_with_driver_choices() {
+        for (light_mode, liquid_glass) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let prefs = Preferences {
                 studio: true,
                 automatic: light_mode,
                 automatic_app: !light_mode,
                 light_mode,
                 app: crate::preferences::Options {
+                    liquid_glass,
                     download_folder: Some(r"F:\Drivers".into()),
                     ..Default::default()
                 },

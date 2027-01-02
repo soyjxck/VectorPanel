@@ -1,4 +1,4 @@
-use crate::widgets::{Color32, Ui};
+use crate::widgets::{Color32, Context, Ui, Visuals};
 
 const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
@@ -12,6 +12,7 @@ pub const ACCENT_PRESSED: Color32 = rgb(0x69a600);
 pub const ON_ACCENT: Color32 = rgb(0x0a1004);
 
 pub struct Palette {
+    pub accent: Color32,
     pub bg: Color32,
     pub glow: Color32,
     pub surface: Color32,
@@ -30,6 +31,7 @@ pub struct Palette {
 }
 
 const DARK: Palette = Palette {
+    accent: ACCENT,
     bg: rgb(0x0a0b0c),
     glow: rgb(0x292d30),
     surface: rgb(0x17191b),
@@ -48,6 +50,7 @@ const DARK: Palette = Palette {
 };
 
 const LIGHT: Palette = Palette {
+    accent: ACCENT,
     bg: rgb(0xe9edf0),
     glow: rgb(0xf7f9fa),
     surface: Color32::WHITE,
@@ -65,12 +68,61 @@ const LIGHT: Palette = Palette {
     error: rgb(0xa92722),
 };
 
-pub fn colors(dark: bool) -> &'static Palette {
-    if dark { &DARK } else { &LIGHT }
+// These surfaces are opaque by design. Menus, text fields, charts and
+// confirmation dialogs must stay legible above arbitrary content.
+const GLASS_DARK: Palette = Palette {
+    accent: rgb(0x97e708),
+    bg: rgb(0x0b101a),
+    surface: rgb(0x17232b),
+    well: rgb(0x0c151b),
+    tile: rgb(0x24323c),
+    border: rgb(0x44535d),
+    hover: rgb(0x354650),
+    soft: rgb(0x50616b),
+    text: rgb(0xf9fbfc),
+    dim: rgb(0xd6e1e4),
+    muted: rgb(0xb6c6cd),
+    selected: rgb(0x314a32),
+    green: rgb(0xb0f33e),
+    ..DARK
+};
+
+const GLASS_LIGHT: Palette = Palette {
+    accent: rgb(0x89cf00),
+    bg: rgb(0xf6f9fc),
+    surface: rgb(0xf8fbff),
+    well: rgb(0xeaf0f5),
+    tile: rgb(0xe1ebf3),
+    border: rgb(0xc2ced7),
+    hover: rgb(0xd2e1ec),
+    soft: rgb(0xb3c3ce),
+    text: rgb(0x0a1014),
+    dim: rgb(0x27343e),
+    muted: rgb(0x455564),
+    selected: rgb(0xdff4c6),
+    green: rgb(0x2e5c00),
+    ..LIGHT
+};
+
+pub fn colors(dark: bool, glass: bool) -> &'static Palette {
+    match (dark, glass) {
+        (true, true) => &GLASS_DARK,
+        (false, true) => &GLASS_LIGHT,
+        (true, false) => &DARK,
+        (false, false) => &LIGHT,
+    }
+}
+
+fn resolve(v: &Visuals) -> &'static Palette {
+    colors(v.dark_mode, v.liquid_glass)
+}
+
+pub fn context_palette(ctx: &Context) -> &'static Palette {
+    resolve(&ctx.style().visuals)
 }
 
 pub fn palette(ui: &Ui) -> &'static Palette {
-    colors(ui.visuals().dark_mode)
+    resolve(ui.visuals())
 }
 
 // Resolve at render time so a message that is still on screen when the

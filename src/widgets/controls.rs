@@ -137,6 +137,25 @@ fn focus_ring(ui: &Ui, response: &Response, radius: impl Into<CornerRadius>) {
     }
 }
 
+fn glass_control(ui: &Ui, resp: &Response, radius: CornerRadius, material: Glass, active: bool) {
+    let dark = ui.visuals().dark_mode;
+    let p = ui.painter();
+    p.glass(resp.rect, radius, material, dark);
+    // Tint only the surface so the rim and keyboard focus stay visible.
+    let tint = if active {
+        Color32::from_black_alpha(if dark { 48 } else { 30 })
+    } else if resp.hovered() {
+        if dark {
+            Color32::from_white_alpha(26)
+        } else {
+            Color32::from_black_alpha(14)
+        }
+    } else {
+        return;
+    };
+    p.rect_filled(resp.rect.shrink(1.), radius, tint);
+}
+
 pub struct Label {
     text: RichText,
     halign: Align,
@@ -207,6 +226,12 @@ impl Widget for Label {
     }
 }
 
+enum ButtonFrame {
+    Default,
+    Flat,
+    Solid,
+}
+
 pub struct Button {
     text: RichText,
     min: Vec2,
@@ -214,7 +239,7 @@ pub struct Button {
     stroke: Option<Stroke>,
     radius: Option<CornerRadius>,
     selected: Option<bool>,
-    frame: bool,
+    frame: ButtonFrame,
     truncate: bool,
 }
 
@@ -227,7 +252,7 @@ impl Button {
             stroke: None,
             radius: None,
             selected: None,
-            frame: true,
+            frame: ButtonFrame::Default,
             truncate: false,
         }
     }
@@ -242,7 +267,16 @@ impl Button {
         self
     }
     pub fn frame(mut self, frame: bool) -> Self {
-        self.frame = frame;
+        self.frame = if frame {
+            ButtonFrame::Default
+        } else {
+            ButtonFrame::Flat
+        };
+        self
+    }
+    /// Keep the theme's state-specific fills for a primary action.
+    pub fn solid(mut self) -> Self {
+        self.frame = ButtonFrame::Solid;
         self
     }
     pub fn corner_radius(mut self, radius: impl Into<CornerRadius>) -> Self {
@@ -311,16 +345,15 @@ impl Widget for Button {
             .radius
             .unwrap_or_else(|| if menu { 7.into() } else { state.corner_radius });
         let p = ui.painter();
-        if let Some(fill) = self.fill.or_else(|| {
-            if self.selected == Some(true) {
-                Some(style.selection.bg_fill)
-            } else if resp.hovered() || (self.frame && self.selected.is_none() && !menu) {
-                Some(state.weak_bg_fill)
-            } else {
-                None
-            }
-        }) {
+        let ordinary = self.selected.is_none() && !menu;
+        if let Some(fill) = self.fill {
             p.rect_filled(rect, radius, fill);
+        } else if self.selected == Some(true) {
+            p.rect_filled(rect, radius, style.selection.bg_fill);
+        } else if style.liquid_glass && ordinary && matches!(self.frame, ButtonFrame::Default) {
+            glass_control(ui, &resp, radius, Glass::Button, pressed);
+        } else if resp.hovered() || (ordinary && !matches!(self.frame, ButtonFrame::Flat)) {
+            p.rect_filled(rect, radius, state.weak_bg_fill);
         }
         if let Some(stroke) = self.stroke {
             p.rect_stroke(rect, radius, stroke, StrokeKind::Inside);

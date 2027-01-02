@@ -509,7 +509,8 @@ impl State {
             if inner.is_some_and(|r| (r.size() - size).abs().max_elem() * ppp > 1.) {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             }
-            let bg = colors(true).well;
+            // HUD opacity and contrast are independent of the desktop style.
+            let bg = colors(true, false).well;
             let alpha = (u16::from(contents.appearance.opacity.min(100)) * 255 / 100) as u8;
             CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::from_rgba_unmultiplied(

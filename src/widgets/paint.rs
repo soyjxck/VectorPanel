@@ -1,5 +1,6 @@
 //! A per-window display list. Layout code can insert a background around its
 //! children before GPUI submits the scene to the Windows renderer.
+mod glass;
 mod images;
 mod mesh;
 pub mod text;
@@ -12,6 +13,7 @@ use gpui::{
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use glass::Glass;
 pub use images::{ColorImage, TextureHandle, TextureId, TextureOptions};
 pub use mesh::Mesh;
 pub use text::{FontFamily, FontId, Galley, install_fonts, use_new_text_system, use_text_system};
@@ -64,6 +66,12 @@ pub enum Shape {
         radius: CornerRadius,
         fill: Color32,
         stroke: Stroke,
+    },
+    Glass {
+        rect: Rect,
+        radius: CornerRadius,
+        material: Glass,
+        dark: bool,
     },
     Circle {
         at: Pos2,
@@ -214,6 +222,15 @@ impl Painter {
         });
     }
 
+    pub fn glass(&self, rect: Rect, radius: impl Into<CornerRadius>, material: Glass, dark: bool) {
+        self.add(Shape::Glass {
+            rect,
+            radius: radius.into(),
+            material,
+            dark,
+        });
+    }
+
     pub fn rect_stroke(
         &self,
         rect: Rect,
@@ -361,6 +378,22 @@ impl ClippedShape {
                 fill,
                 stroke,
             } => quad(*rect, radii(*radius, *rect), *fill, *stroke, window),
+            Shape::Glass {
+                rect,
+                radius,
+                material,
+                dark,
+            } => {
+                if rect.is_positive() && self.clip_rect.intersects(*rect) {
+                    material.paint(
+                        window,
+                        bounds(*rect),
+                        radii(*radius, *rect),
+                        *dark,
+                        self.opacity,
+                    );
+                }
+            }
             Shape::Circle {
                 at,
                 radius,

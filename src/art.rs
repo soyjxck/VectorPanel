@@ -12,7 +12,7 @@ const EDGE: Color32 = ink(0x9ba2a6);
 const STEEL: Color32 = ink(0x606668);
 const DARK: Color32 = ink(0x0b0c0e);
 
-pub fn graphics_card(p: &Painter, rect: Rect, dark: bool) {
+pub fn graphics_card(p: &Painter, rect: Rect, dark: bool, glass: bool) {
     let scale = (rect.width() / 326.0).min(rect.height() / 160.0);
     if !scale.is_finite() || scale <= 0.0 {
         return;
@@ -22,7 +22,13 @@ pub fn graphics_card(p: &Painter, rect: Rect, dark: bool) {
         origin: rect.center() - vec2(132.0, 2.0) * scale,
         scale,
     };
-    illumination(&card.p, rect, dark);
+    if glass {
+        // A soft pool of light follows the angle of the card on the open
+        // canvas. The hardware itself still clips to the allotted area.
+        card.reflection(p, rect, dark);
+    } else {
+        illumination(&card.p, rect, dark);
+    }
     card.bracket();
     card.heatsink();
     card.shroud();
@@ -81,6 +87,36 @@ impl Card {
                     0.965 * x + 0.10 * y - 0.26 * z,
                     -0.20 * x + 0.814 * y - 0.548 * z,
                 )
+    }
+
+    fn reflection(&self, painter: &Painter, rect: Rect, dark: bool) {
+        // Keep the glow inside the illustration. Fade it to zero before
+        // the scroll clip even when the cooler is right against the top.
+        let (tint, strength, offset) = if dark {
+            (ink(0x38ce89), 0.46, 0.)
+        } else {
+            (ink(0x17616e), 0.36, 0.49)
+        };
+        let mut mesh = Mesh::default();
+        let half = vec2(186., 80.) * self.scale;
+        for row in 0..=12 {
+            let y = row as f32 / 6. - 1.;
+            for col in 0..=16 {
+                let x = col as f32 / 8. - 1.;
+                let d = (y + x * 0.47 - offset) * if dark { 1.1 } else { 2.6 };
+                let alpha = strength * (1. - x * x) * (1. - y * y) * (1. - d * d).max(0.);
+                let i = mesh.vertices.len() as u32;
+                mesh.colored_vertex(
+                    rect.center() + vec2(x, y) * half,
+                    tint.gamma_multiply(alpha),
+                );
+                if row > 0 && col > 0 {
+                    mesh.add_triangle(i - 18, i - 17, i);
+                    mesh.add_triangle(i - 18, i, i - 1);
+                }
+            }
+        }
+        painter.add(Shape::mesh(mesh));
     }
 
     fn line(&self, pts: impl Into<Vec<Pos2>>, width: f32, color: Color32) {

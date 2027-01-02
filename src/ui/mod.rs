@@ -61,8 +61,8 @@ enum Page {
     Capture,
 }
 
-fn logo(p: &Painter, center: Pos2) {
-    for (dir, ink) in [(-1., Color32::from_rgb(79, 128, 0)), (1., ACCENT)] {
+fn logo(p: &Painter, center: Pos2, accent: Color32) {
+    for (dir, ink) in [(-1., Color32::from_rgb(79, 128, 0)), (1., accent)] {
         let face = [(-5., 12.), (5., 12.), (17., -12.), (7., -12.)]
             .map(|(x, y)| center + vec2(dir * x, y));
         p.add(Shape::convex_polygon(face.to_vec(), ink, Stroke::NONE));
@@ -112,12 +112,15 @@ impl App {
         at_login: bool,
     ) -> Self {
         let ctx = &cc.context;
-        theme::install(ctx);
         let driver = Updater::new();
         if !cfg!(feature = "ui-smoke-test") {
             driver.remove_leftovers();
         }
-        let backdrop = theme::set_mode(ctx, driver.light_mode && !cfg!(feature = "ui-smoke-test"));
+        let backdrop = theme::set_appearance(
+            ctx,
+            driver.light_mode && !cfg!(feature = "ui-smoke-test"),
+            driver.app.liquid_glass,
+        );
         let mut programs = programs::Programs::default();
         programs.set_sources(&driver.app.sources);
         let mut app = Self {
@@ -208,10 +211,25 @@ impl App {
                 let c = palette(ui);
                 let rail = ui.max_rect();
                 let p = ui.painter();
-                p.rect_filled(rail, 24, c.surface);
+                let glass = ui.visuals().liquid_glass;
+                if glass {
+                    // The rail fills the side panel. Only its shadow extends into the gutter.
+                    ctx.painter()
+                        .glass(rail, 24, Glass::Rail, ui.visuals().dark_mode);
+                } else {
+                    p.rect_filled(rail, 24, c.surface);
+                }
+                let dark = ui.visuals().dark_mode;
+                let highlight_row = |p: &Painter, rect, selected| {
+                    if glass && selected {
+                        p.glass(rect, 17, Glass::Selected, dark);
+                    } else {
+                        p.rect_filled(rect, 17, if selected { c.selected } else { c.hover });
+                    }
+                };
                 // Draw the two faces of the folded V directly at display DPI.
                 let center = rail.center_top() + vec2(0., 32.);
-                logo(p, center);
+                logo(p, center, c.accent);
                 let bottom = rail.center_bottom();
                 let update_rect = Rect::from_center_size(bottom - vec2(0., 39.), vec2(92., 62.));
                 let update = ui.interact(update_rect, ui.id().with("updates"), Sense::click());
@@ -221,7 +239,7 @@ impl App {
                 });
                 let highlight = selected || update.hovered() || update.has_focus();
                 if highlight {
-                    p.rect_filled(update_rect, 17, if selected { c.selected } else { c.hover });
+                    highlight_row(p, update_rect, selected);
                 }
                 if self.updates.available() || self.driver.update_available() {
                     p.circle_filled(update_rect.right_top() + vec2(-9., 10.), 4., c.green);
@@ -271,13 +289,13 @@ impl App {
                     let hot = response.hovered() || response.has_focus();
                     let p = ui.painter();
                     if selected || hot {
-                        p.rect_filled(rect, 17, if selected { c.selected } else { c.hover });
-                        if selected {
+                        highlight_row(p, rect, selected);
+                        if selected && (!glass || !ui.visuals().dark_mode) {
                             let mark = Rect::from_center_size(
                                 rect.left_center() + vec2(1., 0.),
                                 vec2(3., 26.),
                             );
-                            p.rect_filled(mark, 2, ACCENT);
+                            p.rect_filled(mark, 2, c.accent);
                         }
                     }
                     let ink = if selected {
@@ -344,6 +362,7 @@ impl App {
                 if u.gpus.len() > 1 && self.page == Page::Drivers {
                     ui.add_enabled_ui(u.task().is_none(), |ui| {
                         ComboBox::from_id_salt("driver-adapter")
+                            .refractive()
                             .selected_text(heading(gpu.short_name(), 14.))
                             .width(if narrow_capture { 180. } else { 265. })
                             .truncate()
@@ -356,8 +375,12 @@ impl App {
                             .on_hover_text("Choose the GPU for driver updates");
                     });
                 } else {
-                    let label = Frame::new()
-                        .fill(c.tile)
+                    let chip_frame = if ui.visuals().liquid_glass {
+                        Frame::new().glass(Glass::Control, ui.visuals().dark_mode)
+                    } else {
+                        Frame::new().fill(c.tile)
+                    };
+                    let label = chip_frame
                         .corner_radius(18)
                         .inner_margin(Margin::symmetric(14, 0))
                         .show(ui, |ui| {
@@ -587,12 +610,7 @@ impl crate::native::View for App {
         if self.driver.task().is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        ctx.layer_painter(LayerId::background()).image(
-            self.backdrop.id(),
-            ctx.content_rect(),
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            Color32::WHITE,
-        );
+        theme::paint_backdrop(ctx, &self.backdrop);
         let gap = if ctx.content_rect().height() < 690. {
             10
         } else {

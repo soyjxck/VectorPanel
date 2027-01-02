@@ -34,6 +34,9 @@ impl App {
         });
         if let Some(img) = screen {
             let mut dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ui-smoke");
+            if !ctx.style().visuals.liquid_glass {
+                dir.push("classic");
+            }
             let light = ctx.theme() == Theme::Light;
             if light {
                 dir.push("light");

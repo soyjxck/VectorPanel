@@ -2,14 +2,17 @@ use super::*;
 
 impl App {
     pub(super) fn menu(&mut self, ctx: &Context) -> Option<Command> {
-        let c = colors(ctx.theme() == Theme::Dark);
+        let c = context_palette(ctx);
+        let frame = if ctx.style().visuals.liquid_glass {
+            paint_backdrop(ctx, &self.backdrop);
+            Frame::new().glass(Glass::Panel, ctx.theme() == Theme::Dark)
+        } else {
+            Frame::new()
+                .fill(c.surface)
+                .stroke(Stroke::new(1_f32, c.soft))
+        };
         CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(c.surface)
-                    .stroke(Stroke::new(1_f32, c.soft))
-                    .inner_margin(18),
-            )
+            .frame(frame.inner_margin(18))
             .show(ctx, |ui| self.menu_contents(ui))
             .inner
     }
@@ -21,7 +24,7 @@ impl App {
         ui.horizontal(|ui| {
             if view == View::Home {
                 let (rect, _) = ui.allocate_exact_size(vec2(36., 38.), Sense::hover());
-                super::super::logo(ui.painter(), rect.center());
+                super::super::logo(ui.painter(), rect.center(), palette(ui).accent);
                 ui.label(heading("VectorPanel", 22.));
                 if ui.available_width() > 180. && self.shortcuts.registered() {
                     ui.label(note("Alt+Z"));
@@ -524,10 +527,10 @@ fn row_with_keys(
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, title));
     let hot = enabled && (response.hovered() || response.has_focus());
     let p = ui.painter();
-    p.rect_filled(
-        rect,
-        12,
-        if hot {
+    if ui.visuals().liquid_glass && enabled && !active && !hot {
+        p.glass(rect, 12, Glass::Button, ui.visuals().dark_mode);
+    } else {
+        let fill = if hot {
             c.hover
         } else if active {
             c.selected
@@ -535,8 +538,9 @@ fn row_with_keys(
             c.tile
         } else {
             c.well
-        },
-    );
+        };
+        p.rect_filled(rect, 12, fill);
+    }
     let left = rect.left_center();
     let ink = if !enabled {
         c.muted
@@ -602,16 +606,13 @@ impl App {
     pub(in crate::ui) fn smoke_overlay(&mut self, ui: &mut Ui) {
         let size = vec2(450., ui.available_height().min(MENU_HEIGHT));
         ui.allocate_ui(size, |ui| {
-            Frame::new()
-                .fill(palette(ui).surface)
-                .inner_margin(18)
-                .show(ui, |ui| {
-                    ui.set_width(size.x - 36.);
-                    ui.set_height(size.y - 36.);
-                    ui.disable();
-                    ui.set_opacity(1.);
-                    self.menu_contents(ui);
-                });
+            card(ui).corner_radius(0).inner_margin(18).show(ui, |ui| {
+                ui.set_width(size.x - 36.);
+                ui.set_height(size.y - 36.);
+                ui.disable();
+                ui.set_opacity(1.);
+                self.menu_contents(ui);
+            });
         });
     }
 }

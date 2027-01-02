@@ -24,12 +24,18 @@ pub fn show(ui: &mut Ui, u: &mut Updater, confirm: &mut bool) {
         }
     });
     scroll(ui, "driver-body", |ui| {
-        let panel = card(ui).inner_margin(Margin::symmetric(20, if compact(ui) { 14 } else { 20 }));
-        ui.spacing_mut().item_spacing.y = 14.;
+        let glass = ui.visuals().liquid_glass;
+        let short = compact(ui);
+        let margin = Margin::symmetric(20, if short { 14 } else { 20 });
+        let panel = if glass { Frame::NONE } else { card(ui) }.inner_margin(margin);
+        ui.spacing_mut().item_spacing.y = if glass && short { 6. } else { 14. };
         hardware(ui, u, panel);
+        if glass && !u.gpus.is_empty() {
+            rule(ui);
+        }
         panel.show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.;
+            ui.spacing_mut().item_spacing.y = if glass { 9. } else { 6. };
             channel(ui, u);
             ui.add_space(6.);
             rule(ui);
@@ -37,9 +43,21 @@ pub fn show(ui: &mut Ui, u: &mut Updater, confirm: &mut bool) {
             package(ui, u, confirm);
             activity(ui, u);
         });
-        panel.show(ui, |ui| {
+        let dock = if glass {
+            // Leave room for the switch and signature notice. When progress or
+            // error messages need that space, let the dock flow below them.
+            let spare = ui.available_height() - margin.sum().y - 90.;
+            ui.add_space(spare.clamp(0., 24.));
+            Frame::new()
+                .glass(Glass::Dock, ui.visuals().dark_mode)
+                .corner_radius(24)
+                .inner_margin(margin)
+        } else {
+            panel
+        };
+        dock.show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.;
+            ui.spacing_mut().item_spacing.y = if glass { 7. } else { 4. };
             ui.horizontal(|ui| {
                 if toggle(
                     ui,
@@ -84,12 +102,14 @@ fn hardware(ui: &mut Ui, u: &Updater, panel: Frame) {
         );
         return;
     };
+    let glass = ui.visuals().liquid_glass;
+    let roomy = glass && !compact(ui);
     let area = panel
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.;
+            ui.spacing_mut().item_spacing.y = if roomy { 7. } else { 2. };
             ui.horizontal(|ui| {
-                ui.label(heading("Installed driver", 18.));
+                ui.label(heading("Installed driver", if glass { 19. } else { 18. }));
                 if let Some(ord) = u.latest_comparison() {
                     let (label, color) = match ord {
                         Ordering::Greater => ("Update available", Tone::Warning),
@@ -101,7 +121,13 @@ fn hardware(ui: &mut Ui, u: &Updater, panel: Frame) {
             });
             ui.label(heading(
                 u.version.as_deref().unwrap_or("Unknown"),
-                if compact(ui) { 46. } else { 60. },
+                if compact(ui) {
+                    46.
+                } else if roomy {
+                    64.
+                } else {
+                    60.
+                },
             ));
             ui.label(
                 note(format!(
@@ -115,9 +141,9 @@ fn hardware(ui: &mut Ui, u: &Updater, panel: Frame) {
         .rect;
 
     // Keep the illustration within the panel, independent of font metrics and DPI.
-    let mut art_rect = area.shrink2(vec2(20., 8.));
+    let mut art_rect = area.shrink2(vec2(20., if glass { 0. } else { 8. }));
     art_rect.min.x = area.center().x;
-    art::graphics_card(ui.painter(), art_rect, ui.visuals().dark_mode);
+    art::graphics_card(ui.painter(), art_rect, ui.visuals().dark_mode, glass);
 }
 
 fn channel(ui: &mut Ui, u: &mut Updater) {
@@ -132,7 +158,10 @@ fn channel(ui: &mut Ui, u: &mut Updater) {
         ),
     };
     ui.horizontal(|ui| {
-        ui.label(heading(name, 18.));
+        ui.label(heading(
+            name,
+            if ui.visuals().liquid_glass { 20. } else { 18. },
+        ));
         right(ui, |ui| {
             ui.add_enabled_ui(u.task().is_none(), |ui| {
                 for (label, branch) in [
@@ -181,6 +210,7 @@ fn history(ui: &mut Ui, u: &mut Updater) {
         ui.label(heading("Release history", 15.));
         ui.add_enabled_ui(u.task().is_none() && has_history, |ui| {
             ComboBox::from_id_salt("driver-release")
+                .refractive()
                 .width(315.)
                 .selected_text(release_label(selected, latest, installed))
                 .show_ui(ui, |ui| {

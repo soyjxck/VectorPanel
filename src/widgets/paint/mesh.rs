@@ -84,6 +84,13 @@ impl Mesh {
             if area.abs() < 1e-5 {
                 continue;
             }
+            // Use the top-left fill rule. Adjacent triangles share an edge
+            // but only one may blend its pixels into a translucent reflection.
+            let owns = |edge: Vec2| {
+                let d = edge * area.signum();
+                d.y < 0. || (d.y == 0. && d.x > 0.)
+            };
+            let [ab_in, bc_in, ca_in] = [ab, c - b, a - c].map(owns);
             let lo = a.min(b).min(c).floor();
             let hi = a.max(b).max(c).ceil();
             for y in lo.y as usize..(hi.y as usize).min(h) {
@@ -92,7 +99,12 @@ impl Mesh {
                     let u = cross(at, ac) / area;
                     let v = cross(ab, at) / area;
                     let w0 = 1. - u - v;
-                    if u.min(v).min(w0) < -1e-5 {
+                    const EPS: f32 = 1e-5;
+                    if u.min(v).min(w0) < -EPS
+                        || (w0 <= EPS && !bc_in)
+                        || (u <= EPS && !ca_in)
+                        || (v <= EPS && !ab_in)
+                    {
                         continue;
                     }
                     let sample = |i: usize| (ca[i] * w0 + cb[i] * u + cc[i] * v).round() as u8;
@@ -114,6 +126,29 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translucent_triangles_cover_shared_edges_exactly_once() {
+        for reversed in [false, true] {
+            let mut mesh = Mesh::default();
+            let tint = Color32::from_white_alpha(64);
+            for y in [0., 2.5, 5.] {
+                for x in [0., 2.5, 5.] {
+                    mesh.colored_vertex(pos2(x, y), tint);
+                }
+            }
+            for i in [0, 1, 3, 4] {
+                mesh.add_triangle(i, i + 1, i + 4);
+                if reversed {
+                    mesh.add_triangle(i, i + 3, i + 4);
+                } else {
+                    mesh.add_triangle(i, i + 4, i + 3);
+                }
+            }
+            let (_, image) = mesh.raster(1.).unwrap();
+            assert!(image.pixels.iter().all(|p| *p == tint));
+        }
+    }
 
     #[test]
     fn coloured_triangle_preserves_dpi_and_transparent_regions() {

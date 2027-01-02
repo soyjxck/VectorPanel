@@ -1,11 +1,17 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum FrameFill {
+    Solid(Color32),
+    Glass(Glass, bool),
+}
+
 /// The content controls determine the size of a card. Put its background
 /// immediately before the card's own commands, without re-running the closure.
 #[derive(Clone, Copy)]
 pub struct Frame {
     margin: Margin,
-    fill: Color32,
+    fill: FrameFill,
     stroke: Stroke,
     radius: CornerRadius,
 }
@@ -13,7 +19,7 @@ pub struct Frame {
 impl Frame {
     pub const NONE: Self = Self {
         margin: Margin::ZERO,
-        fill: Color32::TRANSPARENT,
+        fill: FrameFill::Solid(Color32::TRANSPARENT),
         stroke: Stroke::NONE,
         radius: CornerRadius::ZERO,
     };
@@ -28,7 +34,11 @@ impl Frame {
         self
     }
     pub fn fill(mut self, fill: Color32) -> Self {
-        self.fill = fill;
+        self.fill = FrameFill::Solid(fill);
+        self
+    }
+    pub fn glass(mut self, material: Glass, dark: bool) -> Self {
+        self.fill = FrameFill::Glass(material, dark);
         self
     }
     pub fn stroke(mut self, stroke: Stroke) -> Self {
@@ -53,10 +63,18 @@ impl Frame {
         )
     }
 
-    fn paint(&self, painter: &Painter, bounds: Rect) {
-        if self.fill.a() > 0 {
-            painter.rect_filled(bounds, self.radius, self.fill);
+    // A visible fill contributes exactly one display-list entry. Even a lens
+    // must move behind its content as a unit before the GPU samples the scene.
+    fn paint_fill(&self, painter: &Painter, bounds: Rect) -> bool {
+        match self.fill {
+            FrameFill::Solid(color) if color.a() == 0 => return false,
+            FrameFill::Solid(color) => painter.rect_filled(bounds, self.radius, color),
+            FrameFill::Glass(material, dark) => painter.glass(bounds, self.radius, material, dark),
         }
+        true
+    }
+    fn paint(&self, painter: &Painter, bounds: Rect) {
+        self.paint_fill(painter, bounds);
         if self.stroke.width > 0. {
             painter.rect_stroke(bounds, self.radius, self.stroke, StrokeKind::Inside);
         }
@@ -105,8 +123,7 @@ impl Prepared {
     pub fn end(self, parent: &mut Ui) -> Response {
         let bounds = self.frame.outset(self.content_ui.used);
         let frame = self.frame;
-        if frame.fill.a() > 0 {
-            parent.painter.rect_filled(bounds, frame.radius, frame.fill);
+        if frame.paint_fill(&parent.painter, bounds) {
             parent.ctx.paint_list().underlay(self.start);
         }
         if frame.stroke.width > 0. {

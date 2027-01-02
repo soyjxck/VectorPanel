@@ -143,6 +143,7 @@ pub struct Selection {
 #[derive(Default, Clone)]
 pub struct Visuals {
     pub dark_mode: bool,
+    pub liquid_glass: bool,
     pub override_text_color: Option<Color32>,
     pub weak_text_color: Option<Color32>,
     pub hyperlink_color: Color32,
